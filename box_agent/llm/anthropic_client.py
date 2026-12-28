@@ -36,6 +36,7 @@ logger = logging.getLogger(__name__)
 # larger than this rarely improve answer quality for agentic workflows and
 # waste tokens. Tune here if we ever expose it as config.
 _THINKING_BUDGET = 8000
+_MIN_THINKING_BUDGET = 1024
 
 
 _PROMPT_CACHE_ENV = "BOX_AGENT_PROMPT_CACHE"
@@ -197,20 +198,14 @@ class AnthropicClient(LLMClientBase):
             if effort is not None:
                 # The bundled SDK predates output_config; extra_body merges at HTTP top level.
                 params["extra_body"] = {"output_config": {"effort": effort}}
-        elif thinking_enabled and effort != "fast":
+        elif thinking_enabled and effort != "fast" and max_tokens > _MIN_THINKING_BUDGET:
             budget = {
                 "low": 2000, "medium": 4000, "high": 8000, "xhigh": 16000, "max": 32000,
             }.get(effort, _THINKING_BUDGET)
-            # Thinking and the final response share max_tokens. Reserve a
-            # quarter (at least 1024 tokens) for text or tool arguments rather
-            # than allowing high efforts to consume almost the entire cap.
+            # Manual thinking requires 1024 <= budget_tokens < max_tokens.
+            # Shrink the usual response reserve before giving up thinking.
             response_reserve = max(1024, (max_tokens + 3) // 4)
-            budget = min(budget, max_tokens - response_reserve)
-            if budget < 1024:
-                raise ValueError(
-                    "thinking requires max_output_tokens of at least 2048 "
-                    "to leave room for the final response"
-                )
+            budget = min(budget, max(_MIN_THINKING_BUDGET, max_tokens - response_reserve))
             params["thinking"] = {"type": "enabled", "budget_tokens": budget}
         if prompt_cache_enabled():
             apply_cache_breakpoints(params)
@@ -253,8 +248,7 @@ class AnthropicClient(LLMClientBase):
             system_message: Optional system message
             api_messages: List of messages in Anthropic format
             tools: Optional list of tools
-            thinking_enabled: When True, add ``thinking`` config with an
-                8000-token budget (Anthropic native extended thinking).
+            thinking_enabled: Request extended thinking when the output cap allows it.
 
         Returns:
             Anthropic Message response
