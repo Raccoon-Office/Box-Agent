@@ -1,7 +1,6 @@
 """Resource retention changes history only after compaction has triggered."""
 import json
 from hashlib import sha256
-from threading import get_ident
 
 import pytest
 
@@ -319,7 +318,7 @@ def test_skill_already_in_verified_effective_system_is_not_restored(tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_compaction_validates_skill_sources_off_the_event_loop(tmp_path, monkeypatch):
+async def test_compaction_reuses_loaded_skill_without_source_validation(tmp_path, monkeypatch):
     from box_agent.context_input import DefaultContextEngine
 
     runtime, context, history = skill_context(tmp_path)
@@ -328,7 +327,7 @@ async def test_compaction_validates_skill_sources_off_the_event_loop(tmp_path, m
     calls = []
 
     def tracked(names):
-        calls.append((get_ident(), names))
+        calls.append(names)
         return validate(names)
 
     monkeypatch.setattr(runtime.loader, 'validate_references', tracked)
@@ -336,11 +335,11 @@ async def test_compaction_validates_skill_sources_off_the_event_loop(tmp_path, m
     engine.configure_run(skill_engine=runtime)
     result = await engine.acompact_history(history, history[:2])
 
-    (thread, names), = calls
-    assert thread != get_ident() and names == ('analysis',)
+    assert not calls
     assert 'ANALYSIS_BODY' in result[-1].content
 
     tightened = await engine.acompact_history(history, history[:2], token_limit=900)
+    assert not calls
     assert 'ANALYSIS_BODY' not in tightened[-1].content and 'Use get_skill' in tightened[-1].content
 
 

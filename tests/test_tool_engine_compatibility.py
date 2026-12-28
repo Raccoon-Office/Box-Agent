@@ -504,7 +504,7 @@ def _assert_schema_contract(tools, profile):
     expected["get_skill"]["schema"]["input_schema"]["properties"].update({
         "offset": {"type": "integer", "minimum": 0, "description": "Zero-based line offset; omit to read the whole Skill when it fits."},
         "limit": {"type": "integer", "minimum": 1, "description": "Maximum lines for a bounded page."},
-        "revision": {"type": "string", "description": "Version returned by a previous page; restart if it changed."},
+        "revision": {"type": "string", "description": "Optional reference from a previous page."},
     })
     expected.update(deepcopy(_BACKGROUND_OUTPUT_SCHEMA_CHANGES["controls"]))
     index = build_tool_name_index(tools)
@@ -552,20 +552,6 @@ def _assert_schema_contract(tools, profile):
             }
         if tool.name == "tool_search":
             entry["schema"] = _CONNECTOR_SEARCH_SCHEMA
-        if tool.name == "get_skill":
-            anchor = "Use list_skills for names and availability. "
-            entry["schema"]["description"] = entry["schema"]["description"].replace(anchor, anchor + (
-                "After compaction, reread a missing method before resuming its work; a summary is insufficient. "
-                "Only for an unrelated method, set not_needed_reason to explicitly defer it for this turn. "
-                "Track every required deliverable in the method and verify each once, including separate audit "
-                "receipts and sidecar files; values embedded in another report do not replace required files. "
-                "Reuse successful checks for unchanged inputs and files only when they cover the same requirements; "
-                "confirm the delivery checklist before finishing without repeating those checks. "
-            ))
-            entry["schema"]["input_schema"]["properties"]["not_needed_reason"] = {
-                "type": "string", "minLength": 1,
-                "description": "Only when a previously read method is missing after compaction AND unrelated to this turn: explain why it is not needed instead of reading it. Do not use this for a method the user asks to resume.",
-            }
         if tool.name == "query_jsonl":
             items = entry["schema"]["input_schema"]["properties"]["fields"]["items"]
             assert items.pop("pattern") == "^/"

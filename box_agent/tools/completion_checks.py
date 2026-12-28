@@ -96,6 +96,8 @@ class CompletionChecks:
                 try:
                     tool = restorers[name]
                     gate = await tool.restore_completion_gate(context, state)
+                    if gate is None:  # The tool retired this checkpoint.
+                        continue
                     checks.gates[name] = gate
                     checks._tool_gates[id(tool)] = gate
                 except Exception as exc:

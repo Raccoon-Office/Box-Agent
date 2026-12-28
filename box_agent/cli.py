@@ -80,6 +80,7 @@ from box_agent.tools.browser_runtime_scope import set_browser_session_key
 from box_agent.tools.jupyter_tool import JupyterSandboxTool, SandboxStatusTool
 from box_agent.tools.mcp_loader import cleanup_mcp_connections
 from box_agent.tools.skill_preload import (
+    prepare_skill_invocation,
     resolve_explicit_skill_invocation,
 )
 from box_agent.tools.setup import (
@@ -2453,9 +2454,7 @@ async def run_agent(
                 return agent_session.skill_selector.matched_skill_names
 
             async def _select_cli_skills(user_input: str) -> None:
-                if agent_session.skill_loader is not None:
-                    await agent_session.skill_loader.areload()
-                explicit = resolve_explicit_skill_invocation(agent_session.skill_loader, user_input)
+                explicit = await prepare_skill_invocation(agent_session.skill_loader, user_input)
                 agent_session.explicitly_allowed_skill_names.clear()
                 if explicit is not None:
                     agent_session.explicitly_allowed_skill_names.add(explicit.name)

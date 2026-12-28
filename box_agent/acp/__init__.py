@@ -244,7 +244,7 @@ from box_agent.task_registry import (
     finish_task,
     register_artifact_revision,
 )
-from box_agent.tools.skill_preload import explicit_skill_name, resolve_explicit_skill_invocation
+from box_agent.tools.skill_preload import prepare_skill_invocation, resolve_explicit_skill_invocation
 from box_agent.acp.action_hints import (
     ActionHintStreamNormalizer,
     build_action_hints_prompt,
@@ -526,20 +526,20 @@ def _meta_string(meta: Any, *keys: str) -> str:
     return ""
 
 
-def _meta_string_list(meta: Any, *keys: str, limit: int = 8) -> list[str]:
+def _meta_string_list(meta: Any, *keys: str, limit: int | None = None) -> list[str]:
     if not isinstance(meta, dict):
         return []
     for key in keys:
         value = meta.get(key)
         if not isinstance(value, list):
             continue
-        result: list[str] = []
+        result: dict[str, None] = {}
         for item in value:
-            if isinstance(item, str) and item.strip() and item.strip() not in result:
-                result.append(item.strip())
-            if len(result) >= limit:
+            if isinstance(item, str) and item.strip():
+                result[item.strip()] = None
+            if limit is not None and len(result) >= limit:
                 break
-        return result
+        return list(result)
     return []
 
 
@@ -5319,23 +5319,13 @@ class BoxACPAgent:
                 raise
             return PromptResponse(stop_reason="cancelled", field_meta={"ok": True})
 
-        # An expert's ordinary turns use its published catalog. Explicit
-        # selections, list_skills and get_skill can request fresh sources.
-        requested_host_skills = _meta_string_list(prompt_meta, "selected_skill_names", limit=8)
-        # Use the same case-insensitive selector for the refresh decision and
-        # the actual invocation. Unknown names can still be newly uploaded.
-        explicit_skill = (resolve_explicit_skill_invocation(state.skill_loader, plan_detection_text)
-                          if state.expert_context is not None else None)
-        slash_skill = explicit_skill.name if explicit_skill else explicit_skill_name(plan_detection_text)
-        requested_skills = (*requested_host_skills, *((slash_skill,) if slash_skill else ()))
-        if state.skill_loader and (
-            state.expert_context is None
-            or (requested_skills and not state.skill_loader.can_read_directly(requested_skills))
-        ):
-            try:
-                await state.skill_loader.areload()
-            except Exception as exc:
-                log.warn("skills/reload_error", session_id=session_id, message=str(exc))
+        requested_host_skills = _meta_string_list(prompt_meta, "selected_skill_names")
+        try:
+            explicit_skill = await prepare_skill_invocation(
+                state.skill_loader, plan_detection_text, tuple(requested_host_skills),
+            )
+        except Exception as exc:
+            log.warn("skills/reload_error", session_id=session_id, message=str(exc))
             explicit_skill = resolve_explicit_skill_invocation(state.skill_loader, plan_detection_text)
         if (
             explicit_skill is not None

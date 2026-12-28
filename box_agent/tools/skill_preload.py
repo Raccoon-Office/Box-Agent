@@ -68,6 +68,18 @@ def resolve_explicit_skill_invocation(
     return skill
 
 
+async def prepare_skill_invocation(
+    loader: SkillLoader | None, text: str, selected: tuple[str, ...] = (),
+) -> Skill | None:
+    """Resolve known slash names case-insensitively and discover newly uploaded ones."""
+    if loader is None:
+        return None
+    explicit = resolve_explicit_skill_invocation(loader, text)
+    name = explicit.name if explicit else explicit_skill_name(text)
+    await loader.prepare_turn((*selected, name) if name else tuple(selected))
+    return resolve_explicit_skill_invocation(loader, text)
+
+
 def strip_auto_loaded_skills(system_prompt: str) -> str:
     marker = f"\n\n{AUTO_LOADED_SKILLS_HEADING}\n"
     if marker in system_prompt:

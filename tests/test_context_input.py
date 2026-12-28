@@ -333,6 +333,7 @@ def test_paging_requires_reader_access_to_selected_skills(runtime):
     runtime.loader.get_skill("demo").skill_path.write_text(
         "---\nname: demo\ndescription: example\n---\n" + "METHOD_BODY\n" * 3000,
     )
+    runtime.loader.discover_skills()
     runtime.select(["demo"])
     allowed = set()
     tool = GetSkillTool(runtime.loader, skill_access_filter=lambda skill: skill.name in allowed)

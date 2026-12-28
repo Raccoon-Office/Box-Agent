@@ -340,32 +340,22 @@ measuring the budget. This does not add a summary model call, change the trigger
 or truncate protected user input or tool-call groups. If that protected context
 still cannot fit, the existing budget error remains.
 
-In versions 2 and 3, `get_skill` owns a per-turn recovery check. If previously delivered
-instructions are absent, execution must first reread the relevant method. Readers,
-discovery, table validation and user decisions remain available. For an unrelated
-method only, `get_skill(skill_name=..., not_needed_reason=...)` explicitly defers it
-for this turn without recording a read. Current selections, dependencies and
-methods named by the current user input cannot be deferred. A new turn or user
-supplement reopens the decision; an interactive pause preserves its checkpoint.
-Start a read with just `skill_name`. The OpenAI function explicitly keeps optional
-fields optional (`strict: false`). If a provider fills every field, the complete
-page tuple (`offset`, `limit`, `revision`) takes precedence over a deferral reason.
-The read still checks access, page bounds and revision. An empty revision is
-treated as absent only at offset zero. A deferral alone still needs a checkpoint.
+Ordinary requests, compaction and `get_skill` reuse the instructions in the
+published Skill catalog. Editing a file alone does not refresh an active catalog.
+Discovery, installation or an explicit refresh can publish a new catalog.
+New turns apply enable/disable settings and check managed plugin activation when selected.
+The host's selected Skill names are deduplicated in order without dropping entries after eight.
+Explicit tool reads can use the remaining model input capacity beyond the automatic injection allowance.
+User-specific experience, when enabled, still uses its private document provider.
+Permissions, disabled Skills and dependency scope still apply. A page revision
+identifies returned content for history and deduplication. It does not prevent
+reading another page. Only matching, visible instructions count as a full read.
 
-A step makes no progress if it only skips Skill retries, repeats the same
-pages, or repeats invalid arguments or rejected deferrals for the same Skill.
-After two consecutive such steps, the next model request offers other tools and omits
-`get_skill` if alternatives exist. The session tool set stays intact. A new
-user instruction clears the streak. Different pages and independent work
-also reset it.
-
-A partially read method needs its previously delivered pages again, not unread pages.
-Partial rereads cannot recover a previously complete method; summaries never count
-as reads. Required deliverables,
-including separate receipts, must be checked against the full method before
-completion. Applicability and prose requirements still require model judgment;
-the recovery check does not claim to validate every arbitrary Skill instruction.
+If compaction drops a method, the model can request it again when useful.
+Missing pages do not block work or completion, including for paused sessions
+with a legacy recovery checkpoint. Repeated requests do not hide `get_skill`.
+Start with `skill_name` and follow `next_offset` for more lines. The model
+remains responsible for checking required files and separate receipts.
 
 Recovery guidance treats a compacted summary as a source locator, not evidence.
 Before reusing facts across tasks or changing an artifact after compaction, the
@@ -373,8 +363,7 @@ model must use a tool to reopen the relevant source or verified report, then
 read back the resulting artifact. A summary or earlier assistant prose does not
 count as that readback. A list of excluded IDs or a mixed-status group does not
 establish each record's status; preserve the grouping unless the source provides
-the individual mapping, and omit optional details that cannot be verified. Deferring an
-old method does not waive this source check. User prohibitions on installation,
+the individual mapping, and omit optional details that cannot be verified. User prohibitions on installation,
 network access and delegation continue to apply during recovery and tool errors;
 general setup advice does not override them. Use existing permitted capabilities
 or report the blocker. These are model instructions, not a deterministic semantic

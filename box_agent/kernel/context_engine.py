@@ -1959,7 +1959,8 @@ def request_input_tokens(messages: list[Message], tools: Any, *, llm: Any | None
 
 def skill_reference_budget_chars(messages: list[Message], tools: Any, token_limit: int,
                                  output_tokens: int = 0, *, llm: Any | None = None,
-                                 calibration: ContextTokenCalibration | None = None) -> int:
+                                 calibration: ContextTokenCalibration | None = None,
+                                 explicit_read: bool = False) -> int:
     """Allocate from the safe *input* limit; model output was already reserved.
 
     ``output_tokens`` remains accepted for caller compatibility. The fixed
@@ -1968,4 +1969,6 @@ def skill_reference_budget_chars(messages: list[Message], tools: Any, token_limi
     estimated = request_input_tokens(messages, tools, llm=llm, calibration=calibration)
     spare_tokens = max(0, token_limit - estimated - REQUEST_INPUT_HEADROOM_TOKENS)
     ratio = calibration.ratio(llm) if calibration is not None else 1.0
-    return min(SKILL_REFERENCE_BUDGET_CHARS, math.floor(spare_tokens / ratio) * 4)
+    available = math.floor(spare_tokens / ratio) * 4
+    # Limit automatic injection. A requested page can use the actual remaining input.
+    return available if explicit_read else min(SKILL_REFERENCE_BUDGET_CHARS, available)

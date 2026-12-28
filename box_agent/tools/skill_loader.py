@@ -376,6 +376,9 @@ class _SkillCatalog:
     # Lookup only. A previous name must not create a second recommendation or card.
     legacy_names: dict[str, str] = field(default_factory=dict)
 
+    # Replacing the catalog (including a change of scope) starts a fresh cache.
+    snapshots: dict[str, SkillReferenceSnapshot] = field(default_factory=dict, init=False, compare=False, repr=False)
+
     def get_skill(self, name: str, *, include_disabled: bool = False) -> Optional[Skill]:
         pool = (self.all_skills or self.enabled) if include_disabled else self.enabled
         if name in pool or name not in self.legacy_names:
@@ -653,6 +656,27 @@ class SkillLoader:
             finally:
                 self._validation_local.in_transaction = previous
 
+    def loaded_references(self, names: tuple[str, ...]) -> SkillValidation | None:
+        """Reuse published instructions. Only unresolved discovery needs a worker."""
+        from ..skill_runtime import SkillRuntime
+
+        catalog = self._catalog
+        results: dict[str, SkillReferenceSnapshot | SkillDependencyError] = {}
+        for name in dict.fromkeys(names):
+            try:
+                for skill in resolve_required_skills(catalog, [name]):
+                    if self._needs_user_lookup(skill.name):
+                        return None
+                    if skill.name not in catalog.snapshots:
+                        catalog.snapshots[skill.name] = SkillRuntime.snapshot(skill, catalog)
+                    results[skill.name] = catalog.snapshots[skill.name]
+            except SkillDependencyError as exc:
+                # Incomplete installations can be repaired or uploaded while the session runs.
+                if exc.code in {"SKILL_NOT_FOUND", "SKILL_BROKEN", "SKILL_DEPENDENCY_IDENTITY_MISMATCH"}:
+                    return None
+                results[name] = exc
+        return SkillValidation(results, catalog)
+
     def validate_references(self, names: tuple[str, ...]) -> SkillValidation:
         """Resolve one source batch without borrowing any session state."""
         from ..skill_runtime import SkillRuntime
@@ -663,14 +687,14 @@ class SkillLoader:
         self._validation_local.projection_unavailable = False
         try:
             with self.source_transaction():
-                runtime = SkillRuntime(self)
                 results: dict[str, SkillReferenceSnapshot | SkillDependencyError] = {}
                 for name in dict.fromkeys(names):
                     try:
                         for skill in resolve_required_skills(self, [name]):
                             if skill.name not in results:
                                 try:
-                                    results[skill.name] = runtime.resolve_reference(skill.name)
+                                    self.verify_skill_source(skill)
+                                    results[skill.name] = SkillRuntime.snapshot(skill, self._catalog)
                                 except SkillDependencyError as exc:
                                     results[skill.name] = exc
                                     if exc.code in {"SKILL_SOURCE_CHANGED", "SKILL_SOURCE_UNAVAILABLE"}:
@@ -852,6 +876,34 @@ class SkillLoader:
             # source bytes sampled before this call (especially paged reads).
             if task is not prior_task and all(name in result.references for name in names):
                 return result
+
+    async def prepare_turn(self, requested: tuple[str, ...]) -> None:
+        """Honor enable/disable changes without polling Skill files on each turn."""
+        if self._skill_settings_path is not None:
+            try:
+                signature = await asyncio.wait_for(
+                    asyncio.to_thread(self._file_signature, self._skill_settings_path),
+                    self.validation_timeout_seconds,
+                )
+            except asyncio.TimeoutError:
+                # Keep the published catalog usable when the settings volume stalls.
+                return
+            if signature != self._skill_settings_signature:
+                await self.areload()
+                return
+        if not requested:
+            return
+        # Selecting a managed plugin also requires its current activation grant.
+        for name in requested:
+            skill = self.get_skill(name)
+            if skill and skill.skill_path and (
+                skill.source == "plugin" or skill.skill_path in self._desktop_files
+                or (self._standard_plugin_skills and skill.skill_path.is_relative_to(self._standard_plugin_skills))
+            ):
+                await self.avalidate_references((), allow_stale=False)
+                return
+        if self.loaded_references(requested) is None:
+            await self.areload()
 
     async def areload(self) -> None:
         await self.avalidate_references(())

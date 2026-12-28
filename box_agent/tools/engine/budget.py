@@ -139,8 +139,6 @@ class ToolBudgetState:
     input_file_signatures: dict[str, tuple[int, int]] = field(default_factory=dict)
     generated_paths: set[str] = field(default_factory=set)
     _seen_user_message_ids: set[int] = field(default_factory=set)
-    _stalled_skill_steps: int = 0
-    _last_skill_step: tuple = ()
     _completion_failures: int = 0
     _last_receipt: bytes | None = None
     _failed_operations: dict[bytes, tuple[bytes, int]] = field(default_factory=dict)
@@ -272,8 +270,6 @@ class ToolBudgetState:
             for msg in unseen
         ):
             self._failed_operations.clear()
-            self._stalled_skill_steps = 0
-            self._last_skill_step = ()
             self._reset_receipts()
             self._inspections.clear()
             self._recent_checks.clear()
@@ -306,47 +302,6 @@ class ToolBudgetState:
         finally:
             self.browser_on_local_url, self.last_local_browser_url = previous
 
-    def observe_skill_step(self, calls: list[ToolCallRecord]) -> None:
-        """Count steps spent only on skipped retries or unchanged Skill results."""
-        observations = []
-        for call in calls:
-            if not isinstance(call.target, GetSkillTool) or call.execution_result is None:
-                break
-            result = call.execution_result
-            raw = result.raw_output or {}
-            if raw.get("code") == "REPEATED_TOOL_FAILURE":
-                continue
-            if not result.success:
-                # Invalid arguments never execute. Changing just the text of a
-                # rejected deferral also evades the ordinary exact-retry check.
-                invalid = raw.get("code") == "INVALID_TOOL_ARGUMENTS"
-                if call.invoked and (invalid or "not_needed_reason" in call.arguments):
-                    name = call.arguments.get("skill_name")
-                    observations.append(("invalid", name if isinstance(name, str) else None))
-                    continue
-                break
-            page = raw.get("skill_reference")
-            if not isinstance(page, dict) or not {"name", "revision", "offset", "end_offset"} <= page.keys():
-                break
-            observations.append((page["name"], page["revision"], page["offset"], page["end_offset"]))
-        else:
-            current = tuple(observations)
-            unchanged = not current or current == self._last_skill_step
-            self._stalled_skill_steps = self._stalled_skill_steps + 1 if calls and unchanged else 0
-            self._last_skill_step = current
-            return
-        self._stalled_skill_steps = 0
-        self._last_skill_step = ()
-
-    def take_skill_pause(self, messages: Iterable[Any], workspace_dir: str | None) -> bool:
-        if self._stalled_skill_steps < 2:
-            return False
-        # A supplement reopens retries before the next request is prepared.
-        self.sync_user_messages(messages, workspace_dir=workspace_dir)
-        pause = self._stalled_skill_steps >= 2
-        self._stalled_skill_steps = 0
-        return pause
-
     def _reset_receipts(self) -> None:
         self._completion_failures = 0
         self._last_receipt = None
@@ -364,6 +319,10 @@ class ToolBudgetState:
                 self._reset_receipts()
             return result
         key = _operation_key(call)
+        if isinstance(call.target, GetSkillTool) and (result.raw_output or {}).get("code") == "SKILL_VALIDATION_TIMEOUT":
+            # A pending discovery can finish without a change to the tool arguments.
+            self._failed_operations.pop(key, None)
+            return result
         message = _failure_identity(call.name, result.error or result.content)
         error = sha256(message.encode("utf-8", "surrogatepass")).digest()
         previous, count = self._failed_operations.pop(key, (None, 0))

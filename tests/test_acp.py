@@ -1468,7 +1468,7 @@ async def test_slow_skill_validation_keeps_other_acp_updates_and_control_respons
     agent = BoxACPAgent(conn, config, DoneLLM(), tools, "system", skill_loader=loader)
     first = await agent.new_session(**acp_params(SimpleNamespace(cwd=None, field_meta={"session_mode": "general"})))
     second = await agent.new_session(**acp_params(SimpleNamespace(cwd=None, field_meta={"session_mode": "general"})))
-    # Seed an actual source-verified snapshot, without recording a delivery.
+    # Seed a published snapshot without recording a delivery.
     await SkillRuntime(loader).avalidate_references(("demo",))
     loader.validation_timeout_seconds = 0.05
     agent._sessions[first.sessionId].agent.skill_runtime.validation_timeout_seconds = 0.05
@@ -1502,6 +1502,9 @@ async def test_slow_skill_validation_keeps_other_acp_updates_and_control_respons
 
         monkeypatch.setattr(loader, "read_skill_bytes", slow)
 
+    # Trigger the slow operation explicitly. A normal read reuses the loaded body.
+    refresh = await loader.avalidate_references(("demo",), allow_stale=False)
+    assert refresh.timed_out and entered.is_set()
     prompt = asyncio.create_task(agent.prompt(**acp_params(SimpleNamespace(
         sessionId=first.sessionId, prompt=[{"text": "/demo task"}],
     ))))
@@ -7737,7 +7740,8 @@ async def test_acp_disabled_skill_stays_out_of_automatic_context(tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_acp_host_selection_records_exact_skill_before_run(tmp_path):
+@pytest.mark.parametrize("extra_count", [0, 9])
+async def test_acp_host_selection_records_exact_skill_before_run(tmp_path, extra_count):
     skills_dir = tmp_path / "skills"
     pptx_dir = skills_dir / "pptx"
     pptx_dir.mkdir(parents=True)
@@ -7750,6 +7754,13 @@ async def test_acp_host_selection_records_exact_skill_before_run(tmp_path):
         "# PPTX FULL RULES\n",
         encoding="utf-8",
     )
+    selected = ["pptx"]
+    for index in range(extra_count):
+        name = f"method-{index}"
+        directory = skills_dir / name
+        directory.mkdir()
+        (directory / "SKILL.md").write_text(f"---\nname: {name}\ndescription: Example\n---\nRULES")
+        selected.append(name)
     skill_loader = SkillLoader(skills_dir)
     skill_loader.discover_skills()
     config = Config(
@@ -7780,12 +7791,12 @@ async def test_acp_host_selection_records_exact_skill_before_run(tmp_path):
         **acp_params(SimpleNamespace(
             sessionId=session.sessionId,
             prompt=[{"text": "继续"}],
-            field_meta={"selected_skill_names": ["pptx"]},
+            field_meta={"selected_skill_names": [*selected, "pptx"]},
         ))
     )
 
     assert "completion_gate" not in captured["kwargs"]
-    assert agent._sessions[session.sessionId].agent.skill_runtime.state.selected == ("pptx",)
+    assert agent._sessions[session.sessionId].agent.skill_runtime.state.selected == tuple(selected)
 
 
 @pytest.mark.asyncio
