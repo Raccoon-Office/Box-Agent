@@ -368,7 +368,8 @@ class ReadTool(Tool):
         return (
             "Read plain text without line numbers. Omit offset, limit and byte_offset for the default 256 KiB window. "
             "Use offset/limit for line paging or byte_offset (even 0) for byte paging. "
-            f"{self._FORMAT_GUIDANCE}outside the Monty sandbox."
+            f"{self._FORMAT_GUIDANCE}(from docx import Document) outside run_code, "
+            "via execute_code or bash when available."
         )
 
     @property

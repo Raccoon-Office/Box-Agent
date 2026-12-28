@@ -3112,7 +3112,9 @@ def test_hidden_script_help_uses_tool_guidance_and_does_not_extend_waits(tmp_pat
     assert code == view.to_openai_schema()["function"]["parameters"]["properties"]["code"]["description"]
     assert "Tool waits cannot extend the script deadline" in view.description
     assert "300000" in code and "timeout_ms" in code
-    for hint in ("limit=10", "python-docx", "Decode .eml", "next chunk_index in the text receipt",
+    assert "python-docx (from docx import Document) outside run_code" in code
+    assert "Monty sandbox" not in code
+    for hint in ("limit=10", "Decode .eml", "next chunk_index in the text receipt",
                  "runtime handles billing confirmation", "Stream and inspect a JSONL/NDJSON file"):
         assert hint in code
     for conflict in ("300s", "find . -mindepth", "call this tool directly", "next_chunk_index", "LINE_NUMBER|"):
