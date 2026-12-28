@@ -42,7 +42,7 @@ from .project_context import (
 from .session_prompts import (
     GENERAL_DIRECTORY_ORGANIZATION_PROMPT,
     build_action_hints_prompt, build_follow_up_suggestions_prompt,
-    is_memory_scarce, is_playwright_unavailable,
+    is_playwright_unavailable,
     is_playwright_unavailable_from_env_context,
 )
 from .user_paths import state_path
@@ -694,12 +694,7 @@ def _filesystem_access_prompt(workspace: Path, policy: CapabilityPolicy | None) 
 
 
 def _build_action_hints_prompt(config, memory, env_context: EnvContext | None = None) -> str:
-    """Detect onboarding / browser-tools scenarios and build the hint contract."""
-    from .memory import ExternalMemoryBackend
-
-    memory_scarce = (not isinstance(memory, ExternalMemoryBackend)
-                     and is_memory_scarce(memory.read_core() if memory else None))
-
+    """Build hints for settings available in the SH web client."""
     try:
         _host_mcp = os.environ.get("BOX_AGENT_MCP_CONFIG_PATH", "").strip()
         _user_mcp = (
@@ -719,7 +714,7 @@ def _build_action_hints_prompt(config, memory, env_context: EnvContext | None = 
     ) or is_playwright_unavailable_from_env_context(env_context)
 
     return build_action_hints_prompt(
-        memory_scarce=memory_scarce,
+        memory_scarce=False,  # SH Web has no personal memory settings page.
         playwright_unavailable=playwright_unavailable,
     )
 
