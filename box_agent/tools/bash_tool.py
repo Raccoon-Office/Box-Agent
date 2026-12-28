@@ -728,6 +728,7 @@ def attach_process_job(
     command: str,
     owner_id: str | None = None,
     lifetime: str = BASH_LIFETIME_TURN,
+    service: bool = False,
     entry: str = "explicit",
     job_id: str | None = None,
     invocation_context: ToolInvocationContext | None = None,
@@ -795,6 +796,7 @@ def attach_process_job(
 
     job = registry.register_job(
         kind="bash",
+        service=service or lifetime == BASH_LIFETIME_RUNTIME,
         label=command,
         owner_id=owner_id,
         lifetime=lifetime,  # type: ignore[arg-type]
@@ -1402,7 +1404,7 @@ class BashTool(JobAwareTool):
         description = f"""Execute {shell} commands for builds, tests, git, scripts and processes. Commands still running after {self.default_timeout_seconds}s move to a background job. The shell's exit code determines the result. Output is collected for up to 500ms after shell exit. Use wait explicitly to wait for child processes.
 For independent slow commands (e.g. separate test suites with isolated outputs), use separate calls in one response. Set run_in_background=true on the first and start the next immediately. Foreground calls and commands joined with && run serially. Wait for each result before using its output.
 Call directly once the command and target are clear, including an explicit request to continue. The runtime handles permission and dangerous-command confirmation.
-Use only application-managed Python, Node and Git. Follow local_environment shell changes. If missing, prepare the managed Python through local_environment or request the needed capability with local_environment(action="ensure"); join an active installation. Do not use or install alternate runtimes. Example: {python} -u -m http.server 0 --bind 127.0.0.1.
+Use only application-managed Python, Node and Git. Follow local_environment shell changes. If missing, prepare the managed Python through local_environment or request the needed capability with local_environment(action="ensure"); join an active installation. Do not use or install alternate runtimes. Preview example (run_in_background=true, service=true): {python} -u -m http.server 0 --bind 127.0.0.1.
 If the user forbids installation, avoid provisioning, including automatic downloads by npx/uvx. Read-only version/import/location probes remain allowed. Use existing capabilities or report the blocker.
 Read text with read_file; use glob/grep when available or search_files for routine searches. Use bash rg only for specialized operations such as exact counts. List one level with {listing}.
 Do not commit, push, amend, rebase, stash, reset, clean, overwrite uncommitted work, force, skip hooks or change git config without explicit request."""
@@ -1433,14 +1435,22 @@ Use && for dependent steps. grep/rg exit 1 means no matches; diff exit 1 means d
                     "description": "Return job_id immediately. Inspect with job_output or stop with job_kill.",
                     "default": False,
                 },
+                "service": {
+                    "type": "boolean",
+                    "default": False,
+                    "description": (
+                        "Set true with run_in_background=true for servers (including temporary HTTP previews). "
+                        "Verify readiness without waiting for exit. The turn waits for ordinary jobs only."
+                    ),
+                },
                 "lifetime": {
                     "type": "string",
                     "enum": [BASH_LIFETIME_TURN, BASH_LIFETIME_RUNTIME],
                     "default": BASH_LIFETIME_TURN,
                     "description": (
-                        "The turn waits for background jobs by default. For a requested persistent "
-                        "service only, use runtime with run_in_background=true. Verify the URL and "
-                        "report it with the job_id. Stops on job_kill or runtime exit."
+                        "turn cleans up temporary services at turn end. Only for user-requested persistent "
+                        "services, use runtime with run_in_background=true. Verify and report URL and job_id. "
+                        "Stops on job_kill or runtime exit."
                     ),
                 },
             },
@@ -1453,12 +1463,18 @@ Use && for dependent steps. grep/rg exit 1 means no matches; diff exit 1 means d
         command: str,
         *,
         run_in_background: bool = False,
+        service: bool = False,
         lifetime: str = BASH_LIFETIME_TURN,
         _invocation_context: ToolInvocationContext | None = None,
     ) -> ToolResult:
         # Take one-shot consent before any preflight await or early return.
         # A filesystem retry receives it again only from this permission chain.
         approvals, self._approved_safety_commands = self._approved_safety_commands, set()
+        if not isinstance(service, bool) or (service and run_in_background is not True):
+            return _bash_failure(
+                "service must be a boolean. Set run_in_background=true for a service.",
+                exit_code=-1, raw_output={"code": "INVALID_TOOL_ARGUMENTS"},
+            )
         if lifetime not in (BASH_LIFETIME_TURN, BASH_LIFETIME_RUNTIME) or (
             lifetime == BASH_LIFETIME_RUNTIME and not run_in_background
         ):
@@ -1483,7 +1499,7 @@ Use && for dependent steps. grep/rg exit 1 means no matches; diff exit 1 means d
                     return _bash_failure(str(exc), exit_code=-1, raw_output={"code": exc.code})
         return await self._execute_command(
             command, approvals=approvals, run_in_background=run_in_background, lifetime=lifetime,
-            invocation_context=_invocation_context,
+            service=service, invocation_context=_invocation_context,
         )
 
     async def _execute_command(
@@ -1492,6 +1508,7 @@ Use && for dependent steps. grep/rg exit 1 means no matches; diff exit 1 means d
         *,
         approvals: set[str],
         run_in_background: bool = False,
+        service: bool = False,
         lifetime: str = BASH_LIFETIME_TURN,
         invocation_context: ToolInvocationContext | None = None,
     ) -> ToolResult:
@@ -1826,6 +1843,7 @@ Use && for dependent steps. grep/rg exit 1 means no matches; diff exit 1 means d
                     owner_id=self.process_owner_id,
                     entry="explicit",
                     lifetime=lifetime,
+                    service=service,
                     on_exit=finalize,
                     invocation_context=invocation_context,
                     origin_tool_name=self.name,
@@ -1842,6 +1860,7 @@ Use && for dependent steps. grep/rg exit 1 means no matches; diff exit 1 means d
                         "code": "BACKGROUND_JOB_STARTED",
                         "job_id": job.job_id,
                         "kind": "bash",
+                        **({"service": True} if job.service else {}),
                     },
                 )
 

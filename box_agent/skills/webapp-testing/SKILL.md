@@ -83,7 +83,7 @@ with sync_playwright() as p:
 ✅ **Do** wait for `page.wait_for_load_state('networkidle')` before inspection
 
 ❌ **Don't** open local pages with `file://` or reserve a fixed preview port
-✅ **Do** start `${BOX_AGENT_PYTHON:-python3} -u -m http.server 0 --bind 127.0.0.1 --directory <dir>` with the background bash tool and read the selected port with `job_output`. Open `http://127.0.0.1:<port>/...` and stop the service with `job_kill` after validation. The turn waits for background jobs.
+✅ **Do** start `${BOX_AGENT_PYTHON:-python3} -u -m http.server 0 --bind 127.0.0.1 --directory <dir>` with `bash` using `run_in_background=true` and `service=true`. Read the selected port with `job_output`. Open `http://127.0.0.1:<port>/...` and stop the service with `job_kill` after validation. Temporary services are cleaned up at turn end without waiting for exit.
 
 ## Best Practices
 

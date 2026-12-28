@@ -15,7 +15,8 @@ def test_static_html_guidance_uses_ephemeral_http_and_cleanup() -> None:
     assert "http.server 0 --bind 127.0.0.1" in instructions
     assert "job_output" in instructions
     assert "job_kill" in instructions
-    assert "lifetime=" not in instructions and "turn waits" in instructions
+    assert "run_in_background=true" in instructions and "service=true" in instructions
+    assert "lifetime=" not in instructions and "without waiting for exit" in instructions
     assert "Using file:// URLs for local HTML" not in instructions
 
 

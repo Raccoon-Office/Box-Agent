@@ -1614,6 +1614,7 @@ def test_file_delivery_prompt_uses_dynamic_loopback_preview_and_reclaims_it():
 
     assert "不要用浏览器打开 `file://`" in prompt
     assert "http.server 0 --bind 127.0.0.1" in prompt
+    assert "service=true" in prompt and "run_in_background=true" in prompt
     assert "job_output" in prompt
     assert "job_kill" in prompt and "lifetime=runtime" in prompt and "tmux" not in prompt
     assert "lifetime=runtime" not in build_file_delivery_prompt(tools={"read_file"})
@@ -5268,7 +5269,7 @@ async def test_runtime_preview_survives_followup_until_stopped_or_shutdown(tmp_p
             }), 5)
             assert response["stopReason"] == "end_turn"
         job, = host._sessions[handle].job_registry.list_jobs()
-        assert job.lifetime == "runtime" and job.is_active
+        assert job.lifetime == "runtime" and job.is_active and job.service
         for _ in range(150):
             result = await tools["job_output"].execute(job_id=job.job_id)
             if " port " in result.content:

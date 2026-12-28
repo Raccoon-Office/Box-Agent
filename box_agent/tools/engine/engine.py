@@ -432,7 +432,7 @@ class DefaultToolEngine:
             call.rejection = control.blocked_reason
         elif getattr(call.target, "ends_turn_on_success", False) and (
             (has_plugin_jobs := ((jobs := current_jobs()) is not None and bool(jobs.pending)))
-            or (self._job_registry is not None and self._job_registry.has_active_turn_jobs())
+            or (self._job_registry is not None and self._job_registry.has_blocking_turn_jobs())
         ):
             # A user reply starts a new turn. Never strand a worker or its result
             # on the far side of that boundary. No question has been sent yet.
