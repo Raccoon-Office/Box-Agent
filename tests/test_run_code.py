@@ -1584,6 +1584,41 @@ async def test_truncation_does_not_hide_later_error_or_bypass_denial(tmp_path):
 
 
 @requires_monty
+@pytest.mark.parametrize("redact_outer", [False, True])
+async def test_hidden_timeout_preserves_filtered_prints_from_completed_children(tmp_path, monkeypatch, redact_outer):
+    reader = ReadTool(str(tmp_path), False)
+
+    async def read(args, *, context):
+        if args["path"] == "third":
+            await asyncio.Event().wait()
+        return ToolResult(success=True, content="private " + args["path"])
+
+    async def filter_result(ctx):
+        if ctx.payload["tool_name"] == "read_file":
+            return ResultTextDecision.replace("checked")
+        if redact_outer:
+            return ResultTextDecision.replace("", "filtered timeout")
+        return ResultTextDecision.keep()
+
+    monkeypatch.setattr(reader, "_invoke_validated", read)
+    replies = []
+    result = await run(tmp_path, """
+for page in ["first", "second", "third"]:
+    print(page, await tools.read_file(page))
+""", tools={"run_code": RunCodeTool(exposure_mode="hide_all_eligible"), "read_file": reader},
+        specs=(HookSpec("filter", ("tool.after_execution",), "result_text", filter_result),),
+        model_replies=replies, timeout=1)
+    assert not result.success and len(replies) == 1
+    assert "private" not in replies[0] and "checked" not in str(result.raw_output)
+    if redact_outer:
+        assert "filtered timeout" in replies[0] and "checked" not in replies[0]
+    else:
+        assert "timed out" in replies[0] and "3 read_file unconfirmed" in replies[0]
+        assert "Partial output (incomplete):\nfirst checked\nsecond checked" in replies[0]
+        assert "third checked" not in replies[0]
+
+
+@requires_monty
 async def test_truncation_leaves_timeout_unconfirmed_and_withholds_output():
     async def dispatch(name, args):
         await asyncio.Event().wait()
@@ -1808,6 +1843,106 @@ async def test_missing_await_explains_how_to_resolve_future(tmp_path, code):
     (tmp_path / "file").write_text("hi")
     result = await run(tmp_path, code)
     assert not result.success and "await tools." in result.error
+    assert result.raw_output["child_calls"] == 0
+
+
+@requires_monty
+@pytest.mark.parametrize("name", ["asyncio", "json", "pattern"])
+async def test_unknown_names_report_the_missing_symbol(tmp_path, name):
+    result = await run(tmp_path, f"print({name})")
+    assert not result.success
+    assert f"NameError: name '{name}' is not defined" in result.error
+    assert result.raw_output["child_calls"] == 0
+
+
+@requires_monty
+async def test_missing_name_is_catchable_in_the_script(tmp_path):
+    result = await run(tmp_path, """
+try:
+    print(undefined_name)
+except NameError:
+    print("caught")
+""")
+    assert result.success and result.content.strip() == "caught"
+
+
+@requires_monty
+@pytest.mark.parametrize("statement", ["import tools", "from tools import read_file"])
+async def test_tools_import_points_to_preloaded_shortcuts(tmp_path, statement):
+    result = await run(tmp_path, statement)
+    assert not result.success
+    assert "UNSUPPORTED_IMPORT" in result.error and "tools is already available" in result.error
+    assert "await tools." in result.error
+    assert result.raw_output["child_calls"] == 0
+
+
+@requires_monty
+@pytest.mark.parametrize("caught", [True, False])
+async def test_unsupported_wait_for_explains_unstarted_tool(tmp_path, caught):
+    call = 'await asyncio.wait_for(tools.read_file("unused"), 25)'
+    if caught:
+        call = f"try:\n    {call}\nexcept Exception:\n    pass"
+    result = await run(tmp_path, "import asyncio\n" + call)
+    assert not result.success
+    assert "asyncio.wait_for" in result.error and "await tools." in result.error
+    assert "Missing await" not in result.error
+    assert result.raw_output["child_calls"] == 0
+
+
+def test_python_only_examples_match_available_tools(tmp_path):
+    tools = [RunCodeTool(), ReadTool(str(tmp_path), False)]
+    view = DefaultToolEngine(tools={t.name: t for t in tools}).prepare_tools().definitions[0]
+    for schema in (view.to_schema(), view.to_openai_schema()["function"]):
+        assert schema["description"].startswith("PYTHON ONLY")
+        help_text = (schema.get("parameters") or schema["input_schema"])["properties"]["code"]["description"]
+        assert help_text.index('await tools.read_file(path="a.md")') < help_text.index("import asyncio\n")
+        assert '# Wrong (JavaScript): const ' in help_text
+        assert "await tools.bash(" not in help_text
+
+
+@requires_monty
+@pytest.mark.parametrize("code", [
+    'const r = await tools.read_file({path:"a.md"});',
+    'await tools.read_file("a.md", offset:1)',
+    'var x = 1;',
+    'let x = 1;',
+    'items.map(x => x + 1)',
+    'await tools.read_file({path:"a.md"})',
+    'await Promise.all([])',
+    'console.log("hello")',
+])
+async def test_javascript_mistakes_get_python_rewrite_hint(tmp_path, code):
+    result = await run(tmp_path, code)
+    assert not result.success and result.raw_output["child_calls"] == 0
+    assert "JavaScript" in result.error and "Python" in result.error
+    assert "key=value" in result.error and "asyncio.gather" in result.error
+
+
+@requires_monty
+@pytest.mark.parametrize("code", [
+    'text = """<script>\nconst x = 1; console.log(x)\n</script>"""\nif True print(text)',
+    'print(console)  # console.log("test")',
+    'print(path)  # await tools.read_file({path:"x"})',
+    'print("console.log(1)")\nprint(console)',
+    'print(1) print(2)',
+])
+async def test_python_errors_do_not_blame_embedded_js(tmp_path, code):
+    result = await run(tmp_path, code)
+    assert not result.success and "JavaScript" not in result.error
+
+
+@requires_monty
+async def test_javascript_hint_preserves_name_error_and_partial_output(tmp_path):
+    result = await run(tmp_path, 'print("saved")\nconsole.log("hello")')
+    assert not result.success
+    assert "NameError: name 'console' is not defined" in result.error
+    assert "JavaScript" in result.error and "saved" in result.error
+
+
+@requires_monty
+async def test_wait_for_text_does_not_mask_a_forgotten_await(tmp_path):
+    result = await run(tmp_path, 'tools.read_file("asyncio.wait_for()")  # asyncio.wait_for()')
+    assert not result.success and "Missing await" in result.error
     assert result.raw_output["child_calls"] == 0
 
 
@@ -2850,6 +2985,7 @@ def test_exposure_mode_projects_only_available_shortcuts_in_both_provider_schema
     view = next(d for d in prepared.definitions if d.name == "run_code")
     assert view.to_schema()["description"] == view.to_openai_schema()["function"]["description"] == view.description
     code = view.parameters["properties"]["code"]["description"]
+    assert view.description.startswith("PYTHON ONLY")
     if hidden:
         assert all(name in view.description.split(". ")[0] for name in hidden)
         assert "target: 'content'|'files'" in code and "byte_offset:" in code
@@ -2875,11 +3011,11 @@ async def test_hidden_direct_alias_and_nested_calls_obey_distinct_routes(tmp_pat
     result = await run(tmp_path, "", tools=write_tools, model_replies=replies, direct=FunctionCall(
         name="write-file", arguments={"path": "direct.txt", "content": "once"},
     ))
-    assert result.success == (policy == "remind"), result.error
+    assert not result.success, result.error
     assert "await tools.write_file(" in replies[0]
-    assert (tmp_path / "direct.txt").exists() == (policy == "remind")
-    assert bool(traces[0].get("direct_call_fallback")) == (policy == "remind")
-    assert ("<system-reminder>" in replies[0]) == (policy == "remind")
+    assert not (tmp_path / "direct.txt").exists()
+    assert not traces[0].get("direct_call_fallback")
+    assert "<system-reminder>" not in replies[0]
     nested = await run(tmp_path, """
 await tools.write_file("nested.txt", content="written")
 print(await tools.read_file("nested.txt"))
@@ -2918,7 +3054,7 @@ async def test_hidden_routes_do_not_override_hook_denials(tmp_path, write_tools,
         name="write_file", arguments={"path": "file", "content": "denied"},
     ), **opts)
     assert not direct.success
-    assert ("no writes" if policy == "remind" else "await tools.write_file") in direct.error
+    assert "await tools.write_file" in direct.error
     child = await run(tmp_path, 'await tools.write_file("file", content="denied")', **opts)
     assert not child.success and "no writes" in child.error
     assert not (tmp_path / "file").exists()
@@ -2970,7 +3106,8 @@ def test_hidden_tool_signatures_preserve_schema_bounds_and_constraints(tmp_path)
     assert "byte_offset (even 0) for byte paging" in shortcuts
     byte_arg = next(line for line in shortcuts.splitlines() if "byte_offset: integer" in line)
     assert "up to 16 KiB" in byte_arg and "next_byte_offset" in byte_arg
-    assert "chunk_index=0" in shortcuts and "final=false" in shortcuts
+    assert "chunk_index=0" in shortcuts and "final=False" in shortcuts and "final=True" in shortcuts
+    assert "final=false" not in shortcuts and "final=true" not in shortcuts
     assert "Discard an uncommitted transaction" in shortcuts
     assert "8000-character limit applies to the Python source" in code
     assert "next_byte_offset: int|None" in shortcuts and "exit_code: int|None" in shortcuts
@@ -2983,6 +3120,32 @@ def test_hidden_tool_signatures_preserve_schema_bounds_and_constraints(tmp_path)
     coexist_code = next(d for d in coexist.definitions if d.name == "run_code").parameters["properties"]["code"]["description"]
     assert "Omit on create" not in coexist_code
     assert "integer(1..2000)" not in coexist_code
+
+
+def test_monty_examples_use_python_literals_and_preserve_non_python_text(tmp_path, write_tools):
+    tools = {**write_tools, "run_code": RunCodeTool(exposure_mode="hide_all_eligible"),
+             "query_jsonl": JsonlQueryTool(str(tmp_path), False)}
+    prepared = DefaultToolEngine(tools=tools).prepare_tools()
+    view = next(d for d in prepared.definitions if d.name == "run_code")
+    code = view.parameters["properties"]["code"]["description"]
+    assert "use True for a complete" in code and "use False until" in code
+    assert "replace_all=True" in code and "replace_all=true" not in code
+    assert "run_in_background=True" in code and "run_in_background=true" not in code
+    assert "tools.bash(timeout=" not in view.description and "bash_id" not in code
+    assert "{'/data/success': False}" in code
+    assert "string|number|boolean|None" in code
+    assert "write_verified=true" in code
+    if "|| true" in tools["bash"].description:
+        assert "|| true" in code
+    assert "final=false" in tools["write_file"].description
+    assert "use false until" in tools["write_file"].parameters["properties"]["final"]["description"]
+
+
+def test_monty_boolean_examples_follow_schema_without_rewriting_data():
+    schema = {"properties": {"enabled": {"type": "boolean"}, "label": {"type": "string"}}}
+    text = """Use enabled=false, label=true. Keep 'enabled=false' and {"enabled": false}."""
+    _, help_text = run_code._script_schema("example", schema, text)
+    assert help_text == """Use enabled=False, label=true. Keep 'enabled=false' and {"enabled": false}."""
 
 
 @pytest.mark.parametrize("mode", ["hide_readonly", "hide_all_eligible"])
@@ -3080,6 +3243,26 @@ class _InventoryLookup(Tool):
 
 
 @requires_monty
+@pytest.mark.parametrize("mode", ["coexist", "hide_all_eligible"])
+async def test_new_tool_needs_no_shortcut_registration(tmp_path, mode):
+    target = _InventoryLookup()
+    assert target.name not in SHORTCUTS
+    tools = {target.name: target, "run_code": RunCodeTool(exposure_mode=mode, direct_call_policy="remind")}
+    prepared = DefaultToolEngine(tools=tools).prepare_tools()
+    hidden = mode == "hide_all_eligible"
+    assert (target.name in prepared.script_routes) == hidden
+    assert (target.name in {v.name for v in prepared.definitions}) != hidden
+    view = next(v for v in prepared.definitions if v.name == "run_code")
+    assert "await tools.inventory_lookup(*, sku" in view.parameters["properties"]["code"]["description"]
+    direct = await run(tmp_path, "", tools=tools, direct=FunctionCall(
+        name="inventory_lookup", arguments={"sku": "A"},
+    ))
+    assert direct.success != hidden
+    nested = await run(tmp_path, 'print((await tools.inventory_lookup(sku="A"))["sku"])', tools=tools)
+    assert nested.success and nested.content.strip() == "A", nested.error
+
+
+@requires_monty
 @pytest.mark.parametrize("flag", ["ends_turn_on_success", "transient_followup_allowed", "allow_in_run_code"])
 async def test_host_controls_stay_direct_only(tmp_path, flag):
     target = _InventoryLookup()
@@ -3089,6 +3272,104 @@ async def test_host_controls_stay_direct_only(tmp_path, flag):
     assert {t.name for t in prepared.definitions} == set(tools)
     result = await run(tmp_path, 'await tools.inventory_lookup(sku="A")', tools=tools)
     assert not result.success and "CHILD_TOOL_UNAVAILABLE" in result.error
+
+
+@requires_monty
+async def test_full_hiding_search_and_dispatch_agree_for_mixed_hits(tmp_path):
+    docs = document_tools()
+    docs.tools["run_code"] = RunCodeTool(exposure_mode="hide_all_eligible", direct_call_policy="remind")
+    local = _InventoryLookup()
+    local.name = "extract_email_attachment"
+    host = _InventoryLookup()
+    host.name = "report_execution_result"
+    docs.tools.update({t.name: t for t in (local, host)})
+    engine = DefaultToolEngine(tools=docs.tools, tool_exposure=docs.manager)
+    before = engine.prepare_tools()
+    remote = docs.readers[0].name
+    result = await docs.search.execute(tool_names=[local.name, host.name, remote])
+    payload = json.loads(result.content)
+    hits = {item["name"]: item for item in payload["activated"]}
+    assert hits[host.name]["callable_function"] == "call_tool"
+    assert hits[remote]["callable_function"] == hits[local.name]["callable_function"] == "run_code"
+    assert "await tools.call(" in hits[remote]["invocation"]
+    assert "await tools.extract_email_attachment(" in hits[local.name]["invocation"]
+    assert "Use the returned tool_ref with call_tool" not in payload["notice"]
+    assert not before.script_routes
+    docs.manager.record_search_result("discovery", result.content)
+    docs.manager.acknowledge_search_results([Message(
+        role="tool", name="tool_search", tool_call_id="discovery", content=result.content,
+    )])
+    after = engine.prepare_tools()
+    assert set(after.script_routes) == {local.name, remote}
+    assert not before.script_routes
+    opts = dict(tools=docs.tools, tool_exposure_manager=docs.manager)
+    for name in (local.name, remote, host.name):
+        args = {"query": "q"} if name == remote else {"sku": "A"}
+        for direct in (FunctionCall(name=name, arguments=args), FunctionCall(name="call_tool", arguments={
+            "tool_ref": hits[name]["tool_ref"], "arguments_json": json.dumps(args),
+        })):
+            reply = await run(tmp_path, "", direct=direct, **opts)
+            assert reply.success == (name == host.name), reply.error
+            if name != host.name:
+                assert after.script_routes[name] in reply.error
+    docs.remote.assert_not_awaited()
+    result = await run(tmp_path, 'print((await tools.extract_email_attachment(sku="A"))["sku"])', **opts)
+    assert result.success and result.content.strip() == "A", result.error
+    denied = await run(tmp_path, f'await tools.call({hits[host.name]["tool_ref"]!r}, {{"sku": "A"}})', **opts)
+    assert not denied.success and "CHILD_TOOL_UNAVAILABLE" in denied.error
+
+
+@requires_monty
+@pytest.mark.parametrize("stable", [False, True])
+async def test_child_inherits_strict_hiding_without_parent_grants(tmp_path, stable):
+    from box_agent.tools.sub_agent_tool import SubAgentTool
+
+    (tmp_path / "allowed").mkdir()
+    (tmp_path / "input.txt").write_text("from parent")
+    tools = {
+        "run_code": RunCodeTool(exposure_mode="hide_all_eligible", direct_call_policy="remind"),
+        "read_file": ReadTool(str(tmp_path), False), "write_file": WriteTool(str(tmp_path)),
+        "inventory_lookup": _InventoryLookup(),
+    }
+    observations = []
+
+    async def stream(*, messages, tools, **kwargs):
+        replies = [m.content for m in messages if m.role == "tool"]
+        observations.append(({t.name for t in tools}, messages[0].content, replies))
+        if not replies:
+            action = FunctionCall(name="write_file", arguments={"path": "allowed/direct", "content": "no"})
+        elif len(replies) == 1:
+            action = FunctionCall(name="run_code", arguments={"code": """
+print(hasattr(tools, "inventory_lookup"), hasattr(tools, "call"))
+data = await tools.read_file("input.txt")
+await tools.write_file("allowed/nested", content=data)
+"""})
+        elif len(replies) == 2:
+            action = FunctionCall(name="run_code", arguments={"code": 'await tools.write_file("outside", content="no")'})
+        else:
+            yield StreamEvent(type="text", delta="done")
+            yield StreamEvent(type="finish", finish_reason="stop")
+            return
+        yield StreamEvent(type="finish", finish_reason="tool_use", tool_calls=[
+            ToolCall(id=f"child-{len(replies)}", type="function", function=action),
+        ])
+
+    llm = AsyncMock()
+    llm.generate_stream = stream
+    child = SubAgentTool(llm=llm, parent_tools=tools, workspace_dir=str(tmp_path))
+    if stable:
+        docs = document_tools()
+        tools.update(tool_search=docs.search, call_tool=CallTool())
+        DefaultToolEngine(tools=tools, tool_exposure=docs.manager).prepare_tools()
+        child.set_tool_exposure_provider(lambda: docs.manager)
+    result = await child.execute(task="Copy the file")
+    assert result.success, result.error
+    assert len(observations) == 4
+    assert all(names == {"run_code"} and "await tools.name" in system for names, system, _ in observations)
+    direct, success, _ = observations[-1][2]
+    assert "await tools.write_file" in direct and "False" in success
+    assert (tmp_path / "allowed/nested").read_text().strip() == "from parent"
+    assert not (tmp_path / "allowed/direct").exists()
 
 
 async def test_legacy_discovery_matches_full_hiding(tmp_path):
@@ -3123,6 +3404,37 @@ def test_hidden_bootstrap_uses_same_route_after_acknowledgment():
     assert not initial.script_routes
     docs.manager.ack_bootstrap_descriptions(descriptions)
     assert engine.prepare_tools().script_routes[item["name"]] in item["invocation"]
+
+
+def test_legacy_partial_hiding_retains_reminder(tmp_path):
+    runner = RunCodeTool(exposure_mode="hide_readonly", direct_call_policy="remind")
+    step = DefaultToolEngine(tools={"run_code": runner, "read_file": ReadTool(str(tmp_path), False)}).prepare_tools()
+    assert step.allow_direct_fallback and "read_file" in step.script_routes
+
+
+@pytest.mark.parametrize("mode", ["coexist", "hide_all_eligible"])
+async def test_child_default_grants_do_not_expand_with_hidden_runner(tmp_path, mode):
+    from box_agent.tools.sub_agent_tool import SubAgentTool
+
+    seen = []
+
+    async def stream(*, tools, **kwargs):
+        seen.append(list(tools or []))
+        yield StreamEvent(type="text", delta="done")
+        yield StreamEvent(type="finish", finish_reason="stop")
+
+    llm = AsyncMock()
+    llm.generate_stream = stream
+    parent = {"run_code": RunCodeTool(exposure_mode=mode), "read_file": ReadTool(str(tmp_path), False),
+              "write_file": WriteTool(str(tmp_path))}
+    child = SubAgentTool(llm=llm, parent_tools=parent, workspace_dir=str(tmp_path))
+    result = await child.execute(task="Check the input")
+    assert result.success, result.error
+    if mode == "hide_all_eligible":
+        view, = seen[0]
+        assert view.name == "run_code" and set(view.shortcuts) == {"read_file", "write_file"}
+    else:
+        assert {tool.name for tool in seen[0]} == {"read_file", "write_file"}
 
 
 @pytest.mark.parametrize("stable", [True, False])

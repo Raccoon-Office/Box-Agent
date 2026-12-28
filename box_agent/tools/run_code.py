@@ -2,10 +2,14 @@
 
 from __future__ import annotations
 
+import ast
 import asyncio
+import io
 import json
 import os
+import re
 import sys
+import tokenize
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass, field, replace
 from importlib import metadata
@@ -55,7 +59,7 @@ class _RunCodeDefinition(ToolDefinitionView):
 
 
 def _script_routes(prepared: PreparedTools, names: tuple[str, ...], mode: str) -> dict[str, str]:
-    if mode == "coexist" or prepared.validate_call("run_code"):
+    if mode == "coexist" or (mode != "hide_all_eligible" and prepared.validate_call("run_code")):
         return {}
     routes = {}
     for name in names:
@@ -176,6 +180,17 @@ _SCRIPT_RETURNS = {
 }
 
 
+def _python_examples(text: str, boolean_args: set[str]) -> str:
+    """Translate argument examples, leaving shell commands and receipt fields verbatim."""
+    def convert(match: re.Match[str]) -> str:
+        prefix, key, operator, value = match.groups()
+        if key not in boolean_args:
+            return match[0]
+        return prefix + key + operator + value.capitalize()
+
+    return re.sub(r"(^|[\s(,`])(\w+)([ \t]*=[ \t]*| is )(true|false)\b", convert, text)
+
+
 def _script_schema(name: str, schema: dict[str, Any], description: str) -> tuple[dict[str, Any], str]:
     """Project only differences from direct invocation onto a request-local copy."""
     props = dict(schema.get("properties", {}))
@@ -194,11 +209,30 @@ def _script_schema(name: str, schema: dict[str, Any], description: str) -> tuple
         description = description.replace(
             "the next_chunk_index returned by that successful result", "the next chunk_index in the text receipt"
         )
+    elif name == "query_jsonl" and "where" in props:
+        # This example is a Python dict, unlike the JSON record examples.
+        where = props["where"]
+        hint = re.sub(
+            r"('/[^']*':\s*)(true|false)\b",
+            lambda m: m[1] + m[2].capitalize(),
+            where.get("description", ""),
+        )
+        props["where"] = {**where, "description": hint}
     elif name == "bash":
         # The hidden command must run through tools.bash, never via a direct call.
         description = "\n".join(line for line in description.splitlines() if not line.startswith("Call directly "))
     if name in {"read_file", "glob"}:
         props["with_meta"] = {"type": "boolean", "default": False, "description": "True returns the metadata dict."}
+
+    boolean_args = {key for key, prop in props.items() if isinstance(prop, dict) and prop.get("type") == "boolean"}
+    if boolean_args:
+        description = _python_examples(description, boolean_args)
+        for key, prop in props.items():
+            if isinstance(prop, dict) and (hint := prop.get("description")):
+                hint = _python_examples(hint, boolean_args)
+                if key in boolean_args:
+                    hint = hint.replace("use true ", "use True ").replace("use false ", "use False ")
+                props[key] = {**prop, "description": hint}
     return {**schema, "properties": props}, description
 
 
@@ -287,6 +321,108 @@ def _signature(
     return f"await tools.{name}({', '.join(args)}) -> {result}"
 
 
+_PYTHON_ONLY = "PYTHON ONLY (no JavaScript or TypeScript) — "
+_JS_HINT = (
+    "This looks like JavaScript. Rewrite the program in Python. Use x = ... without const/let/var, "
+    "await tools.name(key=value) instead of tools.name({key: value}), print() instead of console.log(), "
+    "and import asyncio then await asyncio.gather(*calls) instead of Promise.all(calls)."
+)
+
+
+def _python_call_example(names: tuple[str, ...]) -> str:
+    if "bash" in names:
+        return (
+            'r = await tools.bash(command="pwd")\nprint(r["stdout"])\n'
+            '# Wrong (JavaScript): const r = await tools.bash({command: "pwd"});'
+        )
+    if "read_file" in names:
+        return (
+            'text = await tools.read_file(path="a.md")\nprint(text[:120])\n'
+            '# Wrong (JavaScript): const text = await tools.read_file({path: "a.md"});'
+        )
+    return "x = 1\nprint(x)\n# Wrong (JavaScript): const x = 1; console.log(x);"
+
+
+def _looks_like_javascript(code: str, cause: BaseException) -> bool:
+    """Diagnose only failed guest code. Ignore JS inside strings and comments."""
+    syntax = isinstance(cause, SyntaxError)
+    if not syntax and not isinstance(cause, NameError):
+        return False
+    recent: list[str] = []
+    try:
+        for token in tokenize.generate_tokens(io.StringIO(code).readline):
+            if token.type in (tokenize.COMMENT, tokenize.NL):
+                continue
+            recent.append(token.string if token.type in (tokenize.NAME, tokenize.OP) else "")
+            recent = recent[-8:]
+            match recent:
+                case [*_, "=", ">"] | [*_, "const" | "let" | "var", _, "="] if syntax:
+                    return True
+                case [*_, "console", ".", "log"] | [*_, "Promise", ".", "all" | "allSettled"]:
+                    name = recent[-3]
+                case [*_, "tools", ".", _, "(", "{", name, ":"] if name.isidentifier():
+                    pass
+                case ["tools", ".", _, "(", _, ",", name, ":"] if syntax and name.isidentifier():
+                    return True
+                case _:
+                    continue
+            if syntax or str(cause) == f"name '{name}' is not defined":
+                return True
+    except (tokenize.TokenError, SyntaxError):
+        pass
+    return False
+
+
+def _hidden_program_description(names: tuple[str, ...], *, can_call_refs: bool) -> str:
+    lines = [
+        "Keep Python simple. Combine related steps, pass results directly between calls and print only what you need.",
+        "Use top-level await tools.<name>(...). No async main() or asyncio.run() needed.",
+        "Use native batch arguments when available.",
+    ]
+    if "read_file" in names or "search_files" in names:
+        lines.append("Use plain loops for local files.")
+    if can_call_refs or "web_search" in names or "web_extract" in names:
+        via_ref = ", including those via tools.call(ref, args)" if can_call_refs else ""
+        lines.append(
+            f"For independent web searches and page fetches{via_ref}, "
+            "import asyncio and use await asyncio.gather(...). "
+            "Handle errors inside each coroutine. Do not pass return_exceptions."
+        )
+    serial = [name for name in names if name in {"bash", "inspect_images", "read_video"} or name in FILE_BODY_FIELDS]
+    if serial:
+        lines.append("Serial calls: " + ", ".join(serial) + ".")
+    lines.append("All steps share run_code's timeout (default 60s, capped at 120s). Split longer work.")
+    if "bash" in names:
+        lines.append("Foreground calls cannot extend the script deadline. "
+                     "Use tools.bash(..., run_in_background=True) for long commands.")
+    return "\n".join(lines)
+
+
+def _hidden_program_examples(names: tuple[str, ...]) -> list[str]:
+    lines = []
+    if "read_file" in names:
+        lines.extend([
+            'for path in ["a.md", "b.md", "c.md"]:',
+            '    text = await tools.read_file(path)',
+            '    print(path, [line for line in text.splitlines() if "TODO" in line])',
+            "",
+        ])
+    if "bash" in names:
+        lines.extend([
+            'r = await tools.bash(command="pwd && which python3 && python3 --version")',
+            'print(r["exit_code"], r["stdout"], r["stderr"])',
+            "",
+        ])
+        if "edit_file" in names:
+            lines.extend([
+                'await tools.edit_file(path="app.py", old_str="timeout = 10", new_str="timeout = 30")',
+                'r = await tools.bash(command="python -m pytest -q")',
+                'print(r["exit_code"], r["stdout"][-1000:], r["stderr"][-500:])',
+                "",
+            ])
+    return ["", *lines] if lines else []
+
+
 def describe_run_code(prepared: PreparedTools) -> PreparedTools:
     """Share a frozen inventory between the model schema and the Monty module."""
     target = prepared.targets.get("run_code")
@@ -311,7 +447,8 @@ def describe_run_code(prepared: PreparedTools) -> PreparedTools:
     routes = _script_routes(prepared, names, target.exposure_mode)
     views = {view.name: view for view in prepared.definitions}
     views.update(prepared.routed_definitions)
-    lines = [
+    lines = [] if full_hiding else [
+        _python_call_example(names),
         "All tools.* calls are async. Always await them. Use print() for output.",
         "For independent searches, page fetches or file reads, import asyncio and use "
         "await asyncio.gather(...) instead of awaiting each item in a loop. "
@@ -322,8 +459,9 @@ def describe_run_code(prepared: PreparedTools) -> PreparedTools:
         lines.append(f"The {limit}-character limit applies to the Python source, not generated file content.")
         if "write_file" in routes:
             lines.append("For literals too long for one program, send ordered chunks in separate programs.")
-    example = next((key for key in ("web_extract", "web_search", "read_file") if key in names), None)
-    if "web_search" in names and "web_extract" in names:
+    if full_hiding:
+        lines.extend(_hidden_program_examples(names))
+    elif "web_search" in names and "web_extract" in names:
         lines.extend([
             "import asyncio",
             "async def fetch(url):",
@@ -341,7 +479,7 @@ def describe_run_code(prepared: PreparedTools) -> PreparedTools:
             "for q, pages in zip(queries, results): print(q, pages)",
             "",
         ])
-    elif example:
+    elif example := next((key for key in ("web_extract", "web_search", "read_file") if key in names), None):
         inputs = {
             "web_extract": "['https://example.com/a', 'https://example.com/b']",
             "web_search": "['solar capacity 2025', 'wind production 2025']",
@@ -357,7 +495,7 @@ def describe_run_code(prepared: PreparedTools) -> PreparedTools:
             "for item, result in zip(items, results): print(item, str(result)[:120])",
             "",
         ])
-    if "read_file" in names:
+    if not full_hiding and "read_file" in names:
         lines.extend([
             "Read up to 256 KiB of plain text without line numbers by default. Single-page JSON:",
             "import json",
@@ -382,14 +520,16 @@ def describe_run_code(prepared: PreparedTools) -> PreparedTools:
             "If a hook replaces the page, has_more is None and text is the filtered result.",
         ])
     if FILE_BODY_FIELDS.keys() & set(names):
-        lines.append("File writes run serially. Pass content and replacements by keyword.")
+        prefix = "" if full_hiding else "File writes run serially. "
+        lines.append(prefix + "Pass content and replacements by keyword.")
     if "write_file" in names or "append_file" in names:
         lines.append(r'For long text use content="\n".join(lines).')
     if "edit_file" in names and "edit_file" not in routes:
         lines.append("Read before editing. Match old_str exactly, including whitespace.")
     if "bash" in names:
+        prefix = "" if full_hiding else "Bash runs serially. "
         lines.append(
-            "Bash runs serially. Check stdout, stderr and exit_code (including nonzero exits). "
+            prefix + "Check stdout, stderr and exit_code (including nonzero exits). "
             "Use run_in_background=True to start a job immediately. A foreground command may also "
             "move to the background before the script deadline. Both return job_id, status and lifetime."
         )
@@ -425,12 +565,17 @@ def describe_run_code(prepared: PreparedTools) -> PreparedTools:
             for key, prop in schema.get("properties", {}).items():
                 lines.extend(f"    # {path}: {text}" for path, text in _field_help(prop, key))
     description = target.description
-    if routes:
-        description = "Use run_code for these tools: " + ", ".join(routes) + ". " + target.batch_description
+    if full_hiding or routes:
+        inventory = "Use run_code for these tools: " + ", ".join(routes) + ". " if routes else ""
+        guidance = (
+            _hidden_program_description(names, can_call_refs=can_call_refs) if full_hiding else target.batch_description
+        )
+        description = _PYTHON_ONLY + inventory + guidance
     view = replace(_RunCodeDefinition.from_tool(target), description=description,
                    shortcuts=names, help_text="\n".join(lines) + "\n")
     return replace(
-        prepared, script_routes=routes, allow_direct_fallback=target.direct_call_policy == "remind",
+        prepared, script_routes=routes,
+        allow_direct_fallback=target.exposure_mode != "hide_all_eligible" and target.direct_call_policy == "remind",
         script_definitions=tuple(d for d in prepared.definitions if d.name in routes),
         definitions=tuple(view if d.name == "run_code" else _discovery_view(d, target.exposure_mode)
                           for d in prepared.definitions if d.name not in routes),
@@ -456,6 +601,9 @@ def _host_error(name: str, args: tuple[Any, ...]) -> str:
         return "DIRECT_FILE_ACCESS: Directory listing is blocked. Use await tools.glob(pattern) only if offered."
     if name == "import" and args and isinstance(args[0], str):
         module = args[0][:64]
+        if module == "tools":
+            return ("UNSUPPORTED_IMPORT: tools is already available. Do not import it. "
+                    "Use await tools.name(...) with a listed shortcut.")
         hint = {
             "subprocess": "Use await tools.bash(command) only if offered. Do not retry denied commands.",
             "glob": "Use await tools.glob(pattern) only if offered.",
@@ -478,6 +626,7 @@ class _ChildProgress:
     tail: bytearray = field(default_factory=bytearray)
     output_bytes: int = 0
     calls_before_truncation: int | None = None
+    confirmed_output: str = ""
 
     def collect(self, stream: str, text: str) -> None:
         # Bound temporary encodings too, even for a single very large print.
@@ -539,8 +688,11 @@ class _ChildProgress:
         # Failed tool messages use the post-hook error channel. Never put guest output
         # in raw_output, which bypasses result-text filtering.
         pending = any(c["status"] == "unconfirmed" for c in self.calls)
-        if keep_output and self.output_bytes and not pending:
-            error += f"\nPartial output (incomplete):\n{self.render(completed=False)}"
+        output = ""
+        if keep_output:
+            output = self.confirmed_output if pending else self.render(completed=False)
+        if output:
+            error += f"\nPartial output (incomplete):\n{output}"
         elif self.calls_before_truncation is not None:
             error += "\nOutput truncated and withheld."
         return ToolResult(success=False, error=error, raw_output=receipt)
@@ -630,6 +782,28 @@ class _ChildStopped(Exception):
 
 
 _AWAIT_HINT = "Missing await: use await tools.name(...) or await asyncio.gather(...)."
+_WAIT_FOR_HINT = (
+    "Monty does not support asyncio.wait_for. Use await tools.name(...) directly "
+    "or await asyncio.gather(...) for independent calls."
+)
+
+
+def _unawaited_hint(code: str) -> str:
+    # A caught wait_for AttributeError can leave its argument coroutine unstarted.
+    # Inspect only this failure path, without matching comments or string literals.
+    if "wait_for" in code:
+        try:
+            tree = ast.parse(code)
+        except (SyntaxError, ValueError, RecursionError):
+            return _AWAIT_HINT
+        for node in ast.walk(tree):
+            if (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+                    and node.func.attr == "wait_for" and isinstance(node.func.value, ast.Name)
+                    and node.func.value.id == "asyncio"):
+                return "Unawaited tool call. " + _WAIT_FOR_HINT
+    return _AWAIT_HINT
+
+
 _Dispatch = Callable[[str, dict[str, Any]], Awaitable[ToolResult]]
 
 # Monty can settle *all* external futures when only one was awaited. Wrap the
@@ -700,7 +874,9 @@ class RunCodeTool(EventEmittingTool):
     )
     _access = "All external access goes through available tools. Never retry denied commands. See code for examples."
     batch_description = _purpose + _access
-    description = _purpose + "Prefer direct tools for a single lookup or full output. " + _access
+    description = (
+        _PYTHON_ONLY + _purpose + "Prefer direct tools for a single lookup or full output. " + _access
+    )
     parameters = {
         "type": "object",
         "properties": {
@@ -757,12 +933,19 @@ class RunCodeTool(EventEmittingTool):
         except (monty.MontyError, ValueError, TypeError, RecursionError, OverflowError) as exc:
             if isinstance(exc, monty.MontyRuntimeError):
                 cause = exc.exception()
+                if isinstance(cause, AttributeError) and "module 'asyncio' has no attribute 'wait_for'" in str(cause):
+                    return progress.failure(_WAIT_FOR_HINT, keep_output=True)
                 if isinstance(cause, AttributeError) and "'_Tools' object has no attribute" in str(exc):
                     return progress.failure(f"CHILD_TOOL_UNAVAILABLE: {str(exc)[:256]}. "
                                             "Changing arguments cannot enable this tool. Check available shortcuts.")
                 if isinstance(cause, (AttributeError, TypeError)) and "'coroutine'" in str(exc):
                     return progress.failure(f"{_AWAIT_HINT} {str(exc)[:256]}")
-            return progress.failure(f"run_code: {str(exc)[:1024]}", keep_output=True)
+            message = f"run_code: {str(exc)[:1024]}"
+            if isinstance(exc, (monty.MontySyntaxError, monty.MontyRuntimeError)) and _looks_like_javascript(
+                code, exc.exception()
+            ):
+                message += "\n" + _JS_HINT
+            return progress.failure(message, keep_output=True)
 
     async def _run(
         self, binary: Path, code: str, timeout: int, context: ToolInvocationContext | None,
@@ -813,12 +996,13 @@ class RunCodeTool(EventEmittingTool):
 
         refs = dispatch.prepared.route_refs if isinstance(dispatch, ChildToolScope) else {}
         pending: dict[int, asyncio.Task[dict[str, Any]]] = {}
+        output_before_call = 0
         try:
             state = await session.feed_start(code + "\n_unawaited_tools != []", print_callback=progress.collect)
             while True:
                 if isinstance(state, monty.MontyComplete):
                     if pending or state.output:
-                        return progress.failure(_AWAIT_HINT)
+                        return progress.failure(_unawaited_hint(code))
                     return ToolResult(success=True, content=progress.render(completed=True),
                                       raw_output=progress.receipt())
                 if isinstance(state, monty.AsyncFutureSnapshot):
@@ -835,6 +1019,10 @@ class RunCodeTool(EventEmittingTool):
                             raise answer
                         settled[call_id] = answer
                     state = await state.resume(settled)
+                    continue
+                if isinstance(state, monty.AsyncNameLookupSnapshot):
+                    # Supply no host value. Monty raises the native, catchable NameError.
+                    state = await state.resume()
                     continue
                 if not isinstance(state, monty.AsyncFunctionSnapshot):
                     return progress.failure("Unsupported host operation in run_code")
@@ -859,6 +1047,13 @@ class RunCodeTool(EventEmittingTool):
                     state = await state.resume({"exception": RuntimeError(f"INVALID_TOOL_ARGUMENTS: {exc}")})
                     continue
                 label = refs.get(args["tool_ref"], name) if name == "call" else name
+                # Snapshot bounded, guest-printed text only between settled calls. A later
+                # timeout must not discard earlier results or expose a pending call's data.
+                if (self.exposure_mode == "hide_all_eligible" and not pending
+                        and progress.output_bytes > output_before_call
+                        and progress.calls and progress.calls[-1]["status"] == "ok"):
+                    progress.confirmed_output = progress.render(completed=False)
+                output_before_call = progress.output_bytes
                 record = {"name": label, "status": "unconfirmed"}
                 progress.calls.append(record)
                 pending[state.call_id] = group.create_task(

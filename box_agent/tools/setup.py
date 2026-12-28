@@ -185,7 +185,15 @@ def _image_capable_llm(llm: Any | None) -> Any | None:
     return None if current_support is False else llm
 
 
-def build_sandbox_info_prompt(tools: Collection[str] | None = None) -> str:
+def _attachment_lookup(script_first: bool) -> str:
+    locate = "按 `search_files` 的参数搜索" if script_first else "调用 `search_files`"
+    return (
+        f"不要猜测 `../` 层级，{locate}（`path` 为 Current workspace，`pattern` 为原文件名，"
+        '`target="files"`）定位，将搜索 `path` 与返回的相对路径拼接为绝对路径再重试；无结果或多个同名结果时请用户确认。'
+    )
+
+
+def build_sandbox_info_prompt(tools: Collection[str] | None = None, *, script_first: bool = False) -> str:
     """Describe the Python tools available in the current session."""
     if tools is not None and "execute_code" not in tools:
         return ""
@@ -199,11 +207,12 @@ def build_sandbox_info_prompt(tools: Collection[str] | None = None) -> str:
 - 执行失败或中断时，先检查已有结果和可能产生的副作用，避免重复执行。
 """
     if tools is None or "bash" in tools:
-        prompt += "- 仓库开发、构建测试、系统命令和 Git 操作使用 bash。\n"
+        shell = "属于 Shell 操作（`bash`）" if script_first else "使用 bash"
+        prompt += f"- 仓库开发、构建测试、系统命令和 Git 操作{shell}。\n"
     return prompt
 
 
-def build_file_delivery_prompt(tools: Collection[str] | None = None) -> str:
+def build_file_delivery_prompt(tools: Collection[str] | None = None, *, script_first: bool = False) -> str:
     """Build file-delivery guidance for a cwd-rooted session.
 
     ``tools`` is the session's registered tool names (``None`` = unknown, full
@@ -212,10 +221,19 @@ def build_file_delivery_prompt(tools: Collection[str] | None = None) -> str:
     """
     image = tools is None or "generate_image" in tools
     background_shell = tools is None or {"bash", "job_output", "job_kill"} <= set(tools)
+    shell = (
+        "在后台运行命令（`bash`，`run_in_background=true` 和 `service=true`）"
+        if script_first else "用 bash 设置 `run_in_background=true` 和 `service=true`"
+    )
+    read_port = (
+        "通过 `job_output` 读取端口并访问页面，无需等服务退出"
+        if script_first else "用 `job_output` 读端口并访问页面，无需等服务退出"
+    )
+    stop_job = "通过 `job_kill` 停止" if script_first else "用 `job_kill` 停止"
     preview_guidance = (
-        "\n- **本地 HTML 预览**：不要用浏览器打开 `file://`。用 bash 设置 `run_in_background=true` 和 `service=true`，用托管 Python 运行 "
-        "`-u -m http.server 0 --bind 127.0.0.1 --directory 预览目录`，用 `job_output` 读端口并访问页面，无需等服务退出。"
-        "临时检查后用 `job_kill` 停止。仅当用户需跨轮访问时加上 `lifetime=runtime`，"
+        f"\n- **本地 HTML 预览**：不要用浏览器打开 `file://`。{shell}，用托管 Python 运行 "
+        f"`-u -m http.server 0 --bind 127.0.0.1 --directory 预览目录`，{read_port}。"
+        f"临时检查后{stop_job}。仅当用户需跨轮访问时加上 `lifetime=runtime`，"
         "验证后告知地址和 job_id，运行时退出自动停止。"
     )
     prompt = (
@@ -223,8 +241,7 @@ def build_file_delivery_prompt(tools: Collection[str] | None = None) -> str:
         "交付物位置由用户要求和任务决定；不要默认创建或使用 `output/`，也不写到 `~/.box-agent/` 等内部目录。"
         "独立产物用简短语义化名称，不覆盖或重命名无关文件。\n"
         "- **附件定位**：优先原样使用 host 提供的完整路径；只有文件名或路径报 `FileNotFoundError` 时，"
-        "不要猜测 `../` 层级，调用 `search_files`（`path` 为 Current workspace，`pattern` 为原文件名，"
-        "`target=\"files\"`）定位，将搜索 `path` 与返回的相对路径拼接为绝对路径再重试；无结果或多个同名结果时请用户确认。\n"
+        f"{_attachment_lookup(script_first)}\n"
         "- **桌面交付**：生成并验证后，按交付用途（而非扩展名）对尚未发布的独立交付文件调用 `publish_artifact`（可多个）。"
         + ("构建器已登记的成品和 `generate_image(publish_artifact=True)` 已发布，无需重复登记；"
            if image else "构建器已登记的成品已发布，无需重复登记；")

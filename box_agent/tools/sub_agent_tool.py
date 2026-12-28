@@ -32,7 +32,11 @@ from ..events import (
     WebSearchEvent,
 )
 from ..llm.model_routing import resolve_model_client
-from ..prompt_capabilities import render_apply_patch_guidance, render_visual_design_guidance
+from ..prompt_capabilities import (
+    render_apply_patch_guidance,
+    render_visual_design_guidance,
+    uses_script_first_prompt,
+)
 from ..schema import Message
 from ..session_log import SessionLog, SessionLogDurabilityError, run_session_io, run_session_write
 from .file_tools import WriteTool, child_file_versions
@@ -304,6 +308,7 @@ class SubAgentTool(EventEmittingTool):
 
     def _child_messages(self, task: str, tools: dict[str, Tool]) -> list[Message]:
         system_parts = [_SUB_AGENT_SYSTEM_PROMPT.rstrip()]
+        script_first = uses_script_first_prompt(tools.get("run_code"))
         if self._parent_system_prompt:
             from ..project_context import resolve_code_engineering_pointer
 
@@ -318,7 +323,14 @@ class SubAgentTool(EventEmittingTool):
                 f"{parent_prompt}"
             )
 
-        if guidance := render_apply_patch_guidance(tools):
+        if script_first:
+            system_parts.append(
+                "Use run_code for every method in its tool list, even for a single call. "
+                "Use await tools.name(...) in Python. Only explicitly listed outer tools "
+                "can be called directly. You have only the delegated capabilities, not the "
+                "parent's tool_search, call_tool or other tools."
+            )
+        if guidance := render_apply_patch_guidance(tools, script_first=script_first):
             system_parts.append(guidance)
 
         # The parent's workflow block is not inherited by delegated tasks.
@@ -789,6 +801,14 @@ class SubAgentTool(EventEmittingTool):
         else:
             child_tools.pop("sandbox_status", None)
             child_tools.pop("execute_code", None)
+        # Project only the resolved, scoped tools. The runner gets a fresh
+        # ChildToolScope from this child's engine, never the parent's snapshot.
+        runner = self._parent_tools().get("run_code")
+        if uses_script_first_prompt(runner):
+            from .engine.nested import script_method
+
+            if any(script_method(tool, routed=False) for tool in child_tools.values()):
+                child_tools["run_code"] = runner
         parent_exposure = self._tool_exposure_provider() if self._tool_exposure_provider else None
         child_exposure = None
         if parent_exposure is not None and parent_exposure.stable_prefix:

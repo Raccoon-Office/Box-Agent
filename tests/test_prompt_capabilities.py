@@ -255,3 +255,201 @@ def test_excel_instructions_stay_in_the_tool_and_skill():
     assert "verify_excel" not in resolve_capability_placeholders("{FILE_OPERATIONS}", tools)
     text = resolve_capability_placeholders("{FILE_OPERATIONS}", tools | {"verify_excel"})
     assert text == resolve_capability_placeholders("{FILE_OPERATIONS}", tools)
+
+
+@pytest.mark.parametrize("mode,worker,version", [
+    ("off", True, 2),
+    ("coexist", True, 2),
+    ("hide_readonly", True, 2),
+    ("hide_all_eligible", False, 2),
+    ("hide_all_eligible", True, 1),
+    ("hide_all_eligible", True, 2),
+])
+async def test_session_tool_guidance_matches_monty_schema(tmp_path, monkeypatch, mode, worker, version):
+    from box_agent.tools import run_code
+    from box_agent.tools.engine.engine import DefaultToolEngine
+
+    monkeypatch.setattr(run_code, "monty_binary", lambda: tmp_path / "worker" if worker else None)
+    config = Config(
+        llm=LLMConfig(api_key="test"),
+        agent=AgentConfig(enable_memory=False, workspace_dir=str(tmp_path), tool_interface_version=version,
+                          system_prompt_path=str(Config.get_bundled_config_dir() / "system_prompt.md")),
+        tools=ToolsConfig(enable_mcp=False, enable_skills=False, enable_file_tools=True,
+                          enable_bash=True, run_code_exposure_mode=mode),
+    )
+    session = await AgentSession.open(
+        config=config, options=SessionOptions(workspace_dir=tmp_path, sandbox_mode=False),
+        host=HostBindings(llm_client=object()),
+    )
+    try:
+        agent = session.agent
+        prompt = agent.system_prompt
+        engine = DefaultToolEngine(tools=agent.tools, tool_exposure=agent.mcp_tool_exposure)
+        step = engine.prepare_tools()
+        outer = {d.name for d in step.definitions}
+        enabled = worker and mode != "off"
+        hidden = enabled and mode == "hide_all_eligible"
+        assert ("run_code" in outer) == enabled
+        assert ("read_file" in outer) == (not enabled or mode == "coexist")
+        assert ("write_file" in outer) == (not hidden)
+        assert ("## 工具调用" in prompt) == hidden
+        assert ("\n## 工具选择\n" in prompt) == (enabled and not hidden)
+        if enabled:
+            runner = next(d for d in step.definitions if d.name == "run_code")
+            help_text = runner.parameters["properties"]["code"]["description"]
+            assert ("Use top-level await" in runner.description) == hidden
+            assert ("import asyncio" in help_text) == (not hidden)
+            assert ('for path in ["a.md", "b.md", "c.md"]' in help_text) == hidden
+            assert ("pwd && which python3" in help_text) == hidden
+            assert ("python -m pytest -q" in help_text) == hidden
+        assert ("单次工具调用即可获得所需结果时，直接使用对应工具" in prompt) == (enabled and not hidden)
+        assert ("await tools.xxx(...)" in prompt) == hidden
+        if not hidden:
+            assert "主动使用 `todo_write` 跟踪进度" in prompt
+            assert "直接用 `bash`" in prompt
+            assert "文本正文用 `read_file`" in prompt
+            assert ("call them via `call_tool`" in prompt) == (version == 2)
+            return
+
+        assert {"tool_search", "publish_artifact", "request_user_input"} <= outer
+        assert {"read_file", "write_file", "search_files", "bash"} <= step.script_routes.keys()
+        assert ("todo_write" in step.script_routes) == (version == 2)
+        assert ("await tools.call(ref, args)" in prompt) == ("call_tool" in outer)
+        assert "call them via `call_tool`" not in prompt
+        assert "added by their real tool name" not in prompt
+        for phrase in ("只能在脚本中", "仅外层", "保持脚本简单", "减少模型往返", "同一脚本", "改完即测",
+                       "直接传递中间结果", "禁止用 Bash", "相关短命令合并", "32 KiB",
+                       "只打印必要结果与关键状态", "外层 `tool_search`",
+                       "开始一项工作前标记进行中", "拒绝后本轮不得重试或绕过", "有序分块",
+                       "不要为了通过校验修改输入文件", "权限拒绝和访问限制不能靠切换绕过"):
+            assert phrase in prompt
+        for phrase in ("plain loops", "asyncio.run()", "default 60s", "capped at 120s",
+                       "cannot extend", "run_in_background=True", "native batch"):
+            assert phrase in runner.description
+        assert "asyncio.gather" not in help_text and "RETURNED_REF" not in help_text
+        assert "Prefer direct tools" not in runner.description
+        for conflict in ("asyncio", "直接用 `bash`", "用 bash 后台运行", "使用 `bash`", "直接调用工具",
+                         "主动使用 `todo_write`", "文本正文用 `read_file`", "大文件使用 `write_file`",
+                         "，调用 `search_files`", "先用 `search_files`", "先调用 `validate_table`",
+                         "用一次 `apply_patch`", "tools.publish_artifact", "tools.tool_search",
+                         "tools.request_user_input", "tools.read_file(path:"):
+            assert conflict not in prompt
+    finally:
+        await session.aclose()
+
+
+def test_hidden_prompt_requires_registered_runner_and_keeps_sandbox_separate(tmp_path):
+    from box_agent.session_assembly import build_session_prompt
+
+    config = Config(llm={"api_key": "test"}, agent={}, tools={"run_code_exposure_mode": "hide_all_eligible"})
+    template = (Config.get_bundled_config_dir() / "system_prompt.md").read_text(encoding="utf-8")
+    names = frozenset({"execute_code", "bash", "read_file", "write_file"})
+
+    def build(tools):
+        return build_session_prompt(config, template, workspace=tmp_path, session_mode="general",
+                                    available_tools=tools, sandbox_mode=True)
+
+    for missing in (None, frozenset(), names):
+        assert "run_code" not in build(missing)
+    prompt = build(names | {"run_code"})
+    assert "await tools.xxx(...)" in prompt
+    assert "启用 `run_in_background`" in prompt and "run_in_background=true" not in prompt
+    assert "run_in_background=true" in build(names)
+    assert "用 `write_file` 写入" not in prompt and "用 `read_file` 读回" not in prompt
+    assert "git 用 `bash`" not in prompt
+    assert "直接用 `execute_code`" in prompt and "tools.execute_code" not in prompt
+    assert "先查看 cwd（`search_files`）" not in prompt
+    assert "工具入口" in prompt and "tools.call(" not in prompt
+
+
+async def test_hidden_prompt_follows_discovery_for_web_and_local_tools(tmp_path):
+    from box_agent.schema import Message
+    from box_agent.tools.engine.engine import DefaultToolEngine
+    from box_agent.tools.file import JsonlQueryTool
+    from box_agent.tools.file.email_tool import ExtractEmailAttachmentTool
+    from box_agent.tools.mcp_loader import MCPTool
+    from box_agent.tools.run_code import RunCodeTool
+
+    config = Config(
+        llm=LLMConfig(api_key="test"),
+        agent=AgentConfig(enable_memory=False, workspace_dir=str(tmp_path), tool_interface_version=2,
+                          system_prompt_path=str(Config.get_bundled_config_dir() / "system_prompt.md")),
+        tools=ToolsConfig(enable_mcp=False, enable_skills=False),
+    )
+    # Host-supplied runner. Only local discovery runs, without contacting an MCP server.
+    tools = [
+        RunCodeTool(exposure_mode="hide_all_eligible"),
+        MCPTool("web_extract", "extract", {}, object(), server_name="box-agent-web-extract"),
+        MCPTool("mcp__docs__lookup", "lookup", {}, object(), server_name="docs", remote_name="lookup"),
+        JsonlQueryTool(str(tmp_path)), ExtractEmailAttachmentTool(str(tmp_path)),
+    ]
+    session = await AgentSession.open(
+        config=config, options=SessionOptions(workspace_dir=tmp_path, sandbox_mode=False),
+        host=HostBindings(llm_client=object(), tools=tools),
+    )
+    try:
+        agent = session.agent
+        prompt = agent.system_prompt
+        assert "await tools.call(ref, args)" in prompt and "其余引用走外层 `call_tool`" in prompt
+        assert "asyncio.gather" not in prompt
+        manager = agent.mcp_tool_exposure
+        engine = DefaultToolEngine(tools=agent.tools, tool_exposure=manager)
+        initial = engine.prepare_tools()
+        assert not initial.script_routes
+        runner = next(d for d in initial.definitions if d.name == "run_code")
+        assert "Prefer direct tools" not in runner.description
+        # References can be available before discovery exposes named web shortcuts.
+        guidance = "independent web searches and page fetches, including those via tools.call(ref, args)"
+        for description in (runner.to_schema()["description"], runner.to_openai_schema()["function"]["description"]):
+            assert guidance in description
+            assert "import asyncio" in description and "await asyncio.gather(...)" in description
+            assert "Do not pass return_exceptions" in description
+        names = ["web_extract", "mcp__docs__lookup", "query_jsonl", "extract_email_attachment"]
+        result = await agent.tools["tool_search"].execute(tool_names=names)
+        manager.record_search_result("lookup", result.content)
+        manager.acknowledge_search_results([
+            Message(role="tool", name="tool_search", tool_call_id="lookup", content=result.content),
+        ])
+        step = engine.prepare_tools()
+        assert set(names) <= step.routed_targets.keys()
+        runner = next(d for d in step.definitions if d.name == "run_code")
+        assert guidance in runner.description
+        assert runner.description.count("await asyncio.gather(...)") == 1
+        assert "Do not pass return_exceptions" in runner.description
+        assert step.script_routes["web_extract"] == "await tools.web_extract(...)"
+        assert step.script_routes["query_jsonl"] == "await tools.query_jsonl(...)"
+        assert step.script_routes["mcp__docs__lookup"].startswith("await tools.call(")
+        assert step.script_routes["extract_email_attachment"] == "await tools.extract_email_attachment(...)"
+        assert prompt == agent.system_prompt
+    finally:
+        await session.aclose()
+
+
+def test_hidden_guidance_and_examples_follow_available_tools(tmp_path):
+    from box_agent.tools.bash_tool import BashTool
+    from box_agent.tools.engine.engine import DefaultToolEngine
+    from box_agent.tools.file import ReadTool
+    from box_agent.tools.file_tools import EditTool
+    from box_agent.tools.run_code import RunCodeTool
+
+    prompt = resolve_capability_placeholders(
+        "{TOOL_SELECTION}", {"run_code", "get_skill", "read_file"}, script_first=True,
+    )
+    assert "`get_skill`" in prompt and "`read_file`" in prompt
+    assert all(name not in prompt for name in ("bash", "tool_search", "edit_file", "search_files"))
+    tools = [RunCodeTool(exposure_mode="hide_all_eligible"), ReadTool(str(tmp_path), False),
+             EditTool(str(tmp_path)), BashTool(workspace_dir=str(tmp_path))]
+    engine = DefaultToolEngine(tools={tool.name: tool for tool in tools})
+    for available in ({"read_file"}, {"bash"}, {"edit_file"}, {"bash", "edit_file"}, set()):
+        step = engine.prepare_tools(is_tool_visible=lambda name: name == "run_code" or name in available)
+        runner = next(d for d in step.definitions if d.name == "run_code")
+        schema = runner.to_schema()
+        function = runner.to_openai_schema()["function"]
+        assert schema["description"] == function["description"]
+        assert schema["input_schema"] == function["parameters"]
+        help_text = function["parameters"]["properties"]["code"]["description"]
+        assert ("for path in" in help_text) == ("read_file" in available)
+        assert ("pwd && which python3" in help_text) == ("bash" in available)
+        assert ("python -m pytest -q" in help_text) == ({"bash", "edit_file"} <= available)
+        assert ("tools.bash" in runner.description) == ("bash" in available)
+        assert "asyncio.gather" not in runner.description and "tools.call(" not in runner.description
