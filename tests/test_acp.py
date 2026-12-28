@@ -1690,6 +1690,26 @@ def test_file_delivery_prompt_distinguishes_companion_source_from_primary():
     assert "deck.json" not in prompt
 
 
+def test_file_delivery_prompt_covers_simple_files_and_explicit_opt_out():
+    prompt = build_file_delivery_prompt({"write_file", "publish_artifact"})
+
+    assert "即使未索要下载链接" in prompt
+    assert "验证后、最终回复前" in prompt
+    assert "Markdown、TXT、CSV" in prompt
+    assert "用户要求仅保存或不发布时跳过发布" in prompt
+    assert "无需重复登记" in prompt
+    assert "写入成功或给出路径不代表已发布" in prompt
+    assert "generate_image" not in prompt
+
+
+def test_file_delivery_prompt_without_publication_tool_only_reports_location():
+    prompt = build_file_delivery_prompt({"write_file"})
+
+    assert "publish_artifact" not in prompt
+    assert "缺少登记能力时不要声称已发布" in prompt
+    assert prompt.count("**文件交付**") == 1
+
+
 def test_acp_plan_approval_text_accepts_short_confirmations():
     assert _looks_like_plan_approval_text("好的")
     assert _looks_like_plan_approval_text("可以")

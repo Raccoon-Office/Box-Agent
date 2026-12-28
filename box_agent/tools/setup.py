@@ -224,11 +224,13 @@ def build_file_delivery_prompt(tools: Collection[str] | None = None) -> str:
         "- **附件定位**：优先原样使用 host 提供的完整路径；只有文件名或路径报 `FileNotFoundError` 时，"
         "不要猜测 `../` 层级，调用 `search_files`（`path` 为 Current workspace，`pattern` 为原文件名，"
         "`target=\"files\"`）定位，将搜索 `path` 与返回的相对路径拼接为绝对路径再重试；无结果或多个同名结果时请用户确认。\n"
-        "- **桌面交付**：生成并验证后，按交付用途（而非扩展名）对尚未发布的独立交付文件调用 `publish_artifact`（可多个）。"
+        "- **文件交付**：按交付用途（而非扩展名）判断。用户要求生成或修改文件作为最终成果时，"
+        "即使未索要下载链接，也要在验证后、最终回复前，对每个尚未发布的独立交付文件调用 `publish_artifact`。"
+        "Markdown、TXT、CSV 等简单文件也适用。用户要求仅保存或不发布时跳过发布。"
         + ("构建器已登记的成品和 `generate_image(publish_artifact=True)` 已发布，无需重复登记；"
            if image else "构建器已登记的成品已发布，无需重复登记；")
-        + "大纲、补丁、素材、QA、源文件等配套文件不登记，保留并说明位置。"
-        "完成后说明文件名和工作目录内相对位置即可；用户需要单一下载包时才打包 ZIP。"
+        + "仅作辅助的大纲、补丁、素材、QA、源文件等配套文件不登记，保留并说明位置。"
+        "写入成功或给出路径不代表已发布。发布成功后说明文件名和工作目录内相对位置即可。用户需要单一下载包时才打包 ZIP。"
         + (preview_guidance if background_shell else "")
     )
     if tools is not None:
@@ -237,8 +239,8 @@ def build_file_delivery_prompt(tools: Collection[str] | None = None) -> str:
             lines = [line for line in lines if not line.startswith("- **附件定位**")]
             lines.insert(1, "- **附件定位**：使用 host 提供的完整路径；路径缺失或读取失败时请用户确认，不猜测目录层级。\n")
         if "publish_artifact" not in tools:
-            lines = [line for line in lines if not line.startswith("- **桌面交付**")]
-            lines.insert(2, "- **桌面交付**：说明已验证文件的位置；缺少登记能力时不要声称已发布。\n")
+            lines = [line for line in lines if not line.startswith("- **文件交付**")]
+            lines.insert(2, "- **文件交付**：说明已验证文件的位置；缺少登记能力时不要声称已发布。\n")
         prompt = "".join(lines)
     return prompt
 
