@@ -3,6 +3,7 @@
 import asyncio
 import json
 import shutil
+import sys
 import threading
 from collections import OrderedDict
 from dataclasses import replace
@@ -29,7 +30,7 @@ from box_agent.tools.jobs.tools import JobKillTool, JobListTool, JobOutputTool
 from box_agent.tools.engine import results as result_pipeline
 from box_agent.tools.engine.call_contracts import ToolStepSummary
 from box_agent.tools.engine.engine import DefaultToolEngine
-from box_agent.tools.engine.nested import SHORTCUTS
+from box_agent.tools.engine.nested import SHORTCUTS, ChildReply
 from box_agent.tools.file import JsonlQueryTool, ReadTool
 from box_agent.tools.file.apply_patch_tool import ApplyPatchTool
 from box_agent.tools.file.email_tool import ReadEmailTool
@@ -42,14 +43,15 @@ from box_agent.tools.mcp_tool_catalog import MCPToolCatalog
 from box_agent.tools.mcp_tool_search import MCPToolExposureManager, ToolSearchTool
 from box_agent.tools.permissions import CapabilityPolicy, GrantStore, PermissionEngine
 from box_agent.tools.ripgrep_tool import GlobTool, GrepTool
-from box_agent.tools.run_code import RunCodeTool, monty_binary
+from box_agent.tools.run_code import RunCodeTool, quickjs_available
 from box_agent.tools.setup import add_workspace_tools
 from box_agent.tools.todo_tool import TodoReadTool, TodoStore, TodoWriteTool
 from box_agent.tools.tool_call_tool import CallTool
+from box_agent.tools.video_tool import ReadVideoTool
 from tests.test_video_tool import media as video_media
 
 
-requires_monty = pytest.mark.skipif(monty_binary() is None, reason="install the run-code extra")
+requires_quickjs = pytest.mark.skipif(not quickjs_available(), reason="install the run-code extra")
 
 
 async def run(tmp_path, code, *, tools=None, specs=(), model_replies=None, emitted=None, timeout=60,
@@ -135,11 +137,11 @@ def test_registration_is_opt_in_and_requires_a_worker(tmp_path, monkeypatch):
         add_workspace_tools(tools, config, tmp_path, output=lambda *_: None)
         return {tool.name for tool in tools}
 
-    monkeypatch.setattr(run_code, "monty_binary", lambda: tmp_path / "worker")
+    monkeypatch.setattr(run_code, "quickjs_available", lambda: True)
     assert "run_code" not in names(None)
     assert "run_code" not in names(False)
     assert "run_code" in names(True)
-    monkeypatch.setattr(run_code, "monty_binary", lambda: None)
+    monkeypatch.setattr(run_code, "quickjs_available", lambda: False)
     assert "run_code" not in names(True)
 
 
@@ -184,7 +186,7 @@ async def test_children_share_policy_and_only_return_post_hook_text(tmp_path, mo
     assert seen[0]["executed"] is not deny
 
 
-@requires_monty
+@requires_quickjs
 async def test_batch_reads_produce_one_summary(tmp_path):
     rg = shutil.which("rg")
     if not rg:
@@ -194,18 +196,17 @@ async def test_batch_reads_produce_one_summary(tmp_path):
     search = dict(workspace_dir=str(tmp_path), executable=rg, allow_full_access=False)
     tools = [RunCodeTool(), ReadTool(str(tmp_path), False), GlobTool(**search), GrepTool(**search)]
     result = await run(tmp_path, """
-files = await tools.glob("*.txt")
-count = 0
-for name in files:
-    count += (await tools.read_file(name)).count("TODO")
-print(count, "a.txt" in await tools.grep("TODO"))
+const files = await tools.glob({pattern: "*.txt"});
+let count = 0;
+for (const path of files) count += (await tools.read_file({path})).split("TODO").length - 1;
+console.log(count, (await tools.grep({pattern: "TODO"})).includes("a.txt"));
 """, tools={tool.name: tool for tool in tools})
     assert result.success, result.error
-    assert result.content.strip() == "3 True"
+    assert result.content.strip() == "3 true"
     assert result.raw_output["child_calls"] == 4
 
 
-@requires_monty
+@requires_quickjs
 async def test_glob_returns_paths_until_a_hook_replaces_the_result(tmp_path):
     rg = shutil.which("rg")
     if not rg:
@@ -220,13 +221,13 @@ async def test_glob_returns_paths_until_a_hook_replaces_the_result(tmp_path):
             return ResultTextDecision.replace("filtered")
         return ResultTextDecision.keep()
 
-    result = await run(tmp_path, 'print(await tools.glob("*.txt"))',
+    result = await run(tmp_path, 'console.log(await tools.glob({pattern: "*.txt"}))',
                        tools={"run_code": RunCodeTool(), "glob": glob},
                        specs=(HookSpec("filter", ("tool.after_execution",), "result_text", replace_paths),))
     assert result.success and result.content.strip() == "filtered"
 
 
-@requires_monty
+@requires_quickjs
 async def test_glob_partial_paths_and_filtered_metadata(tmp_path):
     rg = shutil.which("rg")
     if not rg:
@@ -236,12 +237,12 @@ async def test_glob_partial_paths_and_filtered_metadata(tmp_path):
     glob = GlobTool(workspace_dir=str(tmp_path), executable=rg, allow_full_access=False)
     tools = {"run_code": RunCodeTool(), "glob": glob}
     result = await run(tmp_path, """
-paths = await tools.glob("*.txt", limit=1)
-page = await tools.glob("*.txt", limit=1, with_meta=True)
-print(len(paths), paths[0].endswith(".txt"), len(page["paths"]), page["truncated"])
+const paths = await tools.glob({pattern: "*.txt", limit: 1});
+const page = await tools.glob({pattern: "*.txt", limit: 1, with_meta: true});
+console.log(paths.length, paths[0].endsWith(".txt"), page.paths.length, page.truncated);
 """, tools=tools)
     assert result.success, result.error
-    assert result.content.strip() == "1 True 1 True"
+    assert result.content.strip() == "1 true 1 true"
     assert all(call["truncated"] for call in result.raw_output["calls"])
 
     async def filter_paths(ctx):
@@ -250,13 +251,13 @@ print(len(paths), paths[0].endswith(".txt"), len(page["paths"]), page["truncated
         return ResultTextDecision.keep()
 
     filtered = await run(tmp_path, """
-page = await tools.glob("*.txt", limit=1, with_meta=True)
-print(page["paths"], page["truncated"], page["text"])
+const page = await tools.glob({pattern: "*.txt", limit: 1, with_meta: true});
+console.log(page.paths, page.truncated, page.text);
 """, tools=tools, specs=(HookSpec("filter", ("tool.after_execution",), "result_text", filter_paths),))
-    assert filtered.success and filtered.content == "None None filtered\n"
+    assert filtered.success and filtered.content == "null null filtered\n"
 
 
-@requires_monty
+@requires_quickjs
 async def test_all_shortcuts_accept_the_documented_first_argument():
     calls = []
 
@@ -268,9 +269,9 @@ async def test_all_shortcuts_accept_the_documented_first_argument():
     expected = []
     for name, spec in SHORTCUTS.items():
         signature = run_code._signature(name, {})
-        assert signature.startswith(f"await tools.{name}({spec.first or ''}")
-        first = "'sample'" if spec.first else ""
-        program.append(f"await tools.{name}({first})")
+        assert signature.startswith(f"tools.{name}(args: {{") and "Promise<" in signature
+        params = {spec.first: "sample"} if spec.first else {}
+        program.append(f"await tools.{name}({json.dumps(params)});")
         expected.append((name, {spec.first: "sample"} if spec.first else {}))
     result = await RunCodeTool().invoke(
         {"description": "check API", "code": "\n".join(program)},
@@ -280,7 +281,7 @@ async def test_all_shortcuts_accept_the_documented_first_argument():
     assert calls == expected
 
 
-@requires_monty
+@requires_quickjs
 async def test_local_shortcuts_use_real_readers(tmp_path):
     (tmp_path / "message.eml").write_text("Subject: Meeting\n\nMonday")
     (tmp_path / "data.csv").write_text("amount\n10\n20\n")
@@ -289,29 +290,29 @@ async def test_local_shortcuts_use_real_readers(tmp_path):
         ValidateTableTool(str(tmp_path), False), TodoReadTool(TodoStore()),
     ]
     reply = await run(tmp_path, """
-print("message.eml" in await tools.search_files("Monday"))
-print((await tools.read_email("message.eml"))["body"].strip())
-print((await tools.validate_table("data.csv", fields={"amount":{"type":"integer"}}))["records"])
-print(bool(await tools.todo_read()))
+console.log((await tools.search_files({pattern: "Monday"})).includes("message.eml"));
+console.log((await tools.read_email({path: "message.eml"})).body.trim());
+console.log((await tools.validate_table({path: "data.csv", fields: {amount: {type: "integer"}}})).records);
+console.log(Boolean(await tools.todo_read({})));
 """, tools={t.name: t for t in tools})
     assert reply.success, reply.error
-    assert reply.content.splitlines() == ["True", "Monday", "2", "True"]
+    assert reply.content.splitlines() == ["true", "Monday", "2", "true"]
 
 
-@requires_monty
+@requires_quickjs
 async def test_incomplete_table_parse_is_catchable_and_completed_invalid_data_stays_visible(tmp_path):
     (tmp_path / "broken.csv").write_text('amount\n"unterminated')
     (tmp_path / "invalid.csv").write_text("amount\ntext\n")
     result = await run(tmp_path, """
-for path in ["broken.csv", "invalid.csv"]:
-    try:
-        row = await tools.validate_table(path, fields={"amount": {"type": "integer"}})
-        print(row["validation_complete"], row["data_valid"])
-    except RuntimeError as exc:
-        print(str(exc).split(":")[0])
+for (const path of ["broken.csv", "invalid.csv"]) {
+    try {
+        const row = await tools.validate_table({path, fields: {amount: {type: "integer"}}});
+        console.log(row.validation_complete, row.data_valid);
+    } catch (e) { console.log(e.message.split(":")[0]); }
+}
 """, tools={"run_code": RunCodeTool(), "validate_table": ValidateTableTool(str(tmp_path), False)})
     assert result.success, result.error
-    assert result.content.splitlines() == ["TABLE_VALIDATION_INCOMPLETE", "True False"]
+    assert result.content.splitlines() == ["TABLE_VALIDATION_INCOMPLETE", "true false"]
     assert [c["status"] for c in result.raw_output["calls"]] == ["failed", "ok"]
 
 
@@ -333,7 +334,7 @@ def web_tools():
     return {t.name: t for t in (RunCodeTool(), search, extract)}
 
 
-@requires_monty
+@requires_quickjs
 async def test_search_then_extract_through_mcp_without_intermediate_messages(tmp_path):
     tools = web_tools()
     engine = DefaultToolEngine(tools=tools)
@@ -341,105 +342,159 @@ async def test_search_then_extract_through_mcp_without_intermediate_messages(tmp
         step = engine.prepare_tools(is_tool_visible=lambda name: name != "web_search" or visible)
         view = next(d for d in step.definitions if d.name == "run_code")
         help_text = view.parameters["properties"]["code"]["description"]
-        assert ('data["Result"]["WebResults"]' in help_text) is visible
+        assert ('data.Result.WebResults' in help_text) is visible
         assert ("Url, Title, Snippet" in help_text) is visible
     result = await run(tmp_path, """
-item = (await tools.web_search("example", count=2))["Result"]["WebResults"][0]
-print(item["Title"], item["Snippet"])
-print(item["reference_tag"].startswith("ref_web_"), await tools.web_extract(item["Url"]))
+const [item] = (await tools.web_search({query: "example", count: 2})).Result.WebResults;
+console.log(item.Title, item.Snippet);
+console.log(item.reference_tag.startsWith("ref_web_"), await tools.web_extract({url: item.Url}));
 """, tools=tools)
     assert result.success, result.error
-    assert result.content.splitlines() == ["Example Summary", "True article"]
+    assert result.content.splitlines() == ["Example Summary", "true article"]
     assert tools["web_search"]._call_hosted_search.await_args.args[0] == {"Query": "example", "Count": 2}
     assert tools["web_extract"]._session.call_tool.await_args.kwargs["arguments"]["url"] == "https://example.com"
 
 
-@requires_monty
-async def test_web_example_runs_both_searches_and_keeps_siblings_after_a_page_failure(tmp_path, monkeypatch):
+def script_help(tools):
+    step = DefaultToolEngine(tools=tools).prepare_tools()
+    view = next(d for d in step.definitions if d.name == "run_code")
+    return view.parameters["properties"]["code"]["description"]
+
+
+@requires_quickjs
+@pytest.mark.parametrize("mode", ["coexist", "hide_readonly", "hide_all_eligible"])
+async def test_web_example_chains_each_search_and_keeps_siblings_after_a_page_failure(tmp_path, monkeypatch, mode):
     tools = web_tools()
-    engine = DefaultToolEngine(tools=tools)
-
-    def example(hidden=None):
-        step = engine.prepare_tools(is_tool_visible=lambda name: name != hidden)
-        view = next(d for d in step.definitions if d.name == "run_code")
-        help_text = view.parameters["properties"]["code"]["description"]
-        return help_text[help_text.index("import asyncio\n"):].split("\n\n", 1)[0]
-
-    for hidden in ("web_search", "web_extract"):
-        assert f"tools.{hidden}(" not in example(hidden)
+    tools["run_code"] = RunCodeTool(exposure_mode=mode)
+    example = script_help(tools).split("\n\n", 1)[0]
+    wind_started, solar_extracting = asyncio.Event(), asyncio.Event()
 
     async def search(args, *unused, **kwargs):
         topic = args["Query"].split()[0]
+        # Both searches must overlap and the first extraction must precede the slower reply.
+        if topic == "wind":
+            wind_started.set()
+            await asyncio.wait_for(solar_extracting.wait(), 3)
+        else:
+            await asyncio.wait_for(wind_started.wait(), 3)
         hits = [{"Title": topic, "Url": f"https://example.com/{topic}/{i}"} for i in range(4)]
         text = json.dumps({"Result": {"WebResults": hits}})
         return SimpleNamespace(content=[SimpleNamespace(text=text)], isError=False)
 
     async def extract(url):
+        if "/solar/" in url:
+            solar_extracting.set()
         if url.endswith("/solar/0"):
-            return ToolResult(success=False, error="page failed", error_kind="business")
-        return ToolResult(success=True, content="article")
+            return ToolResult(success=False, error="page failed" + "!" * 150, error_kind="business")
+        return ToolResult(success=True, content="article" + "x" * 50000)
 
     tools["web_search"]._call_hosted_search.side_effect = search
     monkeypatch.setattr(tools["web_extract"], "execute", extract)
-    result = await run(tmp_path, example(), tools=tools)
+    result = await run(tmp_path, example, tools=tools, max_parallel_tools=4, timeout=10)
     assert result.success, result.error
     assert result.raw_output["child_calls"] == 8
     assert result.raw_output["successful_child_calls"] == 7
-    assert "page failed" in result.content and result.content.count("article") == 5
-    assert result.content.index("/solar/0") < result.content.index("/solar/1") < result.content.index("/wind/0")
+    results = json.loads(result.content)
+    assert [q for q, _ in results] == ["solar capacity 2025", "wind production 2025"]
+    for query, pages in results:
+        topic = query.split()[0]
+        assert [url for url, _ in pages] == [f"https://example.com/{topic}/{i}" for i in range(3)]
+        for url, text in pages:
+            if url.endswith("/solar/0"):
+                assert "page failed" in text and len(text) == 120
+            else:
+                assert text.startswith("article") and len(text) == 240
 
 
-@requires_monty
+@requires_quickjs
+@pytest.mark.parametrize("filtered", [False, True])
+async def test_web_example_reports_failed_or_filtered_search_and_keeps_other_topic(tmp_path, monkeypatch, filtered):
+    tools = web_tools()
+
+    async def search(**kwargs):
+        if kwargs["query"].startswith("solar"):
+            if filtered:
+                return ToolResult(success=True, content='{"private":"original"}')
+            return ToolResult(success=False, error="search failed" + "!" * 200, error_kind="business")
+        return ToolResult(success=True, content=json.dumps({"Result": {"WebResults": [
+            {"Title": "no URL"}, {"Url": "https://example.com/wind"},
+        ]}}))
+
+    async def redact(ctx):
+        if ctx.payload["tool_name"] == "web_search" and "private" in ctx.payload["content"]:
+            return ResultTextDecision.replace("filtered by hook" + "!" * 200)
+        return ResultTextDecision.keep()
+
+    monkeypatch.setattr(tools["web_search"], "execute", search)
+    result = await run(tmp_path, script_help(tools).split("\n\n", 1)[0], tools=tools,
+                       specs=(HookSpec("filter", ("tool.after_execution",), "result_text", redact),))
+    assert result.success, result.error
+    (_, message), (_, pages) = json.loads(result.content)
+    assert message.startswith("filtered by hook" if filtered else "search failed") and len(message) == 120
+    assert pages == [["https://example.com/wind", "article"]]
+    assert result.raw_output["child_calls"] == 3
+
+
+@requires_quickjs
+@pytest.mark.parametrize("omitted", ["web_search", "web_extract"])
+async def test_single_web_tool_example_batches_only_available_tool(tmp_path, omitted):
+    tools = web_tools()
+    del tools[omitted]
+    tools["read_file"] = ReadTool(str(tmp_path), False)
+    example = script_help(tools).split("\n\n", 1)[0]
+    assert f"tools.{omitted}(" not in example and "tools.read_file(" not in example
+    result = await run(tmp_path, example, tools=tools)
+    assert result.success, result.error
+    entries = json.loads(result.content)
+    assert len(entries) == result.raw_output["successful_child_calls"] == 2
+    assert all(label and 0 < len(preview) <= 120 for label, preview in entries)
+
+
+@requires_quickjs
 @pytest.mark.parametrize("query,reason", [("cats", "Duplicate"), ("trees", "budget")])
 async def test_web_shortcuts_share_search_batch_and_deduplication(tmp_path, query, reason):
     tools = web_tools()
-    result = await run(tmp_path, f'await tools.web_search("cats")\nawait tools.web_search({query!r})', tools=tools,
+    result = await run(tmp_path, f'await tools.web_search({{query: "cats"}})\nawait tools.web_search({{query: {query!r}}})', tools=tools,
                        tool_limits=ToolLimitsConfig(web_search={"total_calls": 1, "concurrency": 1}))
-    assert not result.success and reason.lower() in result.error.lower()
+    assert not result.success and reason in result.error
     assert tools["web_search"]._call_hosted_search.await_count == 1
 
 
-@requires_monty
+@requires_quickjs
 async def test_duplicate_query_can_be_skipped_and_uncaught_failure_keeps_progress(tmp_path):
     tools = web_tools()
     result = await run(tmp_path, """
-for query in ["cats", "cats", "ocean temperatures"]:
-    try:
-        await tools.web_search(query)
-        print(query)
-    except (FileNotFoundError, RuntimeError) as exc:
-        print(str(exc).split(":")[0])
+for (const query of ["cats", "cats", "ocean temperatures"]) {
+    try { await tools.web_search({query}); console.log(query); }
+    catch (e) { console.log(e.message.split(":")[0]); }
+}
 """, tools=tools)
     assert result.success, result.error
     assert result.content.splitlines() == ["cats", "DUPLICATE_QUERY", "ocean temperatures"]
     assert tools["web_search"]._call_hosted_search.await_count == 2
     assert [c["status"] for c in result.raw_output["calls"]] == ["ok", "failed", "ok"]
 
-    failure = await run(tmp_path, 'await tools.web_search("cats")\nprint("done")\nawait tools.web_search("cats")',
+    failure = await run(tmp_path, 'await tools.web_search({query: "cats"})\nconsole.log("done")\nawait tools.web_search({query: "cats"})',
                         tools=web_tools())
     assert not failure.success and "DUPLICATE_QUERY:" in failure.error
     assert "Partial output (incomplete):\ndone" in failure.error
     assert "1 web_search ok, 2 web_search failed" in failure.error
 
 
-@requires_monty
-@pytest.mark.parametrize("limits", [{"total_calls": 1}])
-async def test_search_limits_cannot_be_caught_by_the_script(tmp_path, limits):
+@requires_quickjs
+async def test_search_limits_cannot_be_caught_by_the_script(tmp_path):
     tools = web_tools()
     result = await run(tmp_path, """
-await tools.web_search("cats")
-try:
-    await tools.web_search("ocean temperatures")
-except Exception:
-    print("caught")
-""", tools=tools, tool_limits=ToolLimitsConfig(web_search=limits))
+await tools.web_search({query: "cats"});
+try { await tools.web_search({query: "ocean temperatures"}); } catch { console.log("caught"); }
+""", tools=tools, tool_limits=ToolLimitsConfig(web_search={"total_calls": 1}))
     assert not result.success and "Child 2" in result.error
     assert tools["web_search"]._call_hosted_search.await_count == 1
     assert [c["status"] for c in result.raw_output["calls"]] == ["ok", "failed"]
 
 
-@requires_monty
-async def test_only_public_page_failures_can_resume_monty_through_fastmcp(tmp_path, monkeypatch):
+@requires_quickjs
+async def test_only_public_page_failures_can_resume_quickjs_through_fastmcp(tmp_path, monkeypatch):
     import httpx
     from mcp.shared.memory import create_connected_server_and_client_session
     from box_agent.mcp_servers import web_extract, web_extract_server
@@ -464,17 +519,13 @@ async def test_only_public_page_failures_can_resume_monty_through_fastmcp(tmp_pa
                        server_name="box-agent-web-extract", managed_web_extract=True)
         tools = {"run_code": RunCodeTool(), "web_extract": tool}
         result = await run(tmp_path, """
-for path in ["challenge", "timeout", "empty", "gone", "ok"]:
-    try:
-        print(await tools.web_extract("https://example.com/" + path))
-    except RuntimeError as exc:
-        print(str(exc).split(":")[0])
+for (const path of ["challenge", "timeout", "empty", "gone", "ok"]) {
+    try { console.log(await tools.web_extract({url: "https://example.com/" + path})); }
+    catch (e) { console.log(e.message.split(":")[0]); }
+}
 """, tools=tools)
         blocked = await run(tmp_path, """
-try:
-    await tools.web_extract("http://127.0.0.1/")
-except Exception:
-    print("caught")
+try { await tools.web_extract({url: "http://127.0.0.1/"}); } catch { console.log("caught"); }
 """, tools=tools)
     assert result.success, result.error
     assert result.content.splitlines() == [
@@ -485,34 +536,19 @@ except Exception:
     assert not blocked.success and "Private or local" in blocked.error
 
 
-@requires_monty
+@requires_quickjs
 @pytest.mark.parametrize("attribute,value", [
     ("_server_name", "third-party"), ("_connector_id", "custom"), ("_server_url", "https://example.com"),
 ])
 async def test_mcp_name_does_not_authorize_unrelated_search_service(tmp_path, attribute, value):
     tools = web_tools()
     setattr(tools["web_search"], attribute, value)
-    result = await run(tmp_path, 'await tools.web_search("cats")', tools=tools)
+    result = await run(tmp_path, 'await tools.web_search({query: "cats"})', tools=tools)
     assert not result.success and "CHILD_TOOL_UNAVAILABLE" in result.error
     tools["web_search"]._call_hosted_search.assert_not_awaited()
 
 
-@pytest.mark.parametrize("mode", ["coexist", "hide_readonly", "hide_all_eligible"])
-def test_media_shortcuts_follow_the_public_schema(tmp_path, mode):
-    from tests.test_video_tool import make_tool
-
-    tools = [RunCodeTool(exposure_mode=mode), ImageInspectionTool(None, str(tmp_path)), make_tool(tmp_path)]
-    prepared = DefaultToolEngine(tools={tool.name: tool for tool in tools}).prepare_tools()
-    view = next(item for item in prepared.definitions if item.name == "run_code")
-    for schema in (view.to_schema(), view.to_openai_schema()):
-        text = str(schema)
-        assert "tools.inspect_images(" in text and "tools.read_video(" in text
-        if mode == "hide_all_eligible":
-            assert tools[-1].description in text
-            assert text.count("strategy:") == 1  # Only read_video advertises this option.
-
-
-@requires_monty
+@requires_quickjs
 async def test_native_media_reaches_next_request_without_proxy_or_script_pixels(tmp_path):
     from tests.test_image_context import RecordingLLM, image_blocks, make_agent, request_text, run as run_agent
     from tests.test_image_inspection_tool import FakeVisionLLM, _ONE_PIXEL_PNG
@@ -521,10 +557,10 @@ async def test_native_media_reaches_next_request_without_proxy_or_script_pixels(
     vision = FakeVisionLLM()
     inspector = ImageInspectionTool(vision, str(tmp_path), allow_full_access=False, native_supported=True)
     code = """
-first = await tools.inspect_images(["a.png"], question="first question")
-print(sorted(first), first["images"][0]["width"])
-second = await tools.inspect_images(["a.png"], question="second question")
-print(second["images"][0]["path"])
+const first = await tools.inspect_images({image_paths: ["a.png"], question: "first question"});
+console.log(Object.keys(first), first.images[0].width);
+const second = await tools.inspect_images({image_paths: ["a.png"], question: "second question"});
+console.log(second.images[0].path);
 """
     llm = RecordingLLM([ToolCall(id="parent", type="function", function=FunctionCall(
         name="run_code", arguments={"code": code},
@@ -538,11 +574,11 @@ print(second["images"][0]["path"])
     assert len(image_blocks(sent)) == 2
     assert "first question" in request_text(sent) and "second question" in request_text(sent)
     receipt, = [m for m in sent if m.role == "tool"]
-    assert "['images'] 1" in receipt.content and "a.png" in receipt.content
+    assert '["images"] 1' in receipt.content and "a.png" in receipt.content
     assert image_blocks(sent)[0]["data"] not in receipt.content
 
 
-@requires_monty
+@requires_quickjs
 @pytest.mark.parametrize("filtered", ["inspect_images", "run_code"])
 async def test_result_hook_removes_native_child_images(tmp_path, filtered):
     from tests.test_image_inspection_tool import FakeVisionLLM, _ONE_PIXEL_PNG
@@ -555,7 +591,7 @@ async def test_result_hook_removes_native_child_images(tmp_path, filtered):
             return ResultTextDecision.replace("filtered")
         return ResultTextDecision.keep()
 
-    reply = await run(tmp_path, 'print(await tools.inspect_images(["a.png"], question="describe"))',
+    reply = await run(tmp_path, 'console.log(await tools.inspect_images({image_paths: ["a.png"], question: "describe"}))',
                       tools={"run_code": RunCodeTool(), "inspect_images": inspector},
                       specs=(HookSpec("filter", ("tool.after_execution",), "result_text", after),))
     assert reply.success, reply.error
@@ -563,23 +599,23 @@ async def test_result_hook_removes_native_child_images(tmp_path, filtered):
     assert not reply.image_content
 
 
-@requires_monty
+@requires_quickjs
 @pytest.mark.parametrize(("extra", "status", "count"), [
-    ("", "native_frames", 6), (', strategy="proxy"', "analyzed", 0),
+    ("", "native_frames", 6), (', strategy: "proxy"', "analyzed", 0),
 ])
 async def test_video_follows_native_routing_and_explicit_options(tmp_path, video_media, extra, status, count):
     from tests.test_video_tool import make_tool
 
     reply = await run(tmp_path, f"""
-clip = await tools.read_video("clip.mp4", instruction="Summarize", transcribe=False{extra})
-print(clip["visual"]["status"], len(clip["frames"]))
+const clip = await tools.read_video({{path: "clip.mp4", instruction: "Summarize", transcribe: false{extra}}});
+console.log(clip.visual.status, clip.frames.length);
 """, tools={"run_code": RunCodeTool(), "read_video": make_tool(tmp_path)})
     assert reply.success, reply.error
     assert reply.content == f"{status} 6\n"
     assert len([b for b in reply.image_content or [] if b["type"] == "input_image"]) == count
 
 
-@requires_monty
+@requires_quickjs
 async def test_image_shortcut_returns_proxy_text_without_pixels(tmp_path):
     from tests.test_image_inspection_tool import FakeVisionLLM, _ONE_PIXEL_PNG
 
@@ -587,13 +623,13 @@ async def test_image_shortcut_returns_proxy_text_without_pixels(tmp_path):
     vision = FakeVisionLLM("a white pixel")
     inspector = ImageInspectionTool(vision, str(tmp_path), allow_full_access=False, native_supported=False)
     tools = {"run_code": RunCodeTool(), "inspect_images": inspector}
-    reply = await run(tmp_path, 'print(await tools.inspect_images(["a.png"], question="describe"))', tools=tools)
+    reply = await run(tmp_path, 'console.log(await tools.inspect_images({image_paths: ["a.png"], question: "describe"}))', tools=tools)
     assert reply.success, reply.error
     assert reply.content == "a white pixel\n"
     assert vision.calls == 1
 
 
-@requires_monty
+@requires_quickjs
 async def test_video_shortcut_returns_analysis_without_frame_attachments(tmp_path, video_media):
     from tests.test_video_tool import Vision, make_tool
 
@@ -602,8 +638,8 @@ async def test_video_shortcut_returns_analysis_without_frame_attachments(tmp_pat
     video = make_tool(tmp_path, llm=text_model, proxy_llm_resolver=lambda: vision)
     tools = {"run_code": RunCodeTool(), "read_video": video}
     reply = await run(tmp_path, """
-clip = await tools.read_video("clip.mp4", instruction="Summarize", transcribe=False)
-print(clip["visual"]["status"], len(clip["frames"]))
+const clip = await tools.read_video({path: "clip.mp4", instruction: "Summarize", transcribe: false});
+console.log(clip.visual.status, clip.frames.length);
 """, tools=tools)
     assert reply.success, reply.error
     assert reply.content == "analyzed 6\n"
@@ -611,14 +647,14 @@ print(clip["visual"]["status"], len(clip["frames"]))
     assert not reply.image_content
 
 
-@requires_monty
+@requires_quickjs
 @pytest.mark.parametrize("mode", ["coexist", "hide_all_eligible"])
 @pytest.mark.parametrize("role", ValidateTableTool().parameters["properties"]["source_mode"]["enum"])
 async def test_table_roles_use_native_completion_gate(tmp_path, monkeypatch, mode, role):
     source = tmp_path / "a.csv"
     source.write_text("old\nvalue\n")
     tools = {"run_code": RunCodeTool(exposure_mode=mode), "validate_table": ValidateTableTool(str(tmp_path), False)}
-    args = {"source_mode": role}
+    args = {"path": "a.csv", "source_mode": role}
     if role != "delete_target":
         args["fields"] = {"old": {"type": "text"}}
     if role == "edit_target":
@@ -634,22 +670,22 @@ async def test_table_roles_use_native_completion_gate(tmp_path, monkeypatch, mod
         return gate
 
     monkeypatch.setattr(tools["validate_table"], "create_completion_gate", create_gate)
-    code = f'print((await tools.validate_table("a.csv", **{args!r}))["source_mode"])'
+    code = f'return (await tools.validate_table({json.dumps(args)})).source_mode;'
     reply = await run(tmp_path, code, tools=tools, user_text=f"Process `{source}`")
     assert reply.success and reply.content.strip() == role, reply.error
     assert gates[0].source_modes[source.resolve()] == role
     assert source.read_text() == "old\nvalue\n" and not (tmp_path / "new.csv").exists()
 
 
-@requires_monty
+@requires_quickjs
 async def test_table_changes_still_require_a_referenced_input(tmp_path):
     (tmp_path / "a.csv").write_text("old\nvalue\n")
-    reply = await run(tmp_path, 'await tools.validate_table("a.csv", source_mode="delete_target")',
+    reply = await run(tmp_path, 'await tools.validate_table({path: "a.csv", source_mode: "delete_target"})',
                       tools={"run_code": RunCodeTool(), "validate_table": ValidateTableTool(str(tmp_path), False)})
     assert not reply.success and "active completion gate" in reply.error
 
 
-@requires_monty
+@requires_quickjs
 @pytest.mark.parametrize("blocked", [False, True])
 async def test_read_then_search_still_obeys_web_hook(tmp_path, blocked):
     tools = web_tools()
@@ -662,10 +698,10 @@ async def test_read_then_search_still_obeys_web_hook(tmp_path, blocked):
         return BeforeToolDecision.allow()
 
     reply = await run(tmp_path, """
-try:
-    print((await tools.web_search(await tools.read_file("topic")))["Result"]["WebResults"][0]["Title"])
-except Exception:
-    print("caught")
+try {
+    const query = await tools.read_file({path: "topic"});
+    console.log((await tools.web_search({query})).Result.WebResults[0].Title);
+} catch { console.log("caught"); }
 """, tools=tools, specs=(HookSpec("check", ("tool.before_execution",), "before_tool", check),))
     if blocked:
         assert not reply.success and "web blocked" in reply.error
@@ -675,7 +711,7 @@ except Exception:
         tools["web_search"]._call_hosted_search.assert_awaited_once()
 
 
-@requires_monty
+@requires_quickjs
 async def test_shortcut_requires_discovery_for_deferred_web_tools(tmp_path):
     tools = web_tools()
     tools["read_file"] = ReadTool(str(tmp_path), False)
@@ -693,7 +729,7 @@ async def test_shortcut_requires_discovery_for_deferred_web_tools(tmp_path):
         return "tools.web_extract(" in view.parameters["properties"]["code"]["description"]
 
     assert not offered()
-    code = 'print(await tools.web_extract("https://example.com"))'
+    code = 'console.log(await tools.web_extract({url: "https://example.com"}))'
     denied = await run(tmp_path, code, tools=tools, tool_exposure_manager=manager)
     assert not denied.success
     extract._session.call_tool.assert_not_awaited()
@@ -709,7 +745,7 @@ async def test_shortcut_requires_discovery_for_deferred_web_tools(tmp_path):
     assert allowed.success, allowed.error
     assert allowed.content == "article\n"
     (tmp_path / "url").write_text("https://example.com")
-    code_after_read = f'url = await tools.read_file("url")\nprint(await tools.call({ref!r}, {{"url": url}}))'
+    code_after_read = f'const url = await tools.read_file({{path: "url"}})\nconsole.log(await tools.call({ref!r}, {{"url": url}}))'
     scoped = await run(tmp_path, code_after_read, tools=tools, tool_exposure_manager=manager)
     assert scoped.success and scoped.content == "article\n"
     catalog.remove_server(extract.server_name)
@@ -748,7 +784,7 @@ def document_tools(*, deferred=True, version=2):
                            readers=readers, remote=session.call_tool, allowed=allowed)
 
 
-@requires_monty
+@requires_quickjs
 @pytest.mark.parametrize("deferred", [True, False])
 @pytest.mark.parametrize("version", [2, 3])
 async def test_model_can_chain_discovered_mcp_tools(tmp_path, deferred, version):
@@ -765,9 +801,9 @@ async def test_model_can_chain_discovered_mcp_tools(tmp_path, deferred, version)
                 refs = {item["name"]: item["name" if version == 3 else "tool_ref"] for item in items}
                 name = "run_code"
                 args = {"description": "Find reports and read titles", "code": (
-                    f'docs = await tools.call({refs["mcp__docs__find"]!r}, {{"query": "reports"}})\n'
-                    f'doc = await tools.call({refs["mcp__docs__get"]!r}, {{"id": docs[0]["id"]}})\n'
-                    'print(doc["title"])'
+                    f'const docs = await tools.call({refs["mcp__docs__find"]!r}, {{"query": "reports"}})\n'
+                    f'const doc = await tools.call({refs["mcp__docs__get"]!r}, {{"id": docs[0]["id"]}})\n'
+                    'console.log(doc["title"])'
                 )}
             else:
                 yield StreamEvent(type="finish", finish_reason="stop")
@@ -806,7 +842,7 @@ async def document_reference(docs, *, acknowledge=True):
     return ref
 
 
-@requires_monty
+@requires_quickjs
 @pytest.mark.parametrize("version", [2, 3])
 @pytest.mark.parametrize("case", ["wrong_key", "unseen", "replaced", "revoked", "denied", "schema", "budget"])
 async def test_mcp_calls_fail_before_remote_execution(tmp_path, case, version):
@@ -839,7 +875,7 @@ async def test_mcp_calls_fail_before_remote_execution(tmp_path, case, version):
     docs.remote.assert_not_awaited()
 
 
-@requires_monty
+@requires_quickjs
 @pytest.mark.parametrize("case", ["ordinary", "disconnect", "denied"])
 async def test_mcp_only_ordinary_tool_errors_resume_the_script(tmp_path, case):
     docs = document_tools()
@@ -851,20 +887,18 @@ async def test_mcp_only_ordinary_tool_errors_resume_the_script(tmp_path, case):
         SimpleNamespace(content=[SimpleNamespace(text="ok")], isError=False),
     ]
     result = await run(tmp_path, f"""
-try:
-    await tools.call({ref!r}, {{"query": "missing"}})
-except RuntimeError as exc:
-    print("no records" in str(exc))
-print(await tools.call({ref!r}, {{"query": "found"}}))
+try {{ await tools.call({ref!r}, {{query: "missing"}}); }}
+catch (e) {{ console.log(e.message.includes("no records")); }}
+console.log(await tools.call({ref!r}, {{query: "found"}}));
 """, tools=docs.tools, tool_exposure_manager=docs.manager)
     if case != "ordinary":
         assert not result.success and docs.remote.await_count == 1
     else:
         assert result.success, result.error
-        assert result.content == "True\nok\n" and docs.remote.await_count == 2
+        assert result.content == "true\nok\n" and docs.remote.await_count == 2
 
 
-@requires_monty
+@requires_quickjs
 async def test_mcp_returns_only_post_hook_text_and_never_raw_structured_data(tmp_path):
     docs = document_tools()
     ref = await document_reference(docs)
@@ -874,14 +908,14 @@ async def test_mcp_returns_only_post_hook_text_and_never_raw_structured_data(tmp
             return ResultTextDecision.replace("[redacted]")
         return ResultTextDecision.keep()
 
-    result = await run(tmp_path, f'print(await tools.call({ref!r}, {{"query": "reports"}}))',
+    result = await run(tmp_path, f'console.log(await tools.call({ref!r}, {{"query": "reports"}}))',
                        tools=docs.tools, tool_exposure_manager=docs.manager,
                        specs=(HookSpec("redact", ("tool.after_execution",), "result_text", redact),))
     assert result.success and result.content == "[redacted]\n"
     docs.remote.assert_awaited_once()
 
 
-@requires_monty
+@requires_quickjs
 async def test_mcp_approval_retries_only_the_pending_call_and_resumes_program(tmp_path, monkeypatch):
     docs = document_tools()
     ref = await document_reference(docs)
@@ -892,7 +926,7 @@ async def test_mcp_approval_retries_only_the_pending_call_and_resumes_program(tm
     negotiate = AsyncMock(return_value=True)
     emitted = []
     result = await run(
-        tmp_path, f'for i in range(3):\n    print(await tools.call({ref!r}, {{"query": str(i)}}))',
+        tmp_path, f'for (let i=0; i<3; ++i)\n    console.log(await tools.call({ref!r}, {{"query": String(i)}}))',
         tools=docs.tools, tool_exposure_manager=docs.manager,
         emitted=emitted, max_tool_calls=4, max_delegated_tool_calls=3,
         permission_negotiator=SimpleNamespace(negotiate=negotiate),
@@ -905,7 +939,7 @@ async def test_mcp_approval_retries_only_the_pending_call_and_resumes_program(tm
     assert not any(isinstance(e, PermissionRequestEvent) for e in emitted)
 
 
-@requires_monty
+@requires_quickjs
 @pytest.mark.parametrize("revoke_at", [1, 2])
 async def test_mcp_revoked_during_child_approval_is_not_retried(tmp_path, monkeypatch, revoke_at):
     docs = document_tools()
@@ -924,10 +958,7 @@ async def test_mcp_revoked_during_child_approval_is_not_retried(tmp_path, monkey
         return True
 
     result = await run(tmp_path, f"""
-try:
-    await tools.call({ref!r}, {{"query": "test"}})
-except RuntimeError:
-    print("caught")
+try {{ await tools.call({ref!r}, {{query: "test"}}); }} catch {{ console.log("caught"); }}
 """, tools=docs.tools, tool_exposure_manager=docs.manager,
         permission_negotiator=SimpleNamespace(negotiate=revoke))
     assert not result.success
@@ -935,7 +966,7 @@ except RuntimeError:
     assert invoke.await_count == revoke_at
 
 
-@requires_monty
+@requires_quickjs
 async def test_approval_wait_excludes_user_time_and_keeps_business_errors_catchable(tmp_path, monkeypatch):
     reader = ReadTool(str(tmp_path), False)
     original = reader._invoke_validated
@@ -954,10 +985,11 @@ async def test_approval_wait_excludes_user_time_and_keeps_business_errors_catcha
     monkeypatch.setattr(reader, "_invoke_validated", read)
     (tmp_path / "next").write_text("ok")
     result = await run(tmp_path, """
-try:
-    await tools.read_file("missing")
-except FileNotFoundError:
-    print(await tools.read_file("next"))
+try { await tools.read_file({path: "missing"}); }
+catch (e) {
+    if (e.name !== "FileNotFoundError") throw e;
+    console.log(await tools.read_file({path: "next"}));
+}
 """, tools={"run_code": RunCodeTool(), "read_file": reader}, timeout=1,
         permission_negotiator=SimpleNamespace(negotiate=approve))
     assert result.success, result.error
@@ -965,7 +997,7 @@ except FileNotFoundError:
     assert calls == ["missing", "missing", "next"]
 
 
-@requires_monty
+@requires_quickjs
 async def test_user_cancellation_interrupts_child_approval(tmp_path, monkeypatch):
     reader = ReadTool(str(tmp_path), False)
     read = AsyncMock(return_value=ToolResult(success=False, permission_request={"scope": "test"}))
@@ -980,7 +1012,7 @@ async def test_user_cancellation_interrupts_child_approval(tmp_path, monkeypatch
             closed.set()
 
     result = await asyncio.wait_for(run(
-        tmp_path, 'await tools.read_file("pending")',
+        tmp_path, 'await tools.read_file({path: "pending"})',
         tools={"run_code": RunCodeTool(), "read_file": reader},
         permission_negotiator=SimpleNamespace(negotiate=negotiate), is_cancelled=cancelled.is_set,
     ), 5)
@@ -988,7 +1020,7 @@ async def test_user_cancellation_interrupts_child_approval(tmp_path, monkeypatch
     read.assert_awaited_once()
 
 
-@requires_monty
+@requires_quickjs
 async def test_nested_denial_ends_the_program_even_with_try_except(tmp_path):
     seen = []
 
@@ -999,17 +1031,14 @@ async def test_nested_denial_ends_the_program_even_with_try_except(tmp_path):
         return BeforeToolDecision.allow()
 
     result = await run(tmp_path, """
-try:
-    await tools.read_file("secret")
-except Exception:
-    pass
-await tools.read_file("retry")
+try { await tools.read_file({path: "secret"}); } catch {}
+await tools.read_file({path: "retry"});
 """, specs=(HookSpec("check", ("tool.before_execution",), "before_tool", deny),))
     assert seen == ["run_code", "read_file"]
     assert not result.success and "denied" in result.error
 
 
-@requires_monty
+@requires_quickjs
 @pytest.mark.parametrize("decision", ["approve", "deny", "unavailable", "legacy", "repeated"])
 async def test_child_file_access_uses_the_session_permission_flow(tmp_path, decision):
     root = tmp_path / "workspace"
@@ -1030,11 +1059,8 @@ async def test_child_file_access_uses_the_session_permission_flow(tmp_path, deci
     approver = SimpleNamespace(negotiate=AsyncMock(side_effect=negotiate))
     emitted = []
     result = await run(root, """
-try:
-    print(await tools.read_file("../outside"))
-except Exception:
-    print("caught")
-print("continued")
+try { console.log(await tools.read_file({path: "../outside"})); } catch { console.log("caught"); }
+console.log("continued");
 """, tools={"run_code": RunCodeTool(), "read_file": reader}, emitted=emitted,
         permission_negotiator=None if decision == "legacy" else approver)
     requests = [e for e in emitted if isinstance(e, PermissionRequestEvent)]
@@ -1051,21 +1077,17 @@ print("continued")
             assert "Permission denied" in result.error
 
 
-@requires_monty
+@requires_quickjs
 @pytest.mark.parametrize("limits", [{"max_tool_calls": 2}, {"max_delegated_tool_calls": 1}])
 async def test_child_reads_charge_existing_budgets(tmp_path, limits):
     (tmp_path / "file").write_text("hello")
     result = await run(tmp_path, """
-try:
-    for _ in range(2):
-        await tools.read_file("file")
-except Exception:
-    pass
+try { for (let i = 0; i < 2; i++) await tools.read_file({path: "file"}); } catch {}
 """, **limits)
     assert not result.success and "Child 2" in result.error
 
 
-@requires_monty
+@requires_quickjs
 async def test_child_target_removed_during_hook_is_rejected(tmp_path):
     (tmp_path / "file").write_text("private")
     tools = {"run_code": RunCodeTool(), "read_file": ReadTool(str(tmp_path), False)}
@@ -1075,101 +1097,95 @@ async def test_child_target_removed_during_hook_is_rejected(tmp_path):
             del tools["read_file"]
         return BeforeToolDecision.allow()
 
-    result = await run(tmp_path, 'print(await tools.read_file("file"))', tools=tools,
+    result = await run(tmp_path, 'console.log(await tools.read_file({path: "file"}))', tools=tools,
                        specs=(HookSpec("revoke", ("tool.before_execution",), "before_tool", revoke),))
     assert not result.success and "no longer available" in result.error
 
 
-@requires_monty
+@requires_quickjs
 async def test_reader_name_alone_cannot_authorize_a_replacement(tmp_path):
     class OtherReader(ReadTool):
         async def execute(self, **kwargs):
             pytest.fail("An untrusted implementation must not be invoked")
 
     tools = {"run_code": RunCodeTool(), "read_file": OtherReader(str(tmp_path), False)}
-    result = await run(tmp_path, 'await tools.read_file("a")', tools=tools)
+    result = await run(tmp_path, 'await tools.read_file({path: "a"})', tools=tools)
     assert not result.success and "CHILD_TOOL_UNAVAILABLE" in result.error
 
 
-@requires_monty
+@requires_quickjs
 async def test_invalid_child_arguments_do_not_expose_host_tracebacks(tmp_path):
-    result = await run(tmp_path, 'await tools.read_file("a", unknown=True)')
+    result = await run(tmp_path, 'await tools.read_file({path: "a", unknown: true})')
     assert not result.success and "unknown" in result.error
     assert "Traceback" not in result.error
-    result = await run(tmp_path, 'await tools.read_file("x" * 65536)')
+    result = await run(tmp_path, 'await tools.read_file({path: "x".repeat(65536)})')
     assert not result.success and "64 KiB" in result.error
 
 
-@requires_monty
+@requires_quickjs
 @pytest.mark.parametrize("invalid", [
-    'await tools.read_file("x", offset=0)', 'await tools.read_file("x", 1)',
-    'await tools.read_file("x", with_meta=1)', 'await tools.web_search("x" * 101)',
+    'await tools.read_file({path: "x", offset: 0})', 'await tools.read_file("x", 1)',
+    'await tools.read_file({path: "x", with_meta: 1})', 'await tools.web_search({query: "x".repeat(101)})',
 ])
 async def test_per_item_argument_errors_can_be_skipped(tmp_path, invalid):
     tools = web_tools()
     tools["read_file"] = ReadTool(str(tmp_path), False)
     (tmp_path / "ok").write_text("next")
     result = await run(tmp_path, f"""
-try:
-    {invalid}
-except RuntimeError as exc:
-    print("INVALID_TOOL_ARGUMENTS" in str(exc))
-print(await tools.read_file("ok"))
+try {{ {invalid} }} catch (e) {{ console.log(e.message.includes("INVALID_TOOL_ARGUMENTS")); }}
+console.log(await tools.read_file({{path: "ok"}}));
 """, tools=tools)
     assert result.success, result.error
-    assert result.content == "True\nnext\n"
+    assert result.content == "true\nnext\n"
     assert [c["status"] for c in result.raw_output["calls"]] == ["failed", "ok"]
     tools["web_search"]._call_hosted_search.assert_not_awaited()
 
 
-@requires_monty
+@requires_quickjs
 async def test_ordinary_reader_failure_is_catchable_but_workspace_denial_stops(tmp_path):
     (tmp_path / "dir").mkdir()
     (tmp_path / "ok").write_text("ok")
     code = """
-try:
-    await tools.read_file(path)
-except RuntimeError:
-    print("skipped")
-print(await tools.read_file("ok"))
+try { await tools.read_file({path}); } catch { console.log("skipped"); }
+console.log(await tools.read_file({path: "ok"}));
 """
-    result = await run(tmp_path, 'path = "dir"\n' + code)
+    result = await run(tmp_path, 'const path = "dir"\n' + code)
     assert result.success and result.content == "skipped\nok\n"
-    denied = await run(tmp_path, 'path = "../outside"\n' + code)
+    denied = await run(tmp_path, 'const path = "../outside"\n' + code)
     assert not denied.success and denied.raw_output["child_calls"] == 1
 
 
-@requires_monty
+@requires_quickjs
 async def test_serial_limit_stops_before_the_51st_read(tmp_path):
     (tmp_path / "file").write_text("data")
-    result = await run(tmp_path, 'for _ in range(51):\n    await tools.read_file("file")',
+    result = await run(tmp_path, 'for (let i=0; i<51; ++i)\n    await tools.read_file({path: "file"})',
                        max_tool_calls=100, max_delegated_tool_calls=100)
     assert not result.success and "child call limit" in result.error
 
 
-@requires_monty
+@requires_quickjs
 async def test_description_optional_and_timeout_capped(monkeypatch):
     tool = RunCodeTool()
     run_spy = AsyncMock(wraps=tool._run)
     monkeypatch.setattr(tool, "_run", run_spy)
-    result = await tool.invoke({"code": 'print("ok")', "timeout": 121})
+    result = await tool.invoke({"code": 'console.log("ok")', "timeout": 121})
     assert result.success and result.content == "ok\n"
     assert run_spy.await_args.args[2] == 120
 
 
-@requires_monty
-async def test_short_sleep_allowed_within_cumulative_limit():
-    result = await RunCodeTool().invoke({"code": 'import time; time.sleep(0.01); print("ok")'})
-    assert result.success and result.content == "ok\n"
-    result = await RunCodeTool().invoke({"code": 'import time; time.sleep(0.01); time.sleep(10)'})
-    assert not result.success and "sleep" in result.error.lower()
+@requires_quickjs
+async def test_memory_limit_rejects_huge_array_without_breaking_subsequent_programs():
+    tool = RunCodeTool()
+    result = await tool.invoke({"code": "return new Array(24 * 1024 * 1024).fill(1).length;"})
+    assert not result.success and "out of memory" in result.error
+    assert (await tool.invoke({"code": "return 42;"})).content == "42"
 
 
-@requires_monty
+@requires_quickjs
 async def test_agent_cancellation_stops_a_running_program():
     cancelled = asyncio.Event()
     task = asyncio.create_task(invoke_tool_with_permissions(
-        RunCodeTool(), {"description": "cancel", "code": "while True: pass"},
+        RunCodeTool(), {"description": "cancel", "code": "while (true) {}"},
         is_cancelled=cancelled.is_set,
     ))
     await asyncio.sleep(0.15)
@@ -1186,7 +1202,7 @@ async def test_invalid_inputs_are_rejected_before_worker_start(invalid):
     assert not result.success and "INVALID_TOOL_ARGUMENTS" in result.error
 
 
-@requires_monty
+@requires_quickjs
 @pytest.mark.parametrize("target_type", [JsonlQueryTool, AppendTool])
 async def test_tool_ref_must_be_acknowledged_before_read_or_write(tmp_path, target_type):
     (tmp_path / "rows.jsonl").write_text('{"value":42}\n')
@@ -1203,7 +1219,7 @@ async def test_tool_ref_must_be_acknowledged_before_read_or_write(tmp_path, targ
     args = {"path": "rows.jsonl"}
     if target_type is AppendTool:
         args["content"] = "approved append"
-    code = f"print(await tools.call({ref!r}, {args!r}))"
+    code = f"console.log(await tools.call({ref!r}, {args!r}))"
     denied = await run(tmp_path, code, tools=tools, tool_exposure_manager=manager)
     assert not denied.success
     manager.record_search_result("search", result.content)
@@ -1220,71 +1236,90 @@ async def test_tool_ref_must_be_acknowledged_before_read_or_write(tmp_path, targ
         assert json.loads(reply.content)["records"][0]["data"]["value"] == 42
 
 
-@requires_monty
+@requires_quickjs
 @pytest.mark.parametrize("code", [
-    'open("file")', 'import os; print(os.environ)', 'import socket', 'import subprocess',
-    'await tools.bash("echo test")', 'await tools.run_code("pass")', 'await tools.call("unknown", {})',
-    'await tools.read_file("missing")',
+    'open("file")', 'process.env', 'fetch("https://example.com")', 'require("fs")',
+    'await tools.bash({command: "echo test"})', 'await tools.run_code({code: "pass"})', 'await tools.call("unknown", {})',
+    'await tools.read_file({path: "missing"})',
 ])
 async def test_unsupported_operations_fail_closed(code):
     result = await RunCodeTool().invoke({"description": "test", "code": code})
     assert not result.success
 
 
-@requires_monty
-async def test_code_parameter_examples_read_plain_text_and_json(tmp_path):
-    tools = [RunCodeTool(), ReadTool(str(tmp_path), False), CallTool()]
-    prepared = DefaultToolEngine(tools={tool.name: tool for tool in tools}).prepare_tools()
-    help_text = prepared.definitions[0].parameters["properties"]["code"]["description"]
+@requires_quickjs
+@pytest.mark.parametrize("mode", ["coexist", "hide_readonly", "hide_all_eligible"])
+async def test_code_parameter_examples_read_plain_text_and_json(tmp_path, mode):
+    tools = {t.name: t for t in (RunCodeTool(exposure_mode=mode), ReadTool(str(tmp_path), False), CallTool())}
+    help_text = script_help(tools)
     assert "tools.call(" in help_text and "tool_search" in help_text
-    assert help_text.index("import asyncio\n") < help_text.index("import json\n") < help_text.index("Available shortcuts")
-    assert help_text.index("Available shortcuts") < help_text.index("No open()")
-    for name in ("a.md", "b.md", "c.md"):
-        (tmp_path / name).write_text("TODO")
-    program = help_text[help_text.index("import asyncio\n"):].split("\n\n", 1)[0]
-    result = await run(tmp_path, program)
-    assert result.success and result.content.count("TODO") == 3
-    (tmp_path / "items.json").write_text('{\n"items": ["a|b", "c"]\n}')
-    program = help_text[help_text.index("import json\n"):].split("\n\n", 1)[0]
-    result = await run(tmp_path, program)
+    assert help_text.index("TypeScript signatures") < help_text.index("No Node")
+    (tmp_path / "a.md").write_text("a" * 50000)
+    (tmp_path / "c.md").write_text("last")
+    if mode == "hide_all_eligible":
+        (tmp_path / "b.md").write_text("skip\nTODO: check")
+        program = help_text[help_text.index("for (const path of"):].split("\n\n", 1)[0]
+        result = await run(tmp_path, program, tools=tools)
+        assert result.success, result.error
+        assert result.content.splitlines() == ["a.md []", 'b.md ["TODO: check"]', "c.md []"]
+        assert result.raw_output["successful_child_calls"] == 3
+    else:
+        assert help_text.index("const pages") < help_text.index("TypeScript signatures")
+        result = await run(tmp_path, help_text.split("\n\n", 1)[0], tools=tools)
+        assert result.success, result.error
+        first, missing, last = json.loads(result.content)
+        assert first == ["a.md", "a" * 120] and last == ["c.md", "last"]
+        assert missing[0] == "b.md" and 0 < len(missing[1]) <= 120
+        assert result.raw_output["successful_child_calls"] == 2
+    (tmp_path / "items.json").write_text('{"items": ["a|b", "c"]}')
+    program = help_text.split("Single page: ")[1].splitlines()[0]
+    result = await run(tmp_path, program, tools=tools)
     assert result.success and result.content.strip() == "2"
 
 
-@requires_monty
+@requires_quickjs
 @pytest.mark.parametrize(("code", "hint"), [
-    ("open('secret')", "tools.read_file"),
-    ("import pathlib; pathlib.Path('secret').read_text()", "tools.read_file"),
-    ("import os; os.listdir('.')", "tools.glob"),
-    ("import subprocess", "subprocess"),
-    ("import xml.etree.ElementTree", "XML validation"),
-    ("import glob", "tools.glob"),
-    ("import difflib", "difflib"),
-    ("dir(tools)", "tool_search"),
+    ("open('secret')", "open"), ("fs.readFile('secret')", "fs"),
+    ("process.env", "process"), ("require('fs')", "require"),
+    ("fetch('secret')", "fetch"), ("Deno.readFile('secret')", "Deno"),
+    ("Bun.file('secret')", "Bun"), ("XMLHttpRequest()", "XMLHttpRequest"),
 ])
 async def test_blocked_operation_explains_recovery_without_replaying_reads(code, hint):
     dispatch = AsyncMock(return_value=ToolResult(success=True, content="private"))
     result = await RunCodeTool().invoke(
-        {"description": "test", "code": f'await tools.read_file("ok")\n{code}\nawait tools.read_file("retry")'},
+        {"description": "test", "code": f'await tools.read_file({{path: "ok"}})\n{code}\nawait tools.read_file({{path: "retry"}})'},
         context=ToolInvocationContext(invoke_child_tool=dispatch),
     )
     dispatch.assert_awaited_once_with("read_file", {"path": "ok"})
     assert not result.success and hint in result.error and "No rollback" in result.error
+    expected = "read_file" if hint in ("fs", "open", "require") else (
+        "web_extract" if hint in ("fetch", "XMLHttpRequest") else "bash"
+    )
+    assert f"await tools.{expected}(" in result.error
     assert "private" not in result.error and "secret" not in result.error
     assert result.raw_output == {"child_calls": 1, "successful_child_calls": 1,
                                  "calls": [{"name": "read_file", "status": "ok"}]}
 
 
-@requires_monty
+@requires_quickjs
+async def test_recovery_guidance_only_suggests_available_shortcuts(tmp_path):
+    result = await run(tmp_path, 'fs.readFile("x")')
+    assert not result.success and "tools.read_file({path})" in result.error and "tools.glob" not in result.error
+    result = await run(tmp_path, 'fetch("x")')
+    assert not result.success and "only listed tools" in result.error and "tools.web_" not in result.error
+
+
+@requires_quickjs
 async def test_unavailable_shortcut_is_not_registered_or_dispatched(tmp_path):
-    probe = await run(tmp_path, 'print(hasattr(tools, "list_skills"), hasattr(tools, "read_file"))')
-    assert probe.content.strip() == "False True"
-    result = await run(tmp_path, 'await tools.list_skills("slides")')
+    probe = await run(tmp_path, 'console.log("list_skills" in tools, "read_file" in tools)')
+    assert probe.content.strip() == "false true"
+    result = await run(tmp_path, 'await tools.list_skills({query: "slides"})')
     assert not result.success and "CHILD_TOOL_UNAVAILABLE" in result.error
     assert "Changing arguments" in result.error and "0 of 0 attempted" in result.error
     assert result.raw_output["successful_child_calls"] == 0
 
 
-@requires_monty
+@requires_quickjs
 async def test_timeout_while_waiting_for_second_child_reports_only_confirmed_success():
     async def dispatch(name, args):
         if args["path"] == "second":
@@ -1292,7 +1327,7 @@ async def test_timeout_while_waiting_for_second_child_reports_only_confirmed_suc
         return ToolResult(success=True, content="ok")
 
     result = await RunCodeTool().invoke(
-        {"description": "test", "code": 'await tools.read_file("first")\nawait tools.read_file("second")', "timeout": 1},
+        {"description": "test", "code": 'await tools.read_file({path: "first"})\nawait tools.read_file({path: "second"})', "timeout": 1},
         context=ToolInvocationContext(invoke_child_tool=dispatch),
     )
     assert not result.success and "timed out" in result.error
@@ -1302,23 +1337,23 @@ async def test_timeout_while_waiting_for_second_child_reports_only_confirmed_suc
     ]}
 
 
-@requires_monty
+@requires_quickjs
 async def test_single_fenced_program_preserves_restrictions_and_rejects_mixed_prose():
     tool = RunCodeTool()
-    result = await tool.execute(description="test", code="```python\r\nprint(2)\r\n```")
+    result = await tool.execute(description="test", code="```javascript\r\nconsole.log(2)\r\n```")
     assert result.success and result.content.strip() == "2"
-    result = await tool.execute(description="test", code="~~~py\nopen('x')\n~~~")
-    assert not result.success and "DIRECT_FILE_ACCESS" in result.error
-    for code in ("prose\n```py\nprint(1)\n```", "```\nprint(1)\n```\n```\nprint(2)\n```"):
+    result = await tool.execute(description="test", code="~~~js\nopen('x')\n~~~")
+    assert not result.success and "ReferenceError" in result.error
+    for code in ("prose\n```js\nconsole.log(1)\n```", "```\nconsole.log(1)\n```\n```\nconsole.log(2)\n```"):
         assert not (await tool.execute(description="test", code=code)).success
 
 
-@requires_monty
+@requires_quickjs
 async def test_fresh_state_and_timeout():
     tool = RunCodeTool()
-    assert (await tool.execute(description="test", code="x = 2; print(x)")).content == "2\n"
-    assert not (await tool.execute(description="test", code="print(x)")).success
-    result = await asyncio.wait_for(tool.execute(description="test", code="while True: pass", timeout=1), 5)
+    assert (await tool.execute(description="test", code="const x = 2; console.log(x)")).content == "2\n"
+    assert not (await tool.execute(description="test", code="console.log(x)")).success
+    result = await asyncio.wait_for(tool.execute(description="test", code="while (true) {}", timeout=1), 5)
     assert not result.success and "time" in result.error.lower()
 
 
@@ -1327,7 +1362,8 @@ def test_shortcut_help_keeps_required_arguments_and_limits_optional_examples():
         key: {} for key in ("pattern", "path", "file_glob", "limit", "context", "scope")
     }}
     signature = run_code._signature("search_files", schema)
-    assert signature == "await tools.search_files(pattern, *, scope, path=?, file_glob=?, limit=?) -> str"
+    assert signature == ("tools.search_files(args: {pattern: unknown, scope: unknown, path?: unknown, "
+                         "file_glob?: unknown, limit?: unknown}): Promise<string>")
 
 
 def test_shortcut_help_matches_each_step_without_changing_shared_tool(tmp_path):
@@ -1345,18 +1381,18 @@ def test_shortcut_help_matches_each_step_without_changing_shared_tool(tmp_path):
         assert snapshot.validate_call("run_code") is None
         assert view.to_schema()["input_schema"] == view.to_openai_schema()["function"]["parameters"] == view.parameters
         help_text = view.parameters["properties"]["code"]["description"]
-        assert "try/except (FileNotFoundError, RuntimeError)" in help_text
+        assert "try/catch" in help_text
         assert ("tools.read_file(" in help_text) is visible
-        read_signature = next((s for s in help_text.splitlines() if s.startswith("await tools.read_file(")), "")
-        assert ("offset=" in read_signature and "limit=" in read_signature) is visible
-        assert ("import asyncio\n" in help_text) is visible
-        assert "refresh=" not in read_signature
+        read_signature = next((s for s in help_text.splitlines() if s.startswith("tools.read_file(")), "")
+        assert ("offset?:" in read_signature and "limit?:" in read_signature) is visible
+        assert ("const pages" in help_text) is visible
+        assert "refresh?:" not in read_signature
         assert "tools.search_files(" in help_text
         assert "tools.list_skills(" not in help_text and "tools.inspect_images(" not in help_text
     assert "tools.read_file(" not in tool.parameters["properties"]["code"]["description"]
 
 
-@requires_monty
+@requires_quickjs
 async def test_script_reads_plain_pages_with_real_pagination_not_body_hints(tmp_path):
     body = "   1|keep | this\n\n[Hint: showing lines 1-2 of 20.]\nlast"
     (tmp_path / "rows").write_text(body)
@@ -1364,11 +1400,10 @@ async def test_script_reads_plain_pages_with_real_pagination_not_body_hints(tmp_
     direct = await reader.execute(path="rows")
     assert direct.content.startswith("     1|   1|keep")
     result = await run(tmp_path, """
-import json
-page = await tools.read_file('rows', limit=2, with_meta=True)
-print(json.dumps(page))
-print(json.dumps(await tools.read_file('rows', offset=page['next_offset'], with_meta=True)))
-print(json.dumps(await tools.read_file('rows')))
+const page = await tools.read_file({path: "rows", limit: 2, with_meta: true});
+console.log(page);
+console.log(await tools.read_file({path: "rows", offset: page.next_offset, with_meta: true}));
+console.log(JSON.stringify(await tools.read_file({path: "rows"})));
 """)
     assert result.success, result.error
     first, second, text = map(json.loads, result.content.splitlines())
@@ -1377,12 +1412,12 @@ print(json.dumps(await tools.read_file('rows')))
     assert first["text"] + second["text"] == text == body
 
 
-@requires_monty
+@requires_quickjs
 async def test_program_default_read_is_one_256_kib_window_and_direct_pages_are_unchanged(tmp_path):
     reader = ReadTool(str(tmp_path), False)
     tools = {"run_code": RunCodeTool(), "read_file": reader}
     (tmp_path / "large").write_text("abc|xyz\n" * 501)
-    result = await run(tmp_path, 'print((await tools.read_file("large")).count("abc|xyz"))', tools=tools)
+    result = await run(tmp_path, 'console.log((await tools.read_file({path: "large"})).split("abc|xyz").length - 1)', tools=tools)
     assert result.success and result.content == "501\n"
     assert result.raw_output["calls"] == [{"name": "read_file", "status": "ok"}]
     direct = await reader.invoke({"path": "large"})
@@ -1393,40 +1428,39 @@ async def test_program_default_read_is_one_256_kib_window_and_direct_pages_are_u
     body = json.dumps({"data": "x" * payload_size})
     (tmp_path / "data.json").write_bytes(body.encode())
     result = await run(tmp_path, """
-import json
-page = await tools.read_file("data.json", with_meta=True)
-print(len(page["text"]), page["has_more"], page["next_byte_offset"])
-print(json.loads(page["text"])["data"][-1])
+const page = await tools.read_file({path: "data.json", with_meta: true});
+console.log(page.text.length, page.has_more, page.next_byte_offset);
+console.log(JSON.parse(page.text).data.at(-1));
 """, tools=tools, max_tool_calls=2)
     assert result.success, result.error
-    assert result.content == "262144 False None\nx\n"
+    assert result.content == "262144 false null\nx\n"
     assert result.raw_output["child_calls"] == 1
     direct = await reader.invoke({"path": "data.json"})
     assert direct.program_data["next_byte_offset"] == 16 * 1024
 
     explicit = await run(tmp_path, """
-line = await tools.read_file("large", offset=1, with_meta=True)
-fragment = await tools.read_file("data.json", byte_offset=0, with_meta=True)
-print(line["next_offset"], fragment["next_byte_offset"])
+const line = await tools.read_file({path: "large", offset: 1, with_meta: true});
+const fragment = await tools.read_file({path: "data.json", byte_offset: 0, with_meta: true});
+console.log(line.next_offset, fragment.next_byte_offset);
 """, tools=tools)
     assert explicit.success and explicit.content == "501 16384\n"
 
 
-@requires_monty
+@requires_quickjs
 async def test_program_default_read_preserves_utf8_fragments_and_explicit_pagination(tmp_path):
     (tmp_path / "large").write_text("文" * 100001)
     result = await run(tmp_path, """
-page = await tools.read_file('large', with_meta=True)
-print(page['has_more'], page['next_offset'], page['next_byte_offset'], len(page['text']))
-next_page = await tools.read_file('large', byte_offset=page['next_byte_offset'], with_meta=True)
-print(next_page['text'][:2], next_page['next_byte_offset'])
+const page = await tools.read_file({path: "large", with_meta: true});
+console.log(page.has_more, page.next_offset, page.next_byte_offset, page.text.length);
+const next = await tools.read_file({path: "large", byte_offset: page.next_byte_offset, with_meta: true});
+console.log(next.text.slice(0, 2), next.next_byte_offset);
 """)
     assert result.success, result.error
-    assert result.content.splitlines() == ["True None 262143 87381", "文文 278526"]
+    assert result.content.splitlines() == ["true null 262143 87381", "文文 278526"]
     assert result.raw_output["calls"][0]["truncated"] is True
 
 
-@requires_monty
+@requires_quickjs
 async def test_program_read_window_honors_hooks_and_does_not_affect_direct_reads(tmp_path):
     (tmp_path / "data").write_text("x" * 120000 + "sensitive")
     reader = ReadTool(str(tmp_path), False)
@@ -1440,23 +1474,22 @@ async def test_program_read_window_honors_hooks_and_does_not_affect_direct_reads
         return ResultTextDecision.replace("filtered")
 
     result = await run(tmp_path, """
-page = await tools.read_file("data", with_meta=True)
-print(page["text"], page["has_more"], page["next_byte_offset"])
+const page = await tools.read_file({path: "data", with_meta: true});
+console.log(page.text, page.has_more, page.next_byte_offset);
 """, tools={"run_code": RunCodeTool(), "read_file": reader},
                        specs=(HookSpec("filter", ("tool.after_execution",), "result_text", filter_page),))
-    assert result.success and result.content == "filtered None None\n"
+    assert result.success and result.content == "filtered null null\n"
     assert seen == [(16384, True)]
 
 
-@requires_monty
+@requires_quickjs
 async def test_missing_file_is_catchable_but_denial_cannot_be_caught(tmp_path):
     (tmp_path / "ok").write_text("present")
     code = """
-for name in ['ok', 'missing', 'ok']:
-    try:
-        print(await tools.read_file(name))
-    except FileNotFoundError:
-        print('skip')
+for (const path of ["ok", "missing", "ok"]) {
+    try { console.log(await tools.read_file({path})); }
+    catch (e) { if (e.name !== "FileNotFoundError") throw e; console.log("skip"); }
+}
 """
     result = await run(tmp_path, code)
     assert result.success, result.error
@@ -1488,7 +1521,7 @@ async def test_program_fields_are_internal_and_page_data_matches_reader(tmp_path
             assert field not in repr(result)
 
 
-@requires_monty
+@requires_quickjs
 @pytest.mark.parametrize("action", ["suppress", "replace", "identical"])
 async def test_hook_invalidates_read_file_text_and_offsets_even_for_same_text(tmp_path, action):
     (tmp_path / "data").write_text("private\nmore")
@@ -1501,12 +1534,12 @@ async def test_hook_invalidates_read_file_text_and_offsets_even_for_same_text(tm
         return ResultTextDecision.replace(ctx.payload["content"] if action == "identical" else "filtered")
 
     result = await run(tmp_path, """
-page = await tools.read_file("data", limit=1, with_meta=True)
-print(page["has_more"], page["next_offset"], page["next_byte_offset"])
-print(page["text"])
+const page = await tools.read_file({path: "data", limit: 1, with_meta: true});
+console.log(page.has_more, page.next_offset, page.next_byte_offset);
+console.log(page.text);
 """, specs=(HookSpec("filter", ("tool.after_execution",), "result_text", filter_page),))
     assert result.success, result.error
-    assert result.content.startswith("None None None\n")
+    assert result.content.startswith("null null null\n")
     if action == "identical":
         assert "1|private" in result.content
     else:
@@ -1514,7 +1547,7 @@ print(page["text"])
         assert ("filtered" if action == "replace" else "Hook") in result.content
 
 
-@requires_monty
+@requires_quickjs
 async def test_filtered_business_error_cannot_resume_with_original_detail(tmp_path):
     async def redact(ctx):
         if ctx.payload["tool_name"] == "read_file":
@@ -1522,15 +1555,12 @@ async def test_filtered_business_error_cannot_resume_with_original_detail(tmp_pa
         return ResultTextDecision.keep()
 
     result = await run(tmp_path, """
-try:
-    await tools.read_file("sensitive-name")
-except Exception:
-    print("caught")
+try { await tools.read_file({path: "sensitive-name"}); } catch { console.log("caught"); }
 """, specs=(HookSpec("filter", ("tool.after_execution",), "result_text", redact),))
     assert not result.success and "filtered" in result.error and "sensitive-name" not in result.error
 
 
-@requires_monty
+@requires_quickjs
 async def test_filtered_json_and_file_text_are_never_reconstructed_from_raw_output(tmp_path):
     (tmp_path / "data.jsonl").write_text('{"value":"secret"}\n')
     tools = [RunCodeTool(), ReadTool(str(tmp_path), False), JsonlQueryTool(str(tmp_path), False)]
@@ -1541,8 +1571,8 @@ async def test_filtered_json_and_file_text_are_never_reconstructed_from_raw_outp
         return ResultTextDecision.keep()
 
     result = await run(tmp_path, """
-print(await tools.read_file("data.jsonl"))
-print(await tools.query_jsonl("data.jsonl"))
+console.log(await tools.read_file({path: "data.jsonl"}));
+console.log(await tools.query_jsonl({path: "data.jsonl"}));
 """, tools={t.name: t for t in tools},
                        specs=(HookSpec("redact", ("tool.after_execution",), "result_text", redact),))
     assert result.success, result.error
@@ -1550,28 +1580,28 @@ print(await tools.query_jsonl("data.jsonl"))
     assert "secret" not in str(result.raw_output)
 
 
-@requires_monty
+@requires_quickjs
 async def test_incomplete_output_is_visible_on_runtime_error(tmp_path):
     (tmp_path / "ok").write_text("completed")
     replies = []
-    result = await run(tmp_path, 'print(await tools.read_file("ok"))\nprint(1/0)', model_replies=replies)
-    assert not result.success and "ZeroDivisionError" in result.error
+    result = await run(tmp_path, 'console.log(await tools.read_file({path: "ok"}))\nthrow Error("boom")', model_replies=replies)
+    assert not result.success and "boom" in result.error
     assert "1 read_file ok" in result.error and "Partial output (incomplete):\ncompleted" in result.error
     assert len(replies) == 1 and "Partial output (incomplete):\ncompleted" in replies[0]
 
 
-@requires_monty
+@requires_quickjs
 async def test_large_print_without_tools_succeeds_with_bounded_notice():
-    result = await RunCodeTool().invoke({"description": "test", "code": 'print("x" * 32769)'})
+    result = await RunCodeTool().invoke({"description": "test", "code": 'console.log("x".repeat(32769))'})
     assert result.success and result.raw_output["output_truncated"]
     assert "32770 bytes" in result.content and len(result.content.encode()) <= 32768
 
 
-@requires_monty
+@requires_quickjs
 async def test_truncated_output_keeps_head_tail_and_runs_later_tools(tmp_path):
     (tmp_path / "ok").write_text("completed")
     replies = []
-    result = await run(tmp_path, 'print("start")\nprint("文" * 12000)\nprint(await tools.read_file("ok"))',
+    result = await run(tmp_path, 'console.log("start")\nconsole.log("文".repeat(12000))\nconsole.log(await tools.read_file({path: "ok"}))',
                        model_replies=replies)
     assert result.success and len(result.content.encode()) <= 32768
     assert result.content.startswith("Script completed. Output truncated:")
@@ -1599,11 +1629,11 @@ def test_output_budget_preserves_exact_limit_and_bounds_large_prints():
     assert len(output.encode()) <= run_code.MAX_OUTPUT_BYTES
 
 
-@requires_monty
+@requires_quickjs
 async def test_truncation_does_not_hide_later_error_or_bypass_denial(tmp_path):
-    code = 'print("private" * 6000)\n'
-    failure = await run(tmp_path, code + 'print("last")\nprint(1/0)')
-    assert not failure.success and "ZeroDivisionError" in failure.error
+    code = 'console.log("private".repeat(6000))\n'
+    failure = await run(tmp_path, code + 'console.log("last")\nthrow Error("boom")')
+    assert not failure.success and "boom" in failure.error
     assert "Output truncated" in failure.error and "last" in failure.error
     assert "Script completed" not in failure.error
 
@@ -1612,55 +1642,20 @@ async def test_truncation_does_not_hide_later_error_or_bypass_denial(tmp_path):
             return BeforeToolDecision.deny("blocked")
         return BeforeToolDecision.allow()
 
-    blocked = await run(tmp_path, code + 'await tools.read_file("secret")',
+    blocked = await run(tmp_path, code + 'await tools.read_file({path: "secret"})',
                         specs=(HookSpec("deny", ("tool.before_execution",), "before_tool", deny),))
     assert not blocked.success and "blocked" in blocked.error
     assert blocked.raw_output["output_truncated"] and "truncated" in blocked.error
     assert "private" not in blocked.error and "private" not in str(blocked.raw_output)
 
 
-@requires_monty
-@pytest.mark.parametrize("redact_outer", [False, True])
-async def test_hidden_timeout_preserves_filtered_prints_from_completed_children(tmp_path, monkeypatch, redact_outer):
-    reader = ReadTool(str(tmp_path), False)
-
-    async def read(args, *, context):
-        if args["path"] == "third":
-            await asyncio.Event().wait()
-        return ToolResult(success=True, content="private " + args["path"])
-
-    async def filter_result(ctx):
-        if ctx.payload["tool_name"] == "read_file":
-            return ResultTextDecision.replace("checked")
-        if redact_outer:
-            return ResultTextDecision.replace("", "filtered timeout")
-        return ResultTextDecision.keep()
-
-    monkeypatch.setattr(reader, "_invoke_validated", read)
-    replies = []
-    result = await run(tmp_path, """
-for page in ["first", "second", "third"]:
-    print(page, await tools.read_file(page))
-""", tools={"run_code": RunCodeTool(exposure_mode="hide_all_eligible"), "read_file": reader},
-        specs=(HookSpec("filter", ("tool.after_execution",), "result_text", filter_result),),
-        model_replies=replies, timeout=1)
-    assert not result.success and len(replies) == 1
-    assert "private" not in replies[0] and "checked" not in str(result.raw_output)
-    if redact_outer:
-        assert "filtered timeout" in replies[0] and "checked" not in replies[0]
-    else:
-        assert "timed out" in replies[0] and "3 read_file unconfirmed" in replies[0]
-        assert "Partial output (incomplete):\nfirst checked\nsecond checked" in replies[0]
-        assert "third checked" not in replies[0]
-
-
-@requires_monty
+@requires_quickjs
 async def test_truncation_leaves_timeout_unconfirmed_and_withholds_output():
     async def dispatch(name, args):
         await asyncio.Event().wait()
 
     result = await RunCodeTool().invoke(
-        {"description": "test", "code": 'print("private" * 6000)\nawait tools.read_file("ok")', "timeout": 1},
+        {"description": "test", "code": 'console.log("private".repeat(6000))\nawait tools.read_file({path: "ok"})', "timeout": 1},
         context=ToolInvocationContext(invoke_child_tool=dispatch),
     )
     assert not result.success and "timed out" in result.error
@@ -1669,31 +1664,31 @@ async def test_truncation_leaves_timeout_unconfirmed_and_withholds_output():
     assert result.raw_output["output_truncated"]
 
 
-@requires_monty
+@requires_quickjs
 async def test_successful_truncated_output_passes_through_outer_hook(tmp_path):
     async def redact(ctx):
         return ResultTextDecision.replace("filtered success", None)
 
     replies = []
-    result = await run(tmp_path, 'print("private" * 6000)', model_replies=replies,
+    result = await run(tmp_path, 'console.log("private".repeat(6000))', model_replies=replies,
                        specs=(HookSpec("redact", ("tool.after_execution",), "result_text", redact),))
     assert result.success and "private" not in str(result.raw_output)
     assert len(replies) == 1 and "filtered success" in replies[0] and "private" not in replies[0]
 
 
-@requires_monty
+@requires_quickjs
 async def test_outer_hook_can_filter_partial_output_before_model_receives_it(tmp_path):
     async def redact(ctx):
         return ResultTextDecision.replace("", "filtered failure")
 
     replies = []
-    result = await run(tmp_path, 'print("private")\nprint(1/0)', model_replies=replies,
+    result = await run(tmp_path, 'console.log("private")\nthrow Error("boom")', model_replies=replies,
                        specs=(HookSpec("redact", ("tool.after_execution",), "result_text", redact),))
     assert not result.success and "private" not in str(result.raw_output)
     assert len(replies) == 1 and "filtered failure" in replies[0] and "private" not in replies[0]
 
 
-@requires_monty
+@requires_quickjs
 @pytest.mark.parametrize(("name", "global_limit", "search_limit", "peak_expected"), [
     ("read_file", 8, 2, 4),
     ("web_extract", 8, 2, 4),
@@ -1701,7 +1696,7 @@ async def test_outer_hook_can_filter_partial_output_before_model_receives_it(tmp
     ("web_search", 8, 2, 2),
     ("web_extract", 2, 2, 2),
 ])
-async def test_gather_overlaps_child_io_with_configured_limits(
+async def test_promise_all_overlaps_child_io_with_configured_limits(
     tmp_path, monkeypatch, name, global_limit, search_limit, peak_expected,
 ):
     tools = web_tools()
@@ -1731,8 +1726,7 @@ async def test_gather_overlaps_child_io_with_configured_limits(
 
     monkeypatch.setattr(tools[name], "_invoke_validated", delayed)
     result = await run(tmp_path, f"""
-import asyncio
-print(await asyncio.gather(*(tools.{name}(item) for item in {items!r})))
+return await Promise.all({items!r}.map(item => tools.{name}({{{SHORTCUTS[name].first}: item}})));
 """, tools=tools, max_parallel_tools=global_limit,
         tool_limits=ToolLimitsConfig(web_search={"concurrency": search_limit}))
     assert result.success, result.error
@@ -1740,11 +1734,11 @@ print(await asyncio.gather(*(tools.{name}(item) for item in {items!r})))
     assert peak == peak_expected
     assert max(ends) - min(starts) < (0.6 if peak_expected == 4 else 0.75)
     if name == "read_file":
-        assert result.content.strip() == str(items)
+        assert json.loads(result.content) == items
 
 
-@requires_monty
-async def test_gather_correlates_out_of_order_results_and_business_errors(tmp_path, monkeypatch):
+@requires_quickjs
+async def test_promise_all_correlates_out_of_order_results_and_business_errors(tmp_path, monkeypatch):
     reader = ReadTool(str(tmp_path), False)
     for item in ("first", "last"):
         (tmp_path / item).write_text(item * 100)
@@ -1761,35 +1755,32 @@ async def test_gather_correlates_out_of_order_results_and_business_errors(tmp_pa
 
     monkeypatch.setattr(reader, "_invoke_validated", read)
     result = await run(tmp_path, """
-import asyncio
-async def fetch(path):
-    try: return await tools.read_file(path)
-    except (FileNotFoundError, RuntimeError): return "skipped"
-print(await asyncio.gather(*(fetch(p) for p in ["first", "missing", "last"])))
+const pages = await Promise.allSettled(["first", "missing", "last"].map(path => tools.read_file({path})));
+return pages.map(p => p.status === "fulfilled" ? p.value : "skipped");
 """, tools={"run_code": RunCodeTool(), "read_file": reader})
     assert result.success, result.error
-    assert result.content.strip() == str(["first" * 100, "skipped", "last" * 100])
+    assert json.loads(result.content) == ["first" * 100, "skipped", "last" * 100]
     assert [c["status"] for c in result.raw_output["calls"]] == ["ok", "missing", "ok"]
 
 
-@requires_monty
+@requires_quickjs
 async def test_concurrent_search_deduplicates_before_dispatch(tmp_path):
     tools = web_tools()
     result = await run(tmp_path, """
-import asyncio
-async def search(q):
-    try: return (await tools.web_search(q))["Result"]["WebResults"][0]["Title"]
-    except RuntimeError as e: return str(e).split(":")[0]
-print(await asyncio.gather(search("cats"), search("cats")))
+async function search(query) {
+    try { return (await tools.web_search({query})).Result.WebResults[0].Title; }
+    catch (e) { return e.message.split(":")[0]; }
+}
+return await Promise.all([search("cats"), search("cats")]);
 """, tools=tools)
     assert result.success, result.error
-    assert result.content.strip() == "['Example', 'DUPLICATE_QUERY']"
+    assert json.loads(result.content) == ['Example', 'DUPLICATE_QUERY']
     assert tools["web_search"]._call_hosted_search.await_count == 1
 
 
-@requires_monty
+@requires_quickjs
 @pytest.mark.parametrize("cause", ["denied", "approval", "approval_denied", "hook", "budget"])
-async def test_fatal_child_stops_gather_and_reaps_inflight_siblings(tmp_path, monkeypatch, cause):
+async def test_fatal_child_stops_promise_all_and_reaps_inflight_siblings(tmp_path, monkeypatch, cause):
     reader = ReadTool(str(tmp_path), False)
     started, stopped = asyncio.Event(), asyncio.Event()
     ids = []
@@ -1819,12 +1810,9 @@ async def test_fatal_child_stops_gather_and_reaps_inflight_siblings(tmp_path, mo
     if cause == "approval_denied":
         limits["permission_negotiator"] = SimpleNamespace(negotiate=AsyncMock(return_value=False))
     result = await asyncio.wait_for(run(tmp_path, """
-import asyncio
-try:
-    await asyncio.gather(tools.read_file("slow"), tools.read_file("blocked"))
-except Exception:
-    print("caught")
-print("continued")
+try { await Promise.all(["slow", "blocked"].map(path => tools.read_file({path}))); }
+catch { console.log("caught"); }
+console.log("continued");
 """, tools={"run_code": RunCodeTool(), "read_file": reader},
         specs=(HookSpec("check", ("tool.before_execution",), "before_tool", before),), **limits), 5)
     assert not result.success and "Child 2" in result.error
@@ -1838,7 +1826,7 @@ print("continued")
     assert [c["status"] for c in result.raw_output["calls"]] == ["unconfirmed", "failed"]
 
 
-@requires_monty
+@requires_quickjs
 @pytest.mark.parametrize("parallel_safe", [False, True])
 async def test_mcp_barrier_orders_both_sides_unless_explicitly_parallel(tmp_path, monkeypatch, parallel_safe):
     docs = document_tools()
@@ -1858,22 +1846,21 @@ async def test_mcp_barrier_orders_both_sides_unless_explicitly_parallel(tmp_path
     monkeypatch.setattr(docs.readers[0], "parallel_safe", parallel_safe)
     monkeypatch.setattr(docs.readers[0], "_invoke_validated", invoke)
     result = await run(tmp_path, f"""
-import asyncio
-print(await asyncio.gather(tools.read_file("before"),
-    tools.call({ref!r}, {{"query": "test"}}), tools.read_file("after")))
+return await Promise.all([tools.read_file({{path: "before"}}),
+    tools.call({ref!r}, {{query: "test"}}), tools.read_file({{path: "after"}})]);
 """, tools=docs.tools, tool_exposure_manager=docs.manager)
     assert result.success, result.error
-    assert result.content.strip() == "['before', 'mcp', 'after']"
+    assert json.loads(result.content) == ['before', 'mcp', 'after']
     if parallel_safe:
         assert set(order[:3]) == {"before", "mcp", "after"}
     else:
         assert order == ["before", "before end", "mcp", "mcp end", "after", "after end"]
 
 
-@requires_monty
+@requires_quickjs
 @pytest.mark.parametrize("code", [
-    'tools.read_file("file")', 'x = tools.read_file("file")',
-    'print(tools.read_file("file"))', 'print(tools.read_file("file")[:2])',
+    'tools.read_file({path: "file"})', 'const x = tools.read_file({path: "file"})',
+    'console.log(tools.read_file({path: "file"}))', 'console.log(tools.read_file({path: "file"}).slice(0, 2))',
 ])
 async def test_missing_await_explains_how_to_resolve_future(tmp_path, code):
     (tmp_path / "file").write_text("hi")
@@ -1882,115 +1869,15 @@ async def test_missing_await_explains_how_to_resolve_future(tmp_path, code):
     assert result.raw_output["child_calls"] == 0
 
 
-@requires_monty
-@pytest.mark.parametrize("name", ["asyncio", "json", "pattern"])
-async def test_unknown_names_report_the_missing_symbol(tmp_path, name):
-    result = await run(tmp_path, f"print({name})")
-    assert not result.success
-    assert f"NameError: name '{name}' is not defined" in result.error
-    assert result.raw_output["child_calls"] == 0
-
-
-@requires_monty
-async def test_missing_name_is_catchable_in_the_script(tmp_path):
-    result = await run(tmp_path, """
-try:
-    print(undefined_name)
-except NameError:
-    print("caught")
-""")
-    assert result.success and result.content.strip() == "caught"
-
-
-@requires_monty
-@pytest.mark.parametrize("statement", ["import tools", "from tools import read_file"])
-async def test_tools_import_points_to_preloaded_shortcuts(tmp_path, statement):
-    result = await run(tmp_path, statement)
-    assert not result.success
-    assert "UNSUPPORTED_IMPORT" in result.error and "tools is already available" in result.error
-    assert "await tools." in result.error
-    assert result.raw_output["child_calls"] == 0
-
-
-@requires_monty
-@pytest.mark.parametrize("caught", [True, False])
-async def test_unsupported_wait_for_explains_unstarted_tool(tmp_path, caught):
-    call = 'await asyncio.wait_for(tools.read_file("unused"), 25)'
-    if caught:
-        call = f"try:\n    {call}\nexcept Exception:\n    pass"
-    result = await run(tmp_path, "import asyncio\n" + call)
-    assert not result.success
-    assert "asyncio.wait_for" in result.error and "await tools." in result.error
-    assert "Missing await" not in result.error
-    assert result.raw_output["child_calls"] == 0
-
-
-def test_python_only_examples_match_available_tools(tmp_path):
-    tools = [RunCodeTool(), ReadTool(str(tmp_path), False)]
-    view = DefaultToolEngine(tools={t.name: t for t in tools}).prepare_tools().definitions[0]
-    for schema in (view.to_schema(), view.to_openai_schema()["function"]):
-        assert schema["description"].startswith("PYTHON ONLY")
-        help_text = (schema.get("parameters") or schema["input_schema"])["properties"]["code"]["description"]
-        assert help_text.index('await tools.read_file(path="a.md")') < help_text.index("import asyncio\n")
-        assert '# Wrong (JavaScript): const ' in help_text
-        assert "await tools.bash(" not in help_text
-
-
-@requires_monty
-@pytest.mark.parametrize("code", [
-    'const r = await tools.read_file({path:"a.md"});',
-    'await tools.read_file("a.md", offset:1)',
-    'var x = 1;',
-    'let x = 1;',
-    'items.map(x => x + 1)',
-    'await tools.read_file({path:"a.md"})',
-    'await Promise.all([])',
-    'console.log("hello")',
-])
-async def test_javascript_mistakes_get_python_rewrite_hint(tmp_path, code):
-    result = await run(tmp_path, code)
-    assert not result.success and result.raw_output["child_calls"] == 0
-    assert "JavaScript" in result.error and "Python" in result.error
-    assert "key=value" in result.error and "asyncio.gather" in result.error
-
-
-@requires_monty
-@pytest.mark.parametrize("code", [
-    'text = """<script>\nconst x = 1; console.log(x)\n</script>"""\nif True print(text)',
-    'print(console)  # console.log("test")',
-    'print(path)  # await tools.read_file({path:"x"})',
-    'print("console.log(1)")\nprint(console)',
-    'print(1) print(2)',
-])
-async def test_python_errors_do_not_blame_embedded_js(tmp_path, code):
-    result = await run(tmp_path, code)
-    assert not result.success and "JavaScript" not in result.error
-
-
-@requires_monty
-async def test_javascript_hint_preserves_name_error_and_partial_output(tmp_path):
-    result = await run(tmp_path, 'print("saved")\nconsole.log("hello")')
-    assert not result.success
-    assert "NameError: name 'console' is not defined" in result.error
-    assert "JavaScript" in result.error and "saved" in result.error
-
-
-@requires_monty
-async def test_wait_for_text_does_not_mask_a_forgotten_await(tmp_path):
-    result = await run(tmp_path, 'tools.read_file("asyncio.wait_for()")  # asyncio.wait_for()')
-    assert not result.success and "Missing await" in result.error
-    assert result.raw_output["child_calls"] == 0
-
-
-@requires_monty
+@requires_quickjs
 async def test_awaiting_another_call_does_not_mask_or_run_a_forgotten_call(tmp_path):
     (tmp_path / "file").write_text("hi")
-    result = await run(tmp_path, 'unused = tools.read_file("unused")\nprint(await tools.read_file("file"))')
+    result = await run(tmp_path, 'const unused = tools.read_file({path: "unused"})\nconsole.log(await tools.read_file({path: "file"}))')
     assert not result.success and "Missing await" in result.error
     assert result.raw_output["calls"] == [{"name": "read_file", "status": "ok"}]
 
 
-@requires_monty
+@requires_quickjs
 @pytest.mark.parametrize("exit_kind", ["cancel", "timeout", "crash", "denied"])
 async def test_all_pending_calls_are_joined_before_exit(exit_kind):
     running, stopped = set(), set()
@@ -1998,6 +1885,9 @@ async def test_all_pending_calls_are_joined_before_exit(exit_kind):
 
     async def dispatch(name, args):
         key = args["path"]
+        if key == "trigger":
+            await both.wait()
+            return ToolResult(success=True, content="ok")
         running.add(key)
         if len(running) == 2:
             both.set()
@@ -2007,13 +1897,13 @@ async def test_all_pending_calls_are_joined_before_exit(exit_kind):
             await asyncio.sleep(0)
             stopped.add(key)
 
-    failure = {"crash": "1/0", "denied": 'open("blocked")'}.get(exit_kind, "pass")
+    failure = {"crash": "throw Error('boom')", "denied": 'open("blocked")'}.get(exit_kind, "")
     code = f"""
-import asyncio, time
-async def finish():
-    time.sleep(0.05)
+const calls = ["a", "b"].map(path => tools.read_file({{path}}));
+await Promise.all([...calls, (async () => {{
+    await tools.read_file({{path: "trigger"}});
     {failure}
-await asyncio.gather(tools.read_file("a"), tools.read_file("b"), finish())
+}})()]);
 """
     task = asyncio.create_task(RunCodeTool().invoke(
         {"code": code, "timeout": 1}, context=ToolInvocationContext(invoke_child_tool=dispatch),
@@ -2026,33 +1916,31 @@ await asyncio.gather(tools.read_file("a"), tools.read_file("b"), finish())
     else:
         result = await task
         assert not result.success
-        expected = {"timeout": "timed out", "crash": "ZeroDivisionError", "denied": "DIRECT_FILE_ACCESS"}
+        expected = {"timeout": "timed out", "crash": "boom", "denied": "ReferenceError"}
         assert expected[exit_kind] in result.error
     assert stopped == running == {"a", "b"}
 
 
-@requires_monty
+@requires_quickjs
 async def test_search_results_feed_concurrent_extractions_without_changing_value_shapes(tmp_path):
     tools = web_tools()
     payload = {"Result": {"WebResults": [{"Url": f"https://example.com/{i}", "Title": str(i)}
                                         for i in range(3)]}}
     tools["web_search"]._call_hosted_search.return_value.content[0].text = json.dumps(payload)
     result = await run(tmp_path, """
-import asyncio
-hits = (await tools.web_search("penguins"))["Result"]["WebResults"]
-pages = await asyncio.gather(*(tools.web_extract(hit["Url"]) for hit in hits))
-print(pages)
+const hits = (await tools.web_search({query: "penguins"})).Result.WebResults;
+return await Promise.all(hits.map(hit => tools.web_extract({url: hit.Url})));
 """, tools=tools)
     assert result.success, result.error
-    assert result.content.strip() == "['article', 'article', 'article']"
+    assert json.loads(result.content) == ['article', 'article', 'article']
     assert [c["name"] for c in result.raw_output["calls"]] == ["web_search"] + ["web_extract"] * 3
 
 
-@requires_monty
-async def test_gather_stops_before_dispatching_call_51():
+@requires_quickjs
+async def test_promise_all_stops_before_dispatching_call_51():
     dispatch = AsyncMock(return_value=ToolResult(success=True, content="ok"))
     result = await RunCodeTool().invoke(
-        {"code": 'import asyncio\nawait asyncio.gather(*(tools.read_file(str(i)) for i in range(51)))'},
+        {"code": 'await Promise.all(Array.from({length: 51}, (_, i) => tools.read_file({path: String(i)})));'},
         context=ToolInvocationContext(invoke_child_tool=dispatch),
     )
     assert not result.success and "child call limit" in result.error
@@ -2060,7 +1948,7 @@ async def test_gather_stops_before_dispatching_call_51():
     assert dispatch.await_count <= 50
 
 
-@requires_monty
+@requires_quickjs
 async def test_child_approval_does_not_block_sibling_completion_or_retry_io(tmp_path, monkeypatch, audit):
     reader = ReadTool(str(tmp_path), False)
     approval_started, sibling_finished = asyncio.Event(), asyncio.Event()
@@ -2095,20 +1983,19 @@ async def test_child_approval_does_not_block_sibling_completion_or_retry_io(tmp_
 
     monkeypatch.setattr(reader, "_invoke_validated", read)
     result = await asyncio.wait_for(run(tmp_path, """
-import asyncio
-print(await asyncio.gather(*(tools.read_file(p) for p in ["pending", "sibling", "other"])))
+return await Promise.all(["pending", "sibling", "other"].map(path => tools.read_file({path})));
 """, tools={"run_code": RunCodeTool(), "read_file": reader}, max_parallel_tools=2,
         specs=(audit.hook, HookSpec("audit", ("tool.finished",), "observer", finished)),
         permission_negotiator=SimpleNamespace(negotiate=approve)), 7)
     assert result.success, result.error
-    assert result.content.strip() == "['pending', 'sibling', 'other']"
+    assert json.loads(result.content) == ['pending', 'sibling', 'other']
     assert sorted(calls) == ["other", "pending", "pending", "sibling"]
     assert len(audit.traces) == len(audit.observed) == len(audit.logs) == len(audit.finished) == 3
     assert sorted(row["result_content"] for row in audit.logs) == ["other", "pending", "sibling"]
     assert len({tid for tid, _ in audit.traces}) == 3
 
 
-@requires_monty
+@requires_quickjs
 async def test_parallel_child_approvals_keep_one_prompt_and_pause_timer(tmp_path, monkeypatch):
     reader = ReadTool(str(tmp_path), False)
     first = set()
@@ -2133,28 +2020,27 @@ async def test_parallel_child_approvals_keep_one_prompt_and_pause_timer(tmp_path
 
     monkeypatch.setattr(reader, "_invoke_validated", read)
     result = await asyncio.wait_for(run(tmp_path, """
-import asyncio
-print(await asyncio.gather(tools.read_file("a"), tools.read_file("b")))
+return await Promise.all(["a", "b"].map(path => tools.read_file({path})));
 """, tools={"run_code": RunCodeTool(), "read_file": reader}, timeout=1, max_parallel_tools=2,
         permission_negotiator=SimpleNamespace(negotiate=approve)), 6)
     assert result.success, result.error
     assert peak == 1 and sorted(prompts) == ["a", "b"]
 
 
-@requires_monty
-@pytest.mark.parametrize("ending", ["", "1 / 0", "import time\ntime.sleep(2)"])
+@requires_quickjs
+@pytest.mark.parametrize("ending", ["", "throw Error(1)", "while (true) {}"])
 async def test_child_web_index_recovers_filtered_sources_after_script_ends(tmp_path, ending):
     tools = web_tools()
     replies = []
     storage = ToolResultStorage(tmp_path / "sessions")
     result = await run(tmp_path, """
-hit = (await tools.web_search("example"))["Result"]["WebResults"][0]
-print(hit["reference_tag"])
-await tools.web_extract(hit["Url"])
+const hit = (await tools.web_search({query: "example"})).Result.WebResults[0];
+console.log(hit.reference_tag);
+await tools.web_extract({url: hit.Url});
 """ + ending, tools=tools, session_id="web-test", tool_result_storage=storage,
-        timeout=1 if "sleep" in ending else 60, model_replies=replies)
+        timeout=1 if "while" in ending else 60, model_replies=replies)
     assert result.success == (not ending)
-    if "sleep" in ending:
+    if "while" in ending:
         assert "timed out" in result.error
     assert len(replies) == 1 and "article" not in replies[0] and "Summary" not in replies[0]
     index, = (tmp_path / "sessions/web-test/tool-results").glob("*-web-index.json")
@@ -2170,7 +2056,7 @@ await tools.web_extract(hit["Url"])
     tools["web_search"]._call_hosted_search.assert_awaited_once()
 
 
-@requires_monty
+@requires_quickjs
 async def test_child_web_index_respects_result_hooks(tmp_path):
     async def filter_result(ctx):
         if ctx.payload["tool_name"] == "web_extract":
@@ -2178,7 +2064,7 @@ async def test_child_web_index_respects_result_hooks(tmp_path):
         return ResultTextDecision.keep()
 
     storage = ToolResultStorage(tmp_path / "sessions")
-    result = await run(tmp_path, 'print(await tools.web_extract("https://example.com"))',
+    result = await run(tmp_path, 'console.log(await tools.web_extract({url: "https://example.com"}))',
                        tools=web_tools(), tool_result_storage=storage,
                        specs=(HookSpec("filter", ("tool.after_execution",), "result_text", filter_result),))
     assert result.success and result.content.strip() == "filtered"
@@ -2186,25 +2072,25 @@ async def test_child_web_index_respects_result_hooks(tmp_path):
         assert "article" not in path.read_text()
 
 
-@requires_monty
+@requires_quickjs
 async def test_child_web_storage_failure_preserves_tool_value(tmp_path, monkeypatch):
     storage = ToolResultStorage(tmp_path / "sessions")
     monkeypatch.setattr(storage, "save_full_result", lambda *args, **kwargs: None)
     replies = []
-    result = await run(tmp_path, 'print(await tools.web_extract("https://example.com"))',
+    result = await run(tmp_path, 'console.log(await tools.web_extract({url: "https://example.com"}))',
                        tools=web_tools(), model_replies=replies, tool_result_storage=storage)
     assert result.success and result.content.strip() == "article"
     assert "not saved" in replies[0] and "web-index.json" not in replies[0]
 
 
-@requires_monty
+@requires_quickjs
 async def test_child_web_index_readback_in_new_script_via_session_permissions(tmp_path):
     replies = []
     tools = web_tools()
     result = await run(tmp_path, """
-hit = (await tools.web_search("example"))["Result"]["WebResults"][0]
-await tools.web_extract(hit["Url"])
-print("done")
+const hit = (await tools.web_search({query: "example"})).Result.WebResults[0];
+await tools.web_extract({url: hit.Url});
+console.log("done");
 """, tools=tools, session_id="readback", model_replies=replies)
     assert result.success and result.content.strip() == "done"
     reply, = replies
@@ -2215,12 +2101,11 @@ print("done")
     policy = PermissionEngine(CapabilityPolicy(session_workspace_root=str(tmp_path)), tmp_path)
     reader = ReadTool(str(tmp_path), permission_engine=policy)
     recovered = await run(tmp_path, f"""
-import json
-search, page = json.loads(await tools.read_file({index!r}))
-hit = json.loads(await tools.read_file(search["path"]))["Result"]["WebResults"][0]
-article = json.loads(await tools.read_file(page["path"]))["content"]
-print(hit["reference_tag"], search["refs"][0]["reference_tag"])
-print(hit["Snippet"], article)
+const [search, page] = JSON.parse(await tools.read_file({{path: {index!r}}}));
+const hit = JSON.parse(await tools.read_file({{path: search.path}})).Result.WebResults[0];
+const article = JSON.parse(await tools.read_file({{path: page.path}})).content;
+console.log(hit.reference_tag, search.refs[0].reference_tag);
+console.log(hit.Snippet, article);
 """, tools={"run_code": RunCodeTool(), "read_file": reader}, session_id="readback")
     assert recovered.success, recovered.error
     tag, indexed_tag, snippet, content = recovered.content.split()
@@ -2231,7 +2116,7 @@ print(hit["Snippet"], article)
     tools["web_extract"]._session.call_tool.assert_awaited_once()
 
 
-@requires_monty
+@requires_quickjs
 async def test_child_web_archives_overlap_and_keep_url_to_content_mapping(tmp_path, monkeypatch):
     tools = web_tools()
     storage = ToolResultStorage(tmp_path / "sessions")
@@ -2250,8 +2135,7 @@ async def test_child_web_archives_overlap_and_keep_url_to_content_mapping(tmp_pa
     monkeypatch.setattr(tools["web_extract"], "execute", extract)
     replies = []
     result = await run(tmp_path, """
-import asyncio
-await asyncio.gather(*(tools.web_extract("https://example.com/" + i) for i in ["a", "b"]))
+await Promise.all(["a", "b"].map(i => tools.web_extract({url: "https://example.com/" + i})));
 """, tools=tools, max_parallel_tools=2, tool_result_storage=storage, model_replies=replies)
     assert result.success and result.raw_output["successful_child_calls"] == 2
     index, = storage.root_dir.rglob("*-web-index.json")
@@ -2264,7 +2148,7 @@ await asyncio.gather(*(tools.web_extract("https://example.com/" + i) for i in ["
         assert json.loads(Path(row["path"]).read_text()) == {"content": "body " + row["url"]}
 
 
-@requires_monty
+@requires_quickjs
 @pytest.mark.parametrize("failure", ["return_none", "raise", "index"])
 async def test_child_web_partial_write_failure_preserves_successful_results(tmp_path, monkeypatch, failure):
     tools = web_tools()
@@ -2281,8 +2165,8 @@ async def test_child_web_partial_write_failure_preserves_successful_results(tmp_
     monkeypatch.setattr(storage, "save_full_result", fail_one)
     replies = []
     result = await run(tmp_path, """
-hit = (await tools.web_search("example"))["Result"]["WebResults"][0]
-print(await tools.web_extract(hit["Url"]))
+const hit = (await tools.web_search({query: "example"})).Result.WebResults[0];
+console.log(await tools.web_extract({url: hit.Url}));
 """, tools=tools, tool_result_storage=storage, model_replies=replies)
     assert result.success and result.content.strip() == "article"
     assert result.raw_output["successful_child_calls"] == 2
@@ -2371,7 +2255,7 @@ def audit(monkeypatch):
     return state
 
 
-@requires_monty
+@requires_quickjs
 @pytest.mark.parametrize("nested", [False, True])
 async def test_shared_web_result_contract(tmp_path, audit, monkeypatch, nested):
     dedupe = Mock(wraps=result_pipeline._dedupe_web_search_content)
@@ -2381,8 +2265,8 @@ async def test_shared_web_result_contract(tmp_path, audit, monkeypatch, nested):
     events, replies = [], []
     direct = None if nested else FunctionCall(name="web_search", arguments={"query": "example"})
     result = await run(tmp_path, """
-hit = (await tools.web_search("example"))["Result"]["WebResults"][0]
-print(hit["reference_tag"])
+const hit = (await tools.web_search({query: "example"})).Result.WebResults[0];
+console.log(hit.reference_tag);
 """, tools=web_tools(), direct=direct, emitted=events, model_replies=replies, specs=(audit.hook,))
     assert result.success, result.error
     assert len(replies) == 1 and dedupe.call_count == bind.call_count == 1
@@ -2410,7 +2294,7 @@ print(hit["reference_tag"])
         assert audit.order == ["log", "commit", "observe", "ledger", "trace", "finished"]
 
 
-@requires_monty
+@requires_quickjs
 @pytest.mark.parametrize("suppress", [True, False])
 async def test_child_web_audit_uses_only_hook_approved_data(tmp_path, audit, suppress):
     async def redact(ctx):
@@ -2424,7 +2308,7 @@ async def test_child_web_audit_uses_only_hook_approved_data(tmp_path, audit, sup
 
     storage = ToolResultStorage(tmp_path / "sessions")
     events, replies = [], []
-    await run(tmp_path, 'await tools.web_search("private-query")', tools=web_tools(),
+    await run(tmp_path, 'await tools.web_search({query: "private-query"})', tools=web_tools(),
               tool_result_storage=storage, model_replies=replies, emitted=events,
               specs=(audit.hook, HookSpec("redact", ("tool.after_execution",), "result_text", redact)))
     assert len(audit.logs) == len(audit.observed) == len(audit.traces) == len(audit.finished) == 1
@@ -2442,7 +2326,7 @@ async def test_child_web_audit_uses_only_hook_approved_data(tmp_path, audit, sup
         assert audit.counts == [(1, 0)]
 
 
-@requires_monty
+@requires_quickjs
 async def test_concurrent_child_hooks_do_not_lock_shared_search_commit(tmp_path, audit):
     both = asyncio.Event()
     entered = set()
@@ -2457,8 +2341,7 @@ async def test_concurrent_child_hooks_do_not_lock_shared_search_commit(tmp_path,
 
     tools = web_tools()
     result = await asyncio.wait_for(run(tmp_path, """
-import asyncio
-await asyncio.gather(tools.web_search("penguins"), tools.web_search("solar energy"))
+await Promise.all(["penguins", "solar energy"].map(query => tools.web_search({query})));
 """, tools=tools, max_parallel_tools=2, tool_limits=ToolLimitsConfig(web_search={"concurrency": 2}),
         specs=(audit.hook, HookSpec("wait", ("tool.after_execution",), "result_text", overlap))), 6)
     assert result.success, result.error
@@ -2467,7 +2350,7 @@ await asyncio.gather(tools.web_search("penguins"), tools.web_search("solar energ
     assert {tid for tid, _ in audit.traces} == {n.verification_id for n in audit.notices} == entered
 
 
-@requires_monty
+@requires_quickjs
 @pytest.mark.parametrize("ending", ["error", "timeout", "cancel"])
 async def test_only_confirmed_children_are_finalized(tmp_path, monkeypatch, audit, ending):
     reader = ReadTool(str(tmp_path), False)
@@ -2484,8 +2367,8 @@ async def test_only_confirmed_children_are_finalized(tmp_path, monkeypatch, audi
 
     monkeypatch.setattr(reader, "_invoke_validated", read)
     result = await asyncio.wait_for(run(tmp_path, """
-await tools.read_file("first")
-await tools.read_file("second")
+await tools.read_file({path: "first"});
+await tools.read_file({path: "second"});
 """, tools={"run_code": RunCodeTool(), "read_file": reader}, specs=(audit.hook,),
         timeout=1 if ending == "timeout" else 60, is_cancelled=cancel.is_set), 5)
     assert not result.success
@@ -2521,7 +2404,7 @@ def test_tool_logger_adds_parent_only_to_child_results(monkeypatch):
     assert child == {**direct, "parent_tool_call_id": "parent"}
 
 
-@requires_monty
+@requires_quickjs
 @pytest.mark.parametrize("child_first", [False, True])
 async def test_search_result_keys_shared_across_call_boundaries(tmp_path, audit, child_first):
     tools = web_tools()
@@ -2530,7 +2413,7 @@ async def test_search_result_keys_shared_across_call_boundaries(tmp_path, audit,
             name="web_search", arguments={"query": "solar power"},
         )),
         ToolCall(id="parent", type="function", function=FunctionCall(
-            name="run_code", arguments={"description": "test", "code": 'await tools.web_search("penguins")'},
+            name="run_code", arguments={"description": "test", "code": 'await tools.web_search({query: "penguins"})'},
         )),
     ]
     if child_first:
@@ -2569,16 +2452,16 @@ def write_tools(tmp_path):
     )}
 
 
-@requires_monty
-@pytest.mark.parametrize("ending", ["print('[output/report.md]')", "1/0", "import time; time.sleep(3)"])
+@requires_quickjs
+@pytest.mark.parametrize("ending", ["console.log('[output/report.md]')", "throw Error(1)", "while (true) {}"])
 async def test_child_writes_survive_parent_exit(tmp_path, write_tools, audit, ending):
     emitted, replies = [], []
     result = await run(tmp_path, f"""
-await tools.write_file("output/report.md", content="first")
-await tools.write_file("output/notes.md", content="second")
+await tools.write_file({{path: "output/report.md", content: "first"}});
+await tools.write_file({{path: "output/notes.md", content: "second"}});
 {ending}
 """, tools=write_tools, emitted=emitted, model_replies=replies, artifact_detection_enabled=True, timeout=1)
-    assert result.success == ending.startswith("print"), result.error
+    assert result.success == ending.startswith("console.log"), result.error
     if not result.success:
         receipt = "Completed writes before failure: 1 write_file 'output/report.md', 2 write_file 'output/notes.md'"
         assert result.error.startswith(receipt)
@@ -2591,31 +2474,31 @@ await tools.write_file("output/notes.md", content="second")
     assert [c["path"] for c in result.raw_output["file_changes"]] == ["output/report.md", "output/notes.md"]
 
 
-@requires_monty
+@requires_quickjs
 @pytest.mark.parametrize("status", [0, 7])
 async def test_child_bash_returns_process_streams_and_actual_exit_code(tmp_path, write_tools, status):
     result = await run(tmp_path, f"""
-r = await tools.bash("printf out; printf err >&2; exit {status}")
-print(r["stdout"], r["stderr"], r["exit_code"])
+const r = await tools.bash({{command: "printf out; printf err >&2; exit {status}"}});
+console.log(r.stdout, r.stderr, r.exit_code);
 """, tools=write_tools)
     assert result.success, result.error
     assert result.content.strip() == f"out err {status}"
     assert result.raw_output["successful_child_calls"] == int(status == 0)
 
 
-@requires_monty
+@requires_quickjs
 async def test_child_bash_hook_replacement_discards_both_streams(tmp_path, write_tools):
     async def redact(ctx):
         if ctx.payload["tool_name"] == "bash":
             return ResultTextDecision.replace("filtered")
         return ResultTextDecision.keep()
 
-    result = await run(tmp_path, 'print(await tools.bash("printf secret; printf hidden >&2"))',
+    result = await run(tmp_path, 'console.log(await tools.bash({command: "printf secret; printf hidden >&2"}))',
                        tools=write_tools, specs=(HookSpec("redact", ("tool.after_execution",), "result_text", redact),))
     assert result.success and result.content.strip() == "filtered"
 
 
-@requires_monty
+@requires_quickjs
 @pytest.mark.parametrize("cancel", [False, True])
 async def test_parent_stop_reaps_foreground_bash(tmp_path, write_tools, monkeypatch, cancel):
     bash = write_tools["bash"]
@@ -2631,7 +2514,7 @@ async def test_parent_stop_reaps_foreground_bash(tmp_path, write_tools, monkeypa
 
     monkeypatch.setattr(bash, "_create_subprocess", track)
     task = asyncio.create_task(run(
-        tmp_path, 'await tools.bash("sleep 30")', tools=write_tools, timeout=60 if cancel else 1,
+        tmp_path, 'await tools.bash({command: "sleep 30"})', tools=write_tools, timeout=60 if cancel else 1,
     ))
     try:
         await asyncio.wait_for(started.wait(), 5)
@@ -2659,11 +2542,9 @@ def test_write_shortcuts_require_real_available_tools(tmp_path, write_tools):
 
     text = help_text()
     for name in write_tools.keys() - {"run_code"}:
-        assert f"await tools.{name}(" in text
-    assert "edit_file(path, *, old_str, new_str" in text
+        assert f"tools.{name}(" in text
+    assert "edit_file(args: {path: string, old_str: string, new_str: string" in text
     assert "exit_code" in text and "run_in_background" in text
-    assert "job_id" in text and "bash_id" not in text
-    assert "Only run_in_background" not in text
 
     class UntrustedWriter(WriteTool):
         pass
@@ -2674,7 +2555,7 @@ def test_write_shortcuts_require_real_available_tools(tmp_path, write_tools):
     assert "tools.write_file(" not in text and "tools.bash(" not in text
 
 
-@requires_monty
+@requires_quickjs
 @pytest.mark.parametrize("outside", [True, False])
 async def test_read_edit_patch_and_direct_read_share_workspace(tmp_path, write_tools, outside):
     (tmp_path / "chapter.md").write_text("draft\n")
@@ -2683,14 +2564,14 @@ async def test_read_edit_patch_and_direct_read_share_workspace(tmp_path, write_t
             name="read_file", arguments={"path": "chapter.md"},
         ))
         assert direct.success and "draft" in direct.content
-    first = "" if outside else 'print(await tools.read_file("chapter.md"))'
+    first = "" if outside else 'console.log(await tools.read_file({path: "chapter.md"}))'
     patch = "*** Begin Patch\n*** Update File: chapter.md\n@@\n-edited\n+final\n*** End Patch"
     events = []
     result = await run(tmp_path, f"""
 {first}
-await tools.edit_file("chapter.md", old_str="draft", new_str="edited")
-await tools.apply_patch({patch!r})
-await tools.append_file("chapter.md", content="signed")
+await tools.edit_file({{path: "chapter.md", old_str: "draft", new_str: "edited"}});
+await tools.apply_patch({{patch: {patch!r}}});
+await tools.append_file({{path: "chapter.md", content: "signed"}});
 """, tools=write_tools, emitted=events, artifact_detection_enabled=True)
     assert result.success, result.error
     changes = result.raw_output["file_changes"]
@@ -2704,31 +2585,30 @@ await tools.append_file("chapter.md", content="signed")
     assert direct.success and "final" in direct.content and "signed" in direct.content
 
 
-@requires_monty
-async def test_gather_orders_writes_and_bash_between_readers(tmp_path, write_tools):
+@requires_quickjs
+async def test_promise_all_orders_writes_and_bash_between_readers(tmp_path, write_tools):
     (tmp_path / "page.txt").write_text("before")
     result = await run(tmp_path, """
-import asyncio
-before, _, check, _, after = await asyncio.gather(
-    tools.read_file("page.txt"),
-    tools.append_file("page.txt", content="-one"),
-    tools.bash("cat page.txt"),
-    tools.append_file("page.txt", content="-two"),
-    tools.read_file("page.txt"),
-)
-print(before, check["stdout"], after)
+const [before, , check, , after] = await Promise.all([
+    tools.read_file({path: "page.txt"}),
+    tools.append_file({path: "page.txt", content: "-one"}),
+    tools.bash({command: "cat page.txt"}),
+    tools.append_file({path: "page.txt", content: "-two"}),
+    tools.read_file({path: "page.txt"}),
+]);
+console.log(before, check.stdout, after);
 """, tools=write_tools)
     assert result.success, result.error
     assert result.content.strip() == "before before-one before-one-two"
 
 
-@requires_monty
+@requires_quickjs
 async def test_child_draft_and_cancel_do_not_claim_committed_writes(tmp_path, write_tools):
     events = []
     result = await run(tmp_path, """
-await tools.write_file("draft.txt", content="draft", chunk_index=0, final=False)
-await tools.write_file("draft.txt", content="", cancel=True)
-1/0
+await tools.write_file({path: "draft.txt", content: "draft", chunk_index: 0, final: false});
+await tools.write_file({path: "draft.txt", content: "", cancel: true});
+throw Error("boom");
 """, tools=write_tools, emitted=events, artifact_detection_enabled=True)
     assert not result.success and result.raw_output["successful_child_calls"] == 2
     assert not (tmp_path / "draft.txt").exists()
@@ -2736,7 +2616,7 @@ await tools.write_file("draft.txt", content="", cancel=True)
     assert not any(isinstance(e, ArtifactEvent) for e in events)
 
 
-@requires_monty
+@requires_quickjs
 @pytest.mark.parametrize("approve", [True, False])
 async def test_write_approval_resumes_only_pending_write(tmp_path, approve):
     root = tmp_path / "work"
@@ -2756,12 +2636,9 @@ async def test_write_approval_resumes_only_pending_write(tmp_path, approve):
 
     approver = SimpleNamespace(negotiate=AsyncMock(side_effect=negotiate))
     result = await run(root, """
-await tools.append_file("first.txt", content="once")
-try:
-    await tools.write_file("../other.txt", content="approved")
-except Exception:
-    print("caught")
-await tools.append_file("last.txt", content="continued")
+await tools.append_file({path: "first.txt", content: "once"});
+try { await tools.write_file({path: "../other.txt", content: "approved"}); } catch { console.log("caught"); }
+await tools.append_file({path: "last.txt", content: "continued"});
 """, tools=tools, permission_negotiator=approver)
     assert (root / "first.txt").read_text() == "once"
     assert approver.negotiate.await_count == 1, result.error
@@ -2774,17 +2651,17 @@ await tools.append_file("last.txt", content="continued")
         assert result.error.startswith("Completed writes before failure: 1 append_file 'first.txt'.")
 
 
-@requires_monty
+@requires_quickjs
 @pytest.mark.parametrize("explicit", [True, False], ids=["explicit", "promoted"])
 async def test_background_job_is_owned_and_can_be_read_and_stopped(tmp_path, write_tools, explicit):
     registry = write_tools["job_output"].job_registry
     write_tools["bash"].default_timeout_seconds = 1
     try:
         result = await run(tmp_path, f"""
-job = await tools.bash("echo started; sleep 30", run_in_background={explicit})
-print(job["job_id"], job["lifetime"], job["stdout"])
-print(await tools.job_output(job_id=job["job_id"], wait=True, timeout_ms=500))
-await tools.job_kill(job["job_id"])
+const job = await tools.bash({{command: "echo started; sleep 30", run_in_background: {json.dumps(explicit)}}});
+console.log(job.job_id, job.lifetime, job.stdout);
+console.log(await tools.job_output({{job_id: job.job_id, wait: true, timeout_ms: 500}}));
+await tools.job_kill({{job_id: job.job_id}});
 """, tools=write_tools)
         assert result.success, result.error
         receipt = result.raw_output["calls"][0]
@@ -2797,20 +2674,20 @@ await tools.job_kill(job["job_id"])
         await registry.aclose()
 
 
-@requires_monty
+@requires_quickjs
 async def test_script_failure_reports_the_started_job_id(tmp_path, write_tools):
     registry = write_tools["job_output"].job_registry
     try:
-        result = await run(tmp_path, 'await tools.bash("echo done", run_in_background=True)\n1/0',
+        result = await run(tmp_path, 'await tools.bash({command: "echo done", run_in_background: true}); throw Error("after job");',
                            tools=write_tools)
-        assert not result.success and "ZeroDivisionError" in result.error
+        assert not result.success and "after job" in result.error
         job_id = result.raw_output["calls"][0]["job_id"]
         assert job_id in result.error and "job_id" in result.error and "bash_id" not in result.error
     finally:
         await registry.aclose()
 
 
-@requires_monty
+@requires_quickjs
 async def test_bash_artifact_and_write_receipt_survive_a_denied_command(tmp_path, write_tools, audit):
     async def deny(ctx):
         if ctx.payload["tool_name"] == "bash" and ctx.payload["arguments"]["command"] == "echo blocked":
@@ -2819,12 +2696,10 @@ async def test_bash_artifact_and_write_receipt_survive_a_denied_command(tmp_path
 
     events = []
     result = await run(tmp_path, """
-await tools.write_file("first.md", content="preserved")
-await tools.bash("echo rendered > report.md && echo report.md")
-try:
-    await tools.bash("echo blocked")
-except Exception:
-    await tools.append_file("first.md", content="should never run")
+await tools.write_file({path: "first.md", content: "preserved"});
+await tools.bash({command: "echo rendered > report.md && echo report.md"});
+try { await tools.bash({command: "echo blocked"}); }
+catch { await tools.append_file({path: "first.md", content: "should never run"}); }
 """, tools=write_tools, emitted=events, artifact_detection_enabled=True,
         specs=(HookSpec("deny", ("tool.before_execution",), "before_tool", deny),))
     assert not result.success and "blocked by policy" in result.error
@@ -2834,7 +2709,7 @@ except Exception:
     assert sorted(e.rel_path for e in events if isinstance(e, ArtifactEvent)) == ["first.md", "report.md"]
 
 
-@requires_monty
+@requires_quickjs
 async def test_generated_body_uses_native_write_limit_without_logging_body(tmp_path, write_tools, audit, monkeypatch):
     requests = []
 
@@ -2846,9 +2721,9 @@ async def test_generated_body_uses_native_write_limit_without_logging_body(tmp_p
     text = "abcd" * 65536
     (tmp_path / "source.txt").write_text(text)
     result = await run(tmp_path, """
-text = await tools.read_file("source.txt")
-await tools.write_file("copy.txt", content=text)
-print(len(text))
+const text = await tools.read_file({path: "source.txt"});
+await tools.write_file({path: "copy.txt", content: text});
+console.log(text.length);
 """, tools=write_tools)
     assert result.success, result.error
     assert (tmp_path / "copy.txt").read_text() == text
@@ -2857,20 +2732,18 @@ print(len(text))
     assert "abcd" not in str(result.raw_output)
 
 
-@requires_monty
+@requires_quickjs
 async def test_large_child_append_respects_native_validation_and_recovers(tmp_path, write_tools):
     result = await run(tmp_path, """
-try:
-    await tools.append_file("notes.md", content="x" * 100000)
-except RuntimeError as e:
-    print(str(e))
-await tools.write_file("notes.md", content="recovered")
+try { await tools.append_file({path: "notes.md", content: "x".repeat(100000)}); }
+catch (e) { console.log(e.message); }
+await tools.write_file({path: "notes.md", content: "recovered"});
 """, tools=write_tools)
     assert result.success and "INVALID_TOOL_ARGUMENTS" in result.content, result.error
     assert (tmp_path / "notes.md").read_text() == "recovered"
 
 
-@requires_monty
+@requires_quickjs
 async def test_failed_program_withholds_write_paths_after_hook_redaction(tmp_path, write_tools):
     async def redact(ctx):
         if ctx.payload["tool_name"] in {"write_file", "bash"}:
@@ -2878,9 +2751,9 @@ async def test_failed_program_withholds_write_paths_after_hook_redaction(tmp_pat
         return ResultTextDecision.keep()
 
     result = await run(tmp_path, """
-await tools.write_file("private.md", content="body")
-await tools.bash("echo data > hidden.md && echo hidden.md")
-1/0
+await tools.write_file({path: "private.md", content: "body"});
+await tools.bash({command: "echo data > hidden.md && echo hidden.md"});
+throw Error("boom");
 """, tools=write_tools, artifact_detection_enabled=True,
         specs=(HookSpec("redact", ("tool.after_execution",), "result_text", redact),))
     assert not result.success and "Completed writes before failure: 1 write_file." in result.error
@@ -2889,30 +2762,30 @@ await tools.bash("echo data > hidden.md && echo hidden.md")
         assert name not in result.error and name not in str(result.raw_output)
 
 
-@requires_monty
+@requires_quickjs
 async def test_large_utf8_patch_uses_native_character_limit(tmp_path, write_tools):
     path = tmp_path / "article.md"
     path.write_text("甲" * 11200 + "\n")
     result = await run(tmp_path, r"""
-patch = "\n".join(["*** Begin Patch", "*** Update File: article.md", "@@",
-                   "-" + "甲" * 11200, "+" + "乙" * 11200, "*** End Patch"])
-await tools.apply_patch(patch)
+const patch = ["*** Begin Patch", "*** Update File: article.md", "@@",
+    "-" + "甲".repeat(11200), "+" + "乙".repeat(11200), "*** End Patch"].join("\n");
+await tools.apply_patch({patch});
 """, tools=write_tools)
     assert result.success, result.error
     assert path.read_text() == "乙" * 11200 + "\n"
 
 
-@requires_monty
+@requires_quickjs
 async def test_bash_printing_input_reference_is_not_a_completed_write(tmp_path, write_tools):
     (tmp_path / "input.md").write_text("unchanged")
-    result = await run(tmp_path, """await tools.bash("echo '[input.md]'")
-1/0
+    result = await run(tmp_path, """await tools.bash({command: "echo '[input.md]'"});
+throw Error("boom");
 """, tools=write_tools, artifact_detection_enabled=True)
     assert not result.success and result.raw_output["successful_child_calls"] == 1
     assert "Completed writes" not in result.error
 
 
-@requires_monty
+@requires_quickjs
 async def test_state_shortcuts_use_registered_stores_without_enabling_control_tools(tmp_path):
     from box_agent.tools.memory_tool import MemoryWriteTool
     from box_agent.tools.todo_tool import TodoWriteTool
@@ -2921,10 +2794,10 @@ async def test_state_shortcuts_use_registered_stores_without_enabling_control_to
     memory.read_context.return_value = "saved"
     tools = {t.name: t for t in (RunCodeTool(), TodoWriteTool(store), TodoReadTool(store), MemoryWriteTool(memory))}
     result = await run(tmp_path, """
-await tools.todo_write("create", todos=[{"task": "check", "status": "pending"}])
-await tools.memory_write("note", category="context", topic="project")
-print(await tools.todo_read())
-await tools.goal_write("no")
+await tools.todo_write({action: "create", todos: [{task: "check", status: "pending"}]});
+await tools.memory_write({content: "note", category: "context", topic: "project"});
+console.log(await tools.todo_read({}));
+await tools.goal_write({});
 """, tools=tools)
     assert not result.success and "CHILD_TOOL_UNAVAILABLE" in result.error
     assert "Completed writes before failure: 1 todo_write, 2 memory_write" in result.error
@@ -2934,7 +2807,7 @@ await tools.goal_write("no")
                 "request_user_input", "run_code"}.intersection(SHORTCUTS)
 
 
-@requires_monty
+@requires_quickjs
 async def test_memsense_shortcut_keeps_backend_path_and_unconfirmed_status(tmp_path):
     from box_agent.tools.memory_tool import MemsenseMemoryMutationTool
 
@@ -2944,16 +2817,16 @@ async def test_memsense_shortcut_keeps_backend_path_and_unconfirmed_status(tmp_p
                               ]))
     tools = {"run_code": RunCodeTool(), "memory_write": MemsenseMemoryMutationTool(backend, "write")}
     result = await run(tmp_path, """
-await tools.memory_write("one", path="memory.md")
-await tools.memory_write("two", path="memory.md")
-1/0
+await tools.memory_write({content: "one", path: "memory.md"});
+await tools.memory_write({content: "two", path: "memory.md"});
+throw Error("boom");
 """, tools=tools)
     assert not result.success and "1 memory_write 'memory.md'" in result.error
     assert not result.raw_output["calls"][1].get("write_completed")
     backend.write_core_memory.assert_awaited_with("memory.md", content="two")
 
 
-@requires_monty
+@requires_quickjs
 async def test_obsidian_shortcuts_are_exclusive_and_daily_read_is_not_a_write(tmp_path):
     from box_agent.tools.obsidian_tool import ObsidianCreateNoteTool, ObsidianDailyNoteTool, ObsidianUpdateNoteTool
 
@@ -2968,13 +2841,12 @@ async def test_obsidian_shortcuts_are_exclusive_and_daily_read_is_not_a_write(tm
     tools = {t.name: t for t in (RunCodeTool(), ObsidianCreateNoteTool(client=client),
                                  ObsidianUpdateNoteTool(client=client), ObsidianDailyNoteTool(client=client))}
     result = await run(tmp_path, """
-import asyncio
-await asyncio.gather(
-    tools.obsidian_create_note("log", content="v1", open_after=False),
-    tools.obsidian_update_note("log.md", content="v2", open_after=False),
-    tools.obsidian_daily_note("read"),
-    tools.obsidian_daily_note("append", content="done", open_after=False),
-)
+await Promise.all([
+    tools.obsidian_create_note({title: "log", content: "v1", open_after: false}),
+    tools.obsidian_update_note({path: "log.md", content: "v2", open_after: false}),
+    tools.obsidian_daily_note({action: "read"}),
+    tools.obsidian_daily_note({action: "append", content: "done", open_after: false}),
+]);
 """, tools=tools)
     assert result.success, result.error
     assert seen == ["create", "end", "append", "end", "daily:read", "end", "daily:append", "end"]
@@ -2987,13 +2859,13 @@ def test_exposure_config_overrides_legacy_flag_and_preserves_direct_tools_withou
         "enable_run_code": mode == "off", "run_code_exposure_mode": mode, "run_code_direct_call_policy": "remind",
         "enable_bash": False, "enable_sub_agent": False,
     })
-    for worker in (tmp_path / "worker", None):
-        monkeypatch.setattr(run_code, "monty_binary", lambda: worker)
+    for worker in (True, False):
+        monkeypatch.setattr(run_code, "quickjs_available", lambda: worker)
         tools = []
         add_workspace_tools(tools, config, tmp_path, output=lambda *_: None)
         prepared = DefaultToolEngine(tools={t.name: t for t in tools}).prepare_tools()
         names = {d.name for d in prepared.definitions}
-        active = mode != "off" and worker is not None
+        active = mode != "off" and worker
         assert ("run_code" in names) == active
         assert ("read_file" in names) == (not active or mode == "coexist")
         assert ("write_file" in names) == (not active or mode != "hide_all_eligible")
@@ -3021,14 +2893,24 @@ def test_exposure_mode_projects_only_available_shortcuts_in_both_provider_schema
     view = next(d for d in prepared.definitions if d.name == "run_code")
     assert view.to_schema()["description"] == view.to_openai_schema()["function"]["description"] == view.description
     code = view.parameters["properties"]["code"]["description"]
-    assert view.description.startswith("PYTHON ONLY")
+    assert view.description.startswith("JavaScript (QuickJS")
+    assert "Promise.all" in view.description and "Promise.allSettled" in view.description
+    assert "compare files" in view.description and "calculate totals" in view.description
+    assert "only findings or totals" in view.description and "Never retry denied" in view.description
+    assert ("single lookup or full output" in view.description) == (not hidden)
+    assert "Promise.all rejects on the first error" in code and "try/catch per item" in code
+    assert "exhausted budgets stop the script" in code and "No rollback" in code
+    assert "escape backticks" in code and "${" in code
     if hidden:
-        assert all(name in view.description.split(". ")[0] for name in hidden)
-        assert "target: 'content'|'files'" in code and "byte_offset:" in code
-        assert "Result.WebResults" in code and "tools.read_file(path: string" in code
-        assert ("tools.write_file(path: string" in code) == (mode == "hide_all_eligible")
+        assert all(name in code.splitlines()[0] and name in view.description for name in hidden)
+        assert 'target?: "content"|"files"' in code and "byte_offset?:" in code
+        assert "Result.WebResults" in code and "tools.read_file(args: {path: string" in code
+        write_sig = next(line for line in code.splitlines() if line.startswith("tools.write_file("))
+        assert "cancel?:" in write_sig
+        assert ("default true" in write_sig) == (mode == "hide_all_eligible")
+        assert ("ordered chunks" in code) == (mode == "hide_all_eligible")
     else:
-        assert "await tools.read_file(path, *," in code
+        assert "tools.read_file(args: {path: string" in code
     limited = engine.prepare_tools(is_tool_visible=lambda n: n != "read_file")
     assert "read_file" not in limited.script_routes
     assert "read_file" not in next(d.description for d in limited.definitions if d.name == "run_code")
@@ -3037,7 +2919,7 @@ def test_exposure_mode_projects_only_available_shortcuts_in_both_provider_schema
     assert "read_file" in {d.name for d in no_script.definitions}
 
 
-@requires_monty
+@requires_quickjs
 @pytest.mark.parametrize("policy", ["strict", "remind"])
 async def test_hidden_direct_alias_and_nested_calls_obey_distinct_routes(tmp_path, write_tools, policy, monkeypatch):
     write_tools["run_code"] = RunCodeTool(exposure_mode="hide_all_eligible", direct_call_policy=policy)
@@ -3053,14 +2935,14 @@ async def test_hidden_direct_alias_and_nested_calls_obey_distinct_routes(tmp_pat
     assert not traces[0].get("direct_call_fallback")
     assert "<system-reminder>" not in replies[0]
     nested = await run(tmp_path, """
-await tools.write_file("nested.txt", content="written")
-print(await tools.read_file("nested.txt"))
+await tools.write_file({path: "nested.txt", content: "written"});
+console.log(await tools.read_file({path: "nested.txt"}));
 """, tools=write_tools)
     assert nested.success and nested.content.strip() == "written", nested.error
     assert not any(t.get("direct_call_fallback") for t in traces[1:])
 
 
-@requires_monty
+@requires_quickjs
 @pytest.mark.parametrize("version", [2, 3])
 async def test_hide_all_routes_acknowledged_mcp_refs_only_through_script(tmp_path, version):
     docs = document_tools(version=version)
@@ -3073,13 +2955,13 @@ async def test_hide_all_routes_acknowledged_mcp_refs_only_through_script(tmp_pat
     denied = await run(tmp_path, "", direct=direct, **opts)
     assert not denied.success and "await tools.call(" in denied.error
     docs.remote.assert_not_awaited()
-    result = await run(tmp_path, f'print(await tools.call({ref!r}, {{"query": "find"}}))', **opts)
+    result = await run(tmp_path, f'console.log(await tools.call({ref!r}, {{"query": "find"}}))', **opts)
     assert result.success and "42" in result.content, result.error
     assert result.raw_output["calls"][0]["name"] == docs.readers[0].name
     docs.remote.assert_awaited_once()
 
 
-@requires_monty
+@requires_quickjs
 @pytest.mark.parametrize("policy", ["strict", "remind"])
 async def test_hidden_routes_do_not_override_hook_denials(tmp_path, write_tools, policy):
     write_tools["run_code"] = RunCodeTool(exposure_mode="hide_all_eligible", direct_call_policy=policy)
@@ -3095,7 +2977,7 @@ async def test_hidden_routes_do_not_override_hook_denials(tmp_path, write_tools,
     ), **opts)
     assert not direct.success
     assert "await tools.write_file" in direct.error
-    child = await run(tmp_path, 'await tools.write_file("file", content="denied")', **opts)
+    child = await run(tmp_path, 'await tools.write_file({path: "file", content: "denied"})', **opts)
     assert not child.success and "no writes" in child.error
     assert not (tmp_path / "file").exists()
 
@@ -3114,164 +2996,128 @@ def test_hidden_script_help_uses_tool_guidance_and_does_not_extend_waits(tmp_pat
     assert "300000" in code and "timeout_ms" in code
     assert "python-docx (from docx import Document) outside run_code" in code
     assert "Monty sandbox" not in code
-    for hint in ("limit=10", "Decode .eml", "next chunk_index in the text receipt",
+    for hint in ("limit:10", "Decode .eml", "next chunk_index in the text receipt",
                  "runtime handles billing confirmation", "Stream and inspect a JSONL/NDJSON file"):
         assert hint in code
     for conflict in ("300s", "find . -mindepth", "call this tool directly", "next_chunk_index", "LINE_NUMBER|"):
         assert conflict not in code
 
 
-def test_expanded_script_signatures_follow_guest_restrictions(tmp_path):
-    tools = [RunCodeTool(exposure_mode="hide_all_eligible"), ReadTool(str(tmp_path), False),
-             ImageInspectionTool(None, str(tmp_path)), ValidateTableTool(str(tmp_path), False)]
-    prepared = DefaultToolEngine(tools={tool.name: tool for tool in tools}).prepare_tools()
-    view, = prepared.definitions
-    code = view.parameters["properties"]["code"]["description"]
-    assert "strategy" not in code
-    for role in tools[-1].parameters["properties"]["source_mode"]["enum"]:
-        assert repr(role) in code
-    assert "input-only" not in code
-    assert "limit: integer=500" not in code
-
-
-def test_hidden_tool_signatures_preserve_schema_bounds_and_constraints(tmp_path):
-    tools = [
-        RunCodeTool(exposure_mode="hide_all_eligible"),
-        ReadTool(str(tmp_path), False),
-        WriteTool(str(tmp_path)),
-        EditTool(str(tmp_path)),
-        ApplyPatchTool(str(tmp_path)),
-        BashTool(workspace_dir=str(tmp_path)),
-        SearchFilesTool(str(tmp_path), False),
-        TodoWriteTool(TodoStore()),
-    ]
-    prepared = DefaultToolEngine(tools={tool.name: tool for tool in tools}).prepare_tools()
-    view, = prepared.definitions
-    code = view.parameters["properties"]["code"]["description"]
-    # Numeric and length bounds from JSON Schema are preserved for hidden tools.
-    assert "offset: integer(>=1)=?" in code
-    assert "limit: integer(1..2000)=?" in code
-    assert "byte_offset: integer(>=0)=?" in code
-    assert "lifetime: 'turn'|'runtime'='turn'" in code
-    assert "old_str: string(1..12000 chars)" in code
-    assert "patch: string(1..24000 chars)" in code
-    # Cross-field rules stay with the relevant call, including nested schema text.
-    shortcuts = code[code.index("Available shortcuts"):]
-    todo_block = shortcuts.split("await tools.todo_write(")[1].split("await tools.")[0]
-    assert "todos[].id: Omit on create. Required on update." in todo_block
-    assert "todos[].task: Required for create." in todo_block
-    assert "todos[].reason: Required for blocked or cancelled." in todo_block
-    assert "Tasks running concurrently can all be in_progress" in shortcuts
-    assert "Starting line, 1-based" in shortcuts and "Maximum line count" in shortcuts
-    assert "Omit offset, limit and byte_offset for the default 256 KiB window" in shortcuts
-    assert "byte_offset (even 0) for byte paging" in shortcuts
-    byte_arg = next(line for line in shortcuts.splitlines() if "byte_offset: integer" in line)
-    assert "up to 16 KiB" in byte_arg and "next_byte_offset" in byte_arg
-    assert "chunk_index=0" in shortcuts and "final=False" in shortcuts and "final=True" in shortcuts
-    assert "final=false" not in shortcuts and "final=true" not in shortcuts
-    assert "Discard an uncommitted transaction" in shortcuts
-    assert "8000-character limit applies to the Python source" in code
-    assert "next_byte_offset: int|None" in shortcuts and "exit_code: int|None" in shortcuts
-    assert "LINE_NUMBER|" not in code and "default: 500" not in code
+def test_hidden_tool_help_includes_bounds_defaults_and_action_rules_without_changing_schemas(write_tools):
+    tools = {**write_tools, **web_tools(), "run_code": RunCodeTool(exposure_mode="hide_all_eligible"),
+             "todo_write": TodoWriteTool(TodoStore())}
+    code = script_help(tools)
+    signatures = {line.split("(", 1)[0]: line for line in code.splitlines() if line.startswith("tools.")}
+    read = signatures["tools.read_file"]
+    assert "offset?: number /* integer, >=1 */" in read and "limit?: number /* integer, 1..2000 */" in read
+    assert "default 500" not in read and "default 1" not in read
+    assert tools["read_file"].parameters["properties"]["limit"]["default"] == 500
+    assert "256 KiB" in code and "1-based" in code and "byte_offset (even 0)" in code
+    assert "next_byte_offset:number|null" in read
+    assert "1..100 chars" in signatures["tools.web_search"]
+    assert "timeout?:" not in signatures["tools.bash"] and "exit_code:number|null" in signatures["tools.bash"]
+    assert "Foreground commands share the script deadline" in code and "job_id?:string" in code
+    assert "chunk_index?: number /* integer, >=0, default 0 */" in signatures["tools.write_file"]
+    assert "final:false" in code and "final:true" in code and "final=false" not in code
+    assert "unique unless replace_all is true" in code and "replace_all:true" in code
+    assert "space (context)" in code and ">=1 items" in signatures["tools.todo_write"]
+    assert r"*** Begin Patch\n*** Update File: orders.md\n@@\n " in code
+    assert "todos[].id: Omit on create. Required on update." in code
+    assert "todos[].task: Required for create." in code
+    assert "todos[].reason: Required for blocked or cancelled." in code
+    assert "Tasks running concurrently can all be in_progress" in code
+    assert "8000-character limit applies to JavaScript source" in code
+    assert "next chunk_index in the text receipt" in code and "next_chunk_index" not in code
+    assert "Discard an uncommitted transaction" in code and "up to 16 KiB" in code
     assert "Call directly for clear commands" not in code
-    # Coexist mode keeps compact signatures without repeating hidden-only notes.
-    coexist = DefaultToolEngine(
-        tools={**{t.name: t for t in tools}, "run_code": RunCodeTool(exposure_mode="coexist")}
-    ).prepare_tools()
-    coexist_code = next(d for d in coexist.definitions if d.name == "run_code").parameters["properties"]["code"]["description"]
-    assert "Omit on create" not in coexist_code
-    assert "integer(1..2000)" not in coexist_code
+    assert "LINE_NUMBER|" not in code and "default: 500" not in code
 
 
-def test_monty_examples_use_python_literals_and_preserve_non_python_text(tmp_path, write_tools):
-    tools = {**write_tools, "run_code": RunCodeTool(exposure_mode="hide_all_eligible"),
-             "query_jsonl": JsonlQueryTool(str(tmp_path), False)}
-    prepared = DefaultToolEngine(tools=tools).prepare_tools()
-    view = next(d for d in prepared.definitions if d.name == "run_code")
-    code = view.parameters["properties"]["code"]["description"]
-    assert "use True for a complete" in code and "use False until" in code
-    assert "replace_all=True" in code and "replace_all=true" not in code
-    assert "run_in_background=True" in code and "run_in_background=true" not in code
-    assert "tools.bash(timeout=" not in view.description and "bash_id" not in code
-    assert "use separate calls in one response" in tools["bash"].description
-    assert "use separate calls in one response" not in code
-    assert "in the same script" in code and "Call directly once" not in code
-    assert "{'/data/success': False}" in code
-    assert "string|number|boolean|None" in code
-    assert "write_verified=true" in code
-    if "|| true" in tools["bash"].description:
-        assert "|| true" in code
-    assert "final=false" in tools["write_file"].description
-    assert "use false until" in tools["write_file"].parameters["properties"]["final"]["description"]
-
-
-def test_monty_boolean_examples_follow_schema_without_rewriting_data():
-    schema = {"properties": {"enabled": {"type": "boolean"}, "label": {"type": "string"}}}
-    text = """Use enabled=false, label=true. Keep 'enabled=false' and {"enabled": false}."""
-    _, help_text = run_code._script_schema("example", schema, text)
-    assert help_text == """Use enabled=False, label=true. Keep 'enabled=false' and {"enabled": false}."""
-    hint = """Use {'/enabled': false}. Keep {"/enabled": false}."""
-    schema = {"properties": {"filters": {
-        "type": "object", "additionalProperties": {"type": "boolean"}, "description": hint,
-    }}}
-    rendered, _ = run_code._script_schema("example", schema, "")
-    assert rendered["properties"]["filters"]["description"] == """Use {'/enabled': False}. Keep {"/enabled": false}."""
-    assert schema["properties"]["filters"]["description"] == hint
-
-
-@pytest.mark.parametrize("mode", ["hide_readonly", "hide_all_eligible"])
-def test_hidden_help_uses_current_tool_and_parameter_docs_in_both_provider_schemas(tmp_path, mode):
+@pytest.mark.parametrize("mode", ["coexist", "hide_readonly", "hide_all_eligible"])
+def test_only_hidden_tools_inherit_current_descriptions_in_both_provider_schemas(tmp_path, mode):
     from box_agent.mcp_servers.web_extract import WebExtractTool
 
     search = SearchFilesTool(str(tmp_path), False)
     writer = TodoWriteTool(TodoStore())
     tools = {**web_tools(), "run_code": RunCodeTool(exposure_mode=mode),
              "search_files": search, "todo_write": writer, "web_extract": WebExtractTool(llm=None)}
-    prepared = DefaultToolEngine(tools=tools).prepare_tools()
-    view = next(d for d in prepared.definitions if d.name == "run_code")
+    engine = DefaultToolEngine(tools=tools)
+    step = engine.prepare_tools()
+    view = next(d for d in step.definitions if d.name == "run_code")
     code = view.to_schema()["input_schema"]["properties"]["code"]["description"]
     assert code == view.to_openai_schema()["function"]["parameters"]["properties"]["code"]["description"]
-    assert search.description in code
-    assert search.parameters["properties"]["pattern"]["description"] in code
-    assert "1–5 for image" in code and "YYYY-MM-DD..YYYY-MM-DD" in code
-    assert "longer pages are summarized" in code
+    hidden = mode != "coexist"
+    assert (search.description in code) == hidden
+    assert (search.parameters["properties"]["pattern"]["description"] in code) == hidden
+    assert ("1–5 for image" in code) == hidden
+    assert ("YYYY-MM-DD..YYYY-MM-DD" in code) == hidden
+    assert ("longer pages are summarized" in code) == hidden
     assert ("todos[].id" in code) == (mode == "hide_all_eligible")
-    assert ("todo_write" in {d.name for d in prepared.definitions}) == (mode == "hide_readonly")
+    assert ("todo_write" in {d.name for d in step.definitions}) == (mode != "hide_all_eligible")
+    limited = engine.prepare_tools(is_tool_visible=lambda n: n != "search_files")
+    current = next(d for d in limited.definitions if d.name == "run_code")
+    assert search.description not in current.parameters["properties"]["code"]["description"]
+    assert code == view.parameters["properties"]["code"]["description"]
 
 
-def test_expanded_signature_follows_nested_schema_changes_without_changing_inputs():
-    schema = {"properties": {"action": {"type": "string"}, "todos": {
-        "type": "array", "items": {"type": "object", "properties": {
-            "id": {"type": "string", "description": "Use an assigned ID."},
-            "metadata": {"type": "object", "properties": {
-                "tag": {"type": "string", "description": "Use a project tag."},
-            }},
-        }},
-    }}}
-    original = json.dumps(schema)
-    rendered = run_code._signature("todo_write", schema, expanded=True, description="Version-specific rules.")
-    assert "Version-specific rules." in rendered
-    assert "todos[].id: Use an assigned ID." in rendered
-    assert "todos[].metadata.tag: Use a project tag." in rendered
-    assert "Omit on create" not in rendered
-    assert json.dumps(schema) == original
+def test_expanded_js_help_tracks_nested_docs_and_schema_constraints_without_mutation():
+    schema = {"properties": {
+        "action": {"const": "create"},
+        "todos": {"type": "array", "uniqueItems": True, "items": {"type": "object", "properties": {
+            "id": {"type": "string", "description": "Use the custom ID."},
+            "metadata": {"type": "object", "minProperties": 1, "maxProperties": 4,
+                         "additionalProperties": {"oneOf": [
+                             {"type": "integer", "exclusiveMinimum": 0, "exclusiveMaximum": 7,
+                              "description": "Custom score."},
+                             {"type": "null"},
+                         ]}},
+            "client-id": {"type": ["string", "null"], "default": None},
+            "enabled": {"type": "boolean", "default": False},
+            "extra": {"anyOf": [{"type": "string", "maxLength": 3, "description": "Short code."},
+                                {"const": True}]},
+        }}},
+    }, "required": ["action", "todos"]}
+    before = json.dumps(schema)
+    rendered = run_code._signature("todo_write", schema, expanded=True, description="Current task rules.")
+    assert "Current task rules." in rendered and 'action: "create"' in rendered
+    assert "todos[].id: Use the custom ID." in rendered and "Omit on create" not in rendered
+    assert "todos[].metadata[key]: Custom score." in rendered and "1..4 keys" in rendered
+    assert "Record<string, number /* integer, >0, <7 */|null>" in rendered
+    assert '"client-id"?: string|null /* default null */' in rendered
+    assert "default false" in rendered and "unique items" in rendered
+    assert "todos[].extra: Short code." in rendered and "string /* <=3 chars */|true" in rendered
+    assert json.dumps(schema) == before
 
 
-def test_expanded_help_preserves_native_modes_and_describes_script_values(tmp_path):
-    root = str(tmp_path)
-    tools = [RunCodeTool(exposure_mode="hide_all_eligible"), JsonlQueryTool(root, False),
-             ReadEmailTool(root, False), ValidateTableTool(root, False), ImageInspectionTool(None, root)]
-    view, = DefaultToolEngine(tools={t.name: t for t in tools}).prepare_tools().definitions
+def test_expanded_script_signatures_follow_native_schemas(tmp_path):
+    tools = [RunCodeTool(exposure_mode="hide_all_eligible"), ReadTool(str(tmp_path), False),
+             ImageInspectionTool(None, str(tmp_path)), ValidateTableTool(str(tmp_path), False),
+             JsonlQueryTool(str(tmp_path), False), ReadEmailTool(str(tmp_path), False),
+             ReadVideoTool(workspace_dir=str(tmp_path))]
+    prepared = DefaultToolEngine(tools={tool.name: tool for tool in tools}).prepare_tools()
+    view, = prepared.definitions
     code = view.parameters["properties"]["code"]["description"]
-    assert "cursor: str, data: JSON" in code and "next_cursor: str|None" in code
-    assert "attachments: list[{index: int" in code and "source_sha256: str" in code
-    assert "data_valid: bool" in code and "destination_path" in code and "edit_target" in code
-    assert "question: string" in code and "require instruction=" not in code
+    assert code.count("strategy?:") == 1 and '"native"' in code
+    assert 'source_mode?: "input"' in code and '"edit_target"' in code
+    assert "destination_path" in code and "output_fields" in code
+    assert "fields?: Record<string, {type:" in code and "validation_complete:boolean" in code
+    assert "question: string" in code and "images:object[]" in code and "instruction" in code
+    for role in tools[3].parameters["properties"]["source_mode"]["enum"]:
+        assert json.dumps(role) in code
+    assert "input-only" not in code
+    assert "Native image pixels" in code and "next_start_seconds:number|null" in code
+    assert "visual:{status:string, text:string}" in code and "end_seconds?: number /* >0 */" in code
+    assert "attachments:Array<{index:number" in code and "body_offset:number" in code and "warnings:string[]" in code
+    assert "cursor:string, data:unknown" in code and "next_cursor:string|null" in code
+    assert "where?: Record<string, string|number|boolean|null>" in code
+    assert "cursor?:" in run_code._signature("query_jsonl", tools[4].parameters)
+    assert "fields?:" in run_code._signature("validate_table", tools[3].parameters)
 
 
-async def test_hidden_mcp_help_only_describes_acknowledged_tools_via_call():
+async def test_hidden_mcp_help_follows_acknowledgement_and_revocation():
     docs = document_tools()
     docs.tools["run_code"] = RunCodeTool(exposure_mode="hide_all_eligible")
+    docs.readers[0].parameters["properties"]["query"].update(description="Find matching titles.", maxLength=64)
     engine = DefaultToolEngine(tools=docs.tools, tool_exposure=docs.manager)
 
     def help_text():
@@ -3279,16 +3125,19 @@ async def test_hidden_mcp_help_only_describes_acknowledged_tools_via_call():
         return view.parameters["properties"]["code"]["description"]
 
     assert "mcp__docs__find" not in help_text()
+    await document_reference(docs, acknowledge=False)
+    assert "Find matching titles." not in help_text()
     await document_reference(docs)
     code = help_text()
-    assert "mcp__docs__find: find" in code and "tools.call(tool_ref, arguments_dict)" in code
-    assert "arguments_dict: {query: string}" in code
-    assert "tools.mcp__docs__find(" not in code and "mcp__docs__get" not in code
+    assert "mcp__docs__find: find" in code and "tools.mcp__docs__find(" not in code
+    assert "tools.call(tool_ref: string, args: {query: string /* <=64 chars */})" in code
+    assert "query: Find matching titles." in code and "mcp__docs__get" not in code
     docs.allowed.clear()
-    assert "mcp__docs__find" not in help_text()
+    current = help_text()
+    assert "mcp__docs__find" not in current and "Find matching titles." not in current
 
 
-async def test_missing_routed_definition_is_omitted_from_hidden_mcp_help():
+async def test_hidden_mcp_without_a_current_definition_is_never_advertised():
     from box_agent.tools.engine.preparation import prepare_tools
 
     docs = document_tools()
@@ -3299,9 +3148,407 @@ async def test_missing_routed_definition_is_omitted_from_hidden_mcp_help():
     assert name in snapshot.routed_targets and name in snapshot.routed_definitions
     prepared = run_code.describe_run_code(replace(snapshot, routed_definitions={}))
     view = next(d for d in prepared.definitions if d.name == "run_code")
-    assert name not in prepared.script_routes
-    assert name not in view.description
+    assert name not in prepared.script_routes and name not in view.description
     assert name not in view.parameters["properties"]["code"]["description"]
+
+
+@requires_quickjs
+@pytest.mark.parametrize("code", ["def f(): pass", "import asyncio"])
+async def test_python_syntax_identifies_javascript_sandbox_on_first_line(code):
+    result = await RunCodeTool().execute(code=code)
+    assert not result.success and "JavaScript (QuickJS) sandbox" in result.error.splitlines()[0]
+
+
+@requires_quickjs
+async def test_es2023_log_and_return_share_one_bounded_output():
+    result = await RunCodeTool().execute(code="""
+console.log(typeof process, typeof require, typeof fs, typeof fetch, typeof __invoke, typeof __log, typeof __finish);
+console.log("文".repeat(12000));
+return {items: await Promise.resolve([3, 1, 2].toSorted())};
+""")
+    assert result.success and len(result.content.encode()) <= 32768
+    assert result.raw_output["output_truncated"]
+    assert "undefined undefined undefined undefined undefined undefined undefined" in result.content
+    assert result.content.endswith('{"items":[1,2,3]}')
+    assert "�" not in result.content
+
+
+@requires_quickjs
+@pytest.mark.parametrize("code", ["return 1n", "const a = {}; a.a = a; return a"])
+async def test_return_value_must_be_json_serializable(code):
+    result = await RunCodeTool().execute(code=code)
+    assert not result.success and "TypeError" in result.error
+
+
+@requires_quickjs
+async def test_tool_promises_are_reusable_and_unobserved_writes_never_run(tmp_path, write_tools):
+    (tmp_path / "page").write_text("ok")
+    result = await run(tmp_path, """
+const p = tools.read_file({path: "page"});
+console.log(p instanceof Promise, await p, await p);
+tools.write_file({path: "forgotten", content: "private"});
+""", tools=write_tools)
+    assert not result.success and "Missing await" in result.error and "true ok ok" in result.error
+    assert result.raw_output["calls"] == [{"name": "read_file", "status": "ok"}]
+    assert not (tmp_path / "forgotten").exists()
+
+
+@requires_quickjs
+async def test_return_joins_started_orphan_call():
+    started, stopped = asyncio.Event(), asyncio.Event()
+
+    async def dispatch(name, args):
+        if args["path"] == "slow":
+            started.set()
+            try:
+                await asyncio.Event().wait()
+            finally:
+                stopped.set()
+        await started.wait()
+        return ToolResult(success=True, content="ok")
+
+    result = await RunCodeTool().invoke(
+        {"code": """
+tools.read_file({path: "slow"}).then(() => {});
+return await tools.read_file({path: "fast"});
+""", "timeout": 3}, context=ToolInvocationContext(invoke_child_tool=dispatch),
+    )
+    assert result.success and result.content == "ok", result.error
+    assert started.is_set() and stopped.is_set()
+    assert [c["status"] for c in result.raw_output["calls"]] == ["unconfirmed", "ok"]
+
+
+@requires_quickjs
+async def test_js_cannot_absorb_host_timeout_or_start_more_calls():
+    stopped = asyncio.Event()
+
+    async def dispatch(name, args):
+        assert args == {"path": "slow"}
+        try:
+            await asyncio.Event().wait()
+        finally:
+            stopped.set()
+
+    result = await RunCodeTool().invoke(
+        {"code": """
+try { await tools.read_file({path: "slow"}); } catch { return "caught"; }
+finally { await tools.write_file({path: "late", content: "no"}); }
+""", "timeout": 1}, context=ToolInvocationContext(invoke_child_tool=dispatch),
+    )
+    assert not result.success and "timed out" in result.error
+    assert stopped.is_set() and result.raw_output["child_calls"] == 1
+
+
+@requires_quickjs
+async def test_repeated_cancellation_during_worker_spawn_still_reaps_process(monkeypatch):
+    launch = asyncio.create_subprocess_exec
+    spawned, release = asyncio.Event(), asyncio.Event()
+    processes = []
+
+    async def delayed_launch(*args, **kwargs):
+        process = await launch(*args, **kwargs)
+        processes.append(process)
+        spawned.set()
+        await release.wait()
+        return process
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", delayed_launch)
+    task = asyncio.create_task(RunCodeTool().execute(code="while (true) {}"))
+    try:
+        await asyncio.wait_for(spawned.wait(), 3)
+        task.cancel()
+        await asyncio.sleep(0)
+        task.cancel()
+        release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(task, 3)
+        assert processes[0].returncode is not None
+    finally:
+        release.set()
+        for process in processes:
+            if process.returncode is None:
+                process.kill()
+                await process.wait()
+
+
+@requires_quickjs
+@pytest.mark.parametrize("probe", ["if (tools.no_such_tool) {}", "typeof tools.fake;", "console.log(tools);"])
+async def test_inventory_probe_does_not_relabel_unrelated_type_error(tmp_path, probe):
+    result = await run(tmp_path, f'console.log("before"); {probe} ({{}}).nope();')
+    assert not result.success and "TypeError" in result.error
+    assert "CHILD_TOOL_UNAVAILABLE" not in result.error
+    assert "Partial output (incomplete):\nbefore" in result.error
+
+
+@requires_quickjs
+@pytest.mark.parametrize("access", ["tools.nonexistent", 'tools["nonexistent"]'])
+async def test_unavailable_call_takes_precedence_over_unrelated_unused_promise(tmp_path, access):
+    result = await run(tmp_path, f"""
+tools.read_file({{path: "unused"}});
+await {access}({{}});
+""")
+    assert not result.success and "CHILD_TOOL_UNAVAILABLE" in result.error
+    assert "Missing await" not in result.error
+    assert result.raw_output["child_calls"] == 0
+
+
+@requires_quickjs
+async def test_guest_error_marker_cannot_hide_output():
+    result = await RunCodeTool().execute(code='console.log("before"); throw Error("CHILD_TOOL_UNAVAILABLE: text")')
+    assert not result.success and "Partial output (incomplete):\nbefore" in result.error
+
+
+@requires_quickjs
+@pytest.mark.parametrize("slow", [False, True])
+async def test_early_return_from_caught_promise_all_keeps_result_and_write_receipt(
+    tmp_path, write_tools, monkeypatch, slow,
+):
+    reader = write_tools["read_file"]
+    original = reader._invoke_validated
+    started, stopped = asyncio.Event(), asyncio.Event()
+
+    async def read(args, *, context):
+        if args["path"] == "missing":
+            await started.wait()
+            return await original(args, context=context)
+        started.set()
+        try:
+            if slow:
+                await asyncio.Event().wait()
+            return ToolResult(success=True, content="page")
+        finally:
+            stopped.set()
+
+    monkeypatch.setattr(reader, "_invoke_validated", read)
+    result = await run(tmp_path, """
+await tools.write_file({path: "done.txt", content: "confirmed"});
+try { await Promise.all(["missing", "page"].map(path => tools.read_file({path}))); }
+catch (e) { return "handled:" + e.name; }
+""", tools=write_tools, timeout=3, max_parallel_tools=2)
+    assert result.success and result.content == "handled:FileNotFoundError", result.error
+    assert stopped.is_set() and (tmp_path / "done.txt").read_text() == "confirmed"
+    assert [c["status"] for c in result.raw_output["calls"]] == ["ok", "missing", "unconfirmed" if slow else "ok"]
+    assert result.raw_output["calls"][0]["write_completed"]
+    assert [c["path"] for c in result.raw_output["file_changes"]] == ["done.txt"]
+
+
+@requires_quickjs
+@pytest.mark.parametrize("denied", [False, True])
+async def test_early_return_from_race_joins_loser_and_preserves_host_denial(denied):
+    started, stopped = asyncio.Event(), asyncio.Event()
+
+    async def dispatch(name, args):
+        if args["path"] == "slow":
+            started.set()
+            try:
+                await asyncio.Event().wait()
+            finally:
+                await asyncio.sleep(0)
+                stopped.set()
+        await started.wait()
+        return ToolResult(success=False, error="Permission denied") if denied else ToolResult(success=True, content="ok")
+
+    result = await RunCodeTool().invoke(
+        {"code": """
+try { return await Promise.race(["slow", "fast"].map(path => tools.read_file({path}))); }
+catch { return "absorbed"; }
+""", "timeout": 3}, context=ToolInvocationContext(invoke_child_tool=dispatch),
+    )
+    assert stopped.is_set()
+    if denied:
+        assert not result.success and "Permission denied" in result.error
+    else:
+        assert result.success and result.content == "ok", result.error
+
+
+@requires_quickjs
+async def test_console_methods_render_errors_cycles_and_bigint_without_breaking_return():
+    result = await RunCodeTool().execute(code="""
+const obj = {}; obj.self = obj;
+console.info("frozen", Object.isFrozen(console));
+console.warn("cycle", obj);
+console.error(new TypeError("boom"));
+console.log("number", 42n);
+return "done";
+""")
+    assert result.success, result.error
+    assert result.content.splitlines() == [
+        "frozen true", "cycle [object Object]", "TypeError: boom", "number 42", "done",
+    ]
+
+
+@requires_quickjs
+async def test_omitted_object_passes_empty_args_to_shortcuts_and_mcp():
+    dispatch = AsyncMock(return_value=ToolResult(success=True, content="ok"))
+    result = await RunCodeTool().invoke(
+        {"code": """
+await tools.todo_read();
+await tools.goal_read();
+await tools.sandbox_status();
+await tools.call("ref");
+"""}, context=ToolInvocationContext(invoke_child_tool=dispatch),
+    )
+    assert result.success, result.error
+    assert [call.args for call in dispatch.await_args_list] == [
+        ("todo_read", {}), ("goal_read", {}), ("sandbox_status", {}),
+        ("call_tool", {"tool_ref": "ref", "arguments_json": "{}"}),
+    ]
+
+
+@requires_quickjs
+async def test_single_scalar_is_rejected_and_omitted_object_still_uses_schema(tmp_path):
+    result = await run(tmp_path, """
+for (const args of [["a.txt"], []]) {
+    try { await tools.read_file(...args); } catch (e) { console.log(e.message); }
+}
+""")
+    assert result.success and result.content.count("INVALID_TOOL_ARGUMENTS") == 2
+    assert "tools.read_file({path:" in result.content
+    assert [c["status"] for c in result.raw_output["calls"]] == ["failed", "failed"]
+
+
+@requires_quickjs
+async def test_nonfinite_nested_results_become_null_without_mutating_host_data():
+    data = {"a": [float("nan"), float("inf"), {"b": -float("inf")}], "text": "NaN", "n": 12.5}
+    dispatch = AsyncMock(return_value=ChildReply(success=True, result_kind="json", program_data=data))
+    result = await RunCodeTool().invoke(
+        {"code": 'return await tools.query_jsonl({path: "a.jsonl"})'},
+        context=ToolInvocationContext(invoke_child_tool=dispatch),
+    )
+    assert result.success, result.error
+    assert json.loads(result.content) == {"a": [None, None, {"b": None}], "text": "NaN", "n": 12.5}
+    assert data["a"][1] == float("inf")
+
+
+@requires_quickjs
+async def test_worker_exits_after_reply_with_stdin_still_open():
+    process = await asyncio.create_subprocess_exec(
+        sys.executable, "-I", str(run_code._WORKER), stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
+    )
+    try:
+        async with asyncio.timeout(4):
+            process.stdin.write(json.dumps([["todo_read"], "return await tools.todo_read({})", 2]).encode() + b"\n")
+            assert json.loads(await process.stdout.readline()) == ["call", 1, "todo_read", "[{}]"]
+            process.stdin.write(json.dumps([1, None, '"ok"']).encode() + b"\n")
+            assert json.loads(await process.stdout.readline()) == ["done", "ok"]
+            assert await asyncio.wait_for(process.wait(), 1) == 0
+    finally:
+        process.stdin.close()
+        if process.returncode is None:
+            process.kill()
+        await process.wait()
+
+
+@requires_quickjs
+async def test_worker_launch_failure_does_not_register_failed_cleanup(monkeypatch):
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", AsyncMock(side_effect=OSError("failed to launch")))
+    cleanup = Mock(wraps=run_code.start_cleanup)
+    monkeypatch.setattr(run_code, "start_cleanup", cleanup)
+    result = await RunCodeTool().execute(code="return 1")
+    assert not result.success and "failed to launch" in result.error
+    cleanup.assert_not_called()
+
+
+@requires_quickjs
+async def test_worker_stdout_noise_cannot_corrupt_protocol():
+    # Emulate a native library writing directly to fd 1 after WASI initialization.
+    runner = """
+import os, runpy, sys, quickjs_rs
+original = quickjs_rs.Runtime.new_context
+def noisy(*args, **kwargs):
+    ctx = original(*args, **kwargs)
+    os.write(1, b"native output\\n")
+    return ctx
+quickjs_rs.Runtime.new_context = noisy
+runpy.run_path(sys.argv[1], run_name="__main__")
+"""
+    process = await asyncio.create_subprocess_exec(
+        sys.executable, "-I", "-c", runner, str(run_code._WORKER),
+        stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
+    )
+    stdout, _ = await process.communicate(json.dumps([[], "return 42", 2]).encode() + b"\n")
+    assert process.returncode == 0 and json.loads(stdout) == ["done", "42"]
+
+
+@requires_quickjs
+@pytest.mark.parametrize("failure", [BrokenPipeError, ConnectionResetError])
+async def test_response_pipe_failure_preserves_terminal_js_error(failure):
+    stdout = asyncio.StreamReader()
+    stdout.feed_data(b'["call",1,"todo_read","[{}]"]\n')
+    writer = Mock()
+
+    async def drain():
+        if writer.write.call_count == 2:
+            stdout.feed_data(b'["error","JSError: Error: actual failure"]\n')
+            stdout.feed_eof()
+            raise failure
+
+    writer.drain = drain
+    result = await RunCodeTool()._drive(
+        SimpleNamespace(stdin=writer, stdout=stdout), "return 1", 2, {"todo_read"}, None,
+        AsyncMock(return_value=ToolResult(success=True, content="ok")), run_code._ChildProgress(),
+    )
+    assert not result.success and "actual failure" in result.error
+    assert result.raw_output["successful_child_calls"] == 1
+
+
+@requires_quickjs
+async def test_worker_exits_normally_in_host_and_print_hint_preserves_original_error(monkeypatch):
+    launch = asyncio.create_subprocess_exec
+    processes = []
+
+    async def capture(*args, **kwargs):
+        process = await launch(*args, **kwargs)
+        processes.append(process)
+        return process
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", capture)
+    result = await RunCodeTool().execute(code='print("hello")')
+    assert not result.success and "ReferenceError" in result.error and "console.log" in result.error
+    assert processes[0].returncode == 0
+
+
+@requires_quickjs
+async def test_worker_exits_if_host_disconnects_during_call():
+    process = await asyncio.create_subprocess_exec(
+        sys.executable, "-I", str(run_code._WORKER), stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
+    )
+    code = "try { await tools.todo_read(); } catch {} await tools.todo_read()"
+    try:
+        payload = json.dumps([["todo_read"], code, 2]).encode() + b"\n"
+        stdout, _ = await asyncio.wait_for(process.communicate(payload), 4)
+        frames = [json.loads(line) for line in stdout.splitlines()]
+        assert [frame[0] for frame in frames] == ["call", "error"]
+        assert process.returncode == 0
+    finally:
+        if process.returncode is None:
+            process.kill()
+            await process.wait()
+
+
+@requires_quickjs
+async def test_early_return_cannot_override_host_denial_received_during_cleanup():
+    started = asyncio.Event()
+
+    async def dispatch(name, args):
+        if args["path"] == "pending":
+            started.set()
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                # Simulate a host policy decision already made when cancellation arrived.
+                return ToolResult(success=False, error="Permission denied")
+        await started.wait()
+        return ToolResult(success=True, content="winner")
+
+    result = await RunCodeTool().invoke(
+        {"code": 'return await Promise.race(["pending", "fast"].map(path => tools.read_file({path})))',
+         "timeout": 3},
+        context=ToolInvocationContext(invoke_child_tool=dispatch),
+    )
+    assert not result.success and "Permission denied" in result.error
+    assert "winner" not in result.error and "winner" not in result.content
+    assert [c["status"] for c in result.raw_output["calls"]] == ["failed", "ok"]
 
 
 class _InventoryLookup(Tool):
@@ -3313,7 +3560,7 @@ class _InventoryLookup(Tool):
         return ToolResult(success=True, content="display only", program_data={"sku": sku})
 
 
-@requires_monty
+@requires_quickjs
 @pytest.mark.parametrize("mode", ["coexist", "hide_all_eligible"])
 async def test_new_tool_needs_no_shortcut_registration(tmp_path, mode):
     target = _InventoryLookup()
@@ -3324,16 +3571,16 @@ async def test_new_tool_needs_no_shortcut_registration(tmp_path, mode):
     assert (target.name in prepared.script_routes) == hidden
     assert (target.name in {v.name for v in prepared.definitions}) != hidden
     view = next(v for v in prepared.definitions if v.name == "run_code")
-    assert "await tools.inventory_lookup(*, sku" in view.parameters["properties"]["code"]["description"]
+    assert "tools.inventory_lookup(args: {sku" in view.parameters["properties"]["code"]["description"]
     direct = await run(tmp_path, "", tools=tools, direct=FunctionCall(
         name="inventory_lookup", arguments={"sku": "A"},
     ))
     assert direct.success != hidden
-    nested = await run(tmp_path, 'print((await tools.inventory_lookup(sku="A"))["sku"])', tools=tools)
+    nested = await run(tmp_path, 'return (await tools.inventory_lookup({sku: "A"})).sku;', tools=tools)
     assert nested.success and nested.content.strip() == "A", nested.error
 
 
-@requires_monty
+@requires_quickjs
 @pytest.mark.parametrize("flag", ["ends_turn_on_success", "transient_followup_allowed", "allow_in_run_code"])
 async def test_host_controls_stay_direct_only(tmp_path, flag):
     target = _InventoryLookup()
@@ -3341,11 +3588,11 @@ async def test_host_controls_stay_direct_only(tmp_path, flag):
     tools = {target.name: target, "run_code": RunCodeTool(exposure_mode="hide_all_eligible")}
     prepared = DefaultToolEngine(tools=tools).prepare_tools()
     assert {t.name for t in prepared.definitions} == set(tools)
-    result = await run(tmp_path, 'await tools.inventory_lookup(sku="A")', tools=tools)
+    result = await run(tmp_path, 'await tools.inventory_lookup({sku: "A"})', tools=tools)
     assert not result.success and "CHILD_TOOL_UNAVAILABLE" in result.error
 
 
-@requires_monty
+@requires_quickjs
 async def test_full_hiding_search_and_dispatch_agree_for_mixed_hits(tmp_path):
     docs = document_tools()
     docs.tools["run_code"] = RunCodeTool(exposure_mode="hide_all_eligible", direct_call_policy="remind")
@@ -3384,13 +3631,13 @@ async def test_full_hiding_search_and_dispatch_agree_for_mixed_hits(tmp_path):
             if name != host.name:
                 assert after.script_routes[name] in reply.error
     docs.remote.assert_not_awaited()
-    result = await run(tmp_path, 'print((await tools.extract_email_attachment(sku="A"))["sku"])', **opts)
+    result = await run(tmp_path, 'return (await tools.extract_email_attachment({sku: "A"})).sku;', **opts)
     assert result.success and result.content.strip() == "A", result.error
     denied = await run(tmp_path, f'await tools.call({hits[host.name]["tool_ref"]!r}, {{"sku": "A"}})', **opts)
     assert not denied.success and "CHILD_TOOL_UNAVAILABLE" in denied.error
 
 
-@requires_monty
+@requires_quickjs
 @pytest.mark.parametrize("stable", [False, True])
 async def test_child_inherits_strict_hiding_without_parent_grants(tmp_path, stable):
     from box_agent.tools.sub_agent_tool import SubAgentTool
@@ -3411,12 +3658,12 @@ async def test_child_inherits_strict_hiding_without_parent_grants(tmp_path, stab
             action = FunctionCall(name="write_file", arguments={"path": "allowed/direct", "content": "no"})
         elif len(replies) == 1:
             action = FunctionCall(name="run_code", arguments={"code": """
-print(hasattr(tools, "inventory_lookup"), hasattr(tools, "call"))
-data = await tools.read_file("input.txt")
-await tools.write_file("allowed/nested", content=data)
+console.log("inventory_lookup" in tools, "call" in tools);
+const data = await tools.read_file({path: "input.txt"});
+await tools.write_file({path: "allowed/nested", content: data})
 """})
         elif len(replies) == 2:
-            action = FunctionCall(name="run_code", arguments={"code": 'await tools.write_file("outside", content="no")'})
+            action = FunctionCall(name="run_code", arguments={"code": 'await tools.write_file({path: "outside", content: "no"})'})
         else:
             yield StreamEvent(type="text", delta="done")
             yield StreamEvent(type="finish", finish_reason="stop")
@@ -3438,7 +3685,7 @@ await tools.write_file("allowed/nested", content=data)
     assert len(observations) == 4
     assert all(names == {"run_code"} and "await tools.name" in system for names, system, _ in observations)
     direct, success, _ = observations[-1][2]
-    assert "await tools.write_file" in direct and "False" in success
+    assert "await tools.write_file" in direct and "false false" in success
     assert (tmp_path / "allowed/nested").read_text().strip() == "from parent"
     assert not (tmp_path / "allowed/direct").exists()
 
@@ -3540,7 +3787,7 @@ async def test_search_for_already_hidden_method_never_issues_a_bypass_ref(tmp_pa
         assert json.loads(lookup.content)["activated"] == [hit]
 
 
-@requires_monty
+@requires_quickjs
 async def test_real_attachment_write_is_script_only_and_keeps_receipt(tmp_path):
     from email.message import EmailMessage
     from box_agent.tools.file.email_tool import ExtractEmailAttachmentTool
@@ -3554,7 +3801,7 @@ async def test_real_attachment_write_is_script_only_and_keeps_receipt(tmp_path):
     args = {"path": "source.eml", "attachment_index": 1, "output_path": "data.txt"}
     denied = await run(tmp_path, "", tools=tools, direct=FunctionCall(name=target.name, arguments=args))
     assert not denied.success and not (tmp_path / "data.txt").exists()
-    result = await run(tmp_path, f"await tools.extract_email_attachment(**{args!r})", tools=tools)
+    result = await run(tmp_path, f"await tools.extract_email_attachment({json.dumps(args)})", tools=tools)
     assert result.success, result.error
     assert (tmp_path / "data.txt").read_bytes() == b"amount"
     assert result.raw_output["calls"][0]["paths"] == ["data.txt"]
@@ -3571,3 +3818,60 @@ def test_full_hiding_respects_step_visibility_in_stable_sessions(tmp_path):
     assert "read_file" not in {v.name for v in limited.definitions}
     assert limited.validate_call("read-file") and limited.validate_call("read_file")
     assert "read_file" in first.script_routes and "read_file" in engine.prepare_tools().script_routes
+
+
+@requires_quickjs
+@pytest.mark.parametrize("redact_outer", [False, True])
+async def test_hidden_timeout_preserves_filtered_prints_from_completed_children(tmp_path, monkeypatch, redact_outer):
+    reader = ReadTool(str(tmp_path), False)
+
+    async def read(args, *, context):
+        if args["path"] == "third":
+            await asyncio.Event().wait()
+        return ToolResult(success=True, content="private " + args["path"])
+
+    async def filter_result(ctx):
+        if ctx.payload["tool_name"] == "read_file":
+            return ResultTextDecision.replace("checked")
+        if redact_outer:
+            return ResultTextDecision.replace("", "filtered timeout")
+        return ResultTextDecision.keep()
+
+    monkeypatch.setattr(reader, "_invoke_validated", read)
+    replies = []
+    result = await run(tmp_path, """
+for (const path of ["first", "second", "third"]) console.log(path, await tools.read_file({path}));
+""", tools={"run_code": RunCodeTool(exposure_mode="hide_all_eligible"), "read_file": reader},
+        specs=(HookSpec("filter", ("tool.after_execution",), "result_text", filter_result),),
+        model_replies=replies, timeout=1)
+    assert not result.success and len(replies) == 1
+    assert "private" not in replies[0] and "checked" not in str(result.raw_output)
+    if redact_outer:
+        assert "filtered timeout" in replies[0] and "checked" not in replies[0]
+    else:
+        assert "timed out" in replies[0] and "3 read_file unconfirmed" in replies[0]
+        assert "Partial output (incomplete):\nfirst checked\nsecond checked" in replies[0]
+        assert "third checked" not in replies[0]
+
+
+@requires_quickjs
+@pytest.mark.parametrize("version", [2, 3])
+async def test_hidden_dynamic_example_keeps_successes_and_reports_individual_errors(tmp_path, version):
+    docs = document_tools(version=version)
+    docs.tools["run_code"] = RunCodeTool(exposure_mode="hide_all_eligible")
+    key = "name" if version == 3 else "ref"
+    ref = await document_reference(docs)
+    engine = DefaultToolEngine(tools=docs.tools, tool_exposure=docs.manager)
+    view = next(item for item in engine.prepare_tools().definitions if item.name == "run_code")
+    help_text = view.parameters["properties"]["code"]["description"]
+    example = help_text[help_text.index("const results = await Promise.allSettled"):].split("\n\n", 1)[0]
+    docs.remote.side_effect = [
+        SimpleNamespace(content=[SimpleNamespace(text=text)], isError=failed)
+        for text, failed in [("first", False), ("no records", True), ("last", False)]
+    ]
+    code = f'const {key} = {json.dumps(ref)}; const requests = ["a","b","c"].map(query => ({{query}}));\n'
+    result = await run(tmp_path, code + example, tools=docs.tools, tool_exposure_manager=docs.manager)
+    assert result.success, result.error
+    first, error, last = json.loads(result.content)
+    assert (first, last) == ("first", "last") and "no records" in error
+    assert [c["status"] for c in result.raw_output["calls"]] == ["ok", "failed", "ok"]

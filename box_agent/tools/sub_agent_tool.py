@@ -326,7 +326,7 @@ class SubAgentTool(EventEmittingTool):
         if script_first:
             system_parts.append(
                 "Use run_code for every method in its tool list, even for a single call. "
-                "Use await tools.name(...) in Python. Only explicitly listed outer tools "
+                "Use await tools.name({...}) in JavaScript. Only explicitly listed outer tools "
                 "can be called directly. You have only the delegated capabilities, not the "
                 "parent's tool_search, call_tool or other tools."
             )

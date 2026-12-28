@@ -67,7 +67,7 @@ class Shortcut(NamedTuple):
 
 
 # Special calling conventions belong to these exact implementations. New tools
-# need no entry: they accept keyword arguments and return filtered text/program data.
+# need no entry: they accept an argument object and return filtered text/program data.
 DEFAULT_SHORTCUT = Shortcut(None, ())
 
 SHORTCUTS = {
@@ -119,7 +119,7 @@ _HIDE_READONLY = frozenset({"web_search", "web_extract", "read_file", "search_fi
 
 
 def script_method(target: Tool, *, routed: bool) -> str | None:
-    """Return the Python method for an offered tool, never grant discovery here."""
+    """Return the JavaScript method for an offered tool, never grant discovery here."""
     name = target.name
     # In-tool user confirmation cannot suspend a program's shared deadline.
     if (name in _DIRECT_ONLY or not getattr(target, "allow_in_run_code", True)
@@ -136,7 +136,7 @@ def script_method(target: Tool, *, routed: bool) -> str | None:
 
 
 def script_call_signature(*, by_name: bool) -> str:
-    return f"await tools.call({'name' if by_name else 'tool_ref'}, arguments_dict)"
+    return f"await tools.call({'name' if by_name else 'tool_ref'}, args)"
 
 
 def script_route(target: Tool, mode: str | None, *, routed: bool, by_name: bool = False) -> str | None:
@@ -146,7 +146,7 @@ def script_route(target: Tool, mode: str | None, *, routed: bool, by_name: bool 
     method = script_method(target, routed=routed)
     if method == "call":
         return script_call_signature(by_name=by_name)
-    return f"await tools.{method}(...)" if method else None
+    return f"await tools.{method}({{...}})" if method else None
 
 
 def trusted_target(call: ToolCallRecord) -> bool:

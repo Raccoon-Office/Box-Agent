@@ -117,28 +117,34 @@ changes and restore variables if the kernel was retired. See the
 
 On Python 3.11+, set `tools.enable_run_code` to `true` and start with
 `uv run --extra run-code python -m box_agent.cli`. The tool is off by default.
-In the Monty sandbox, await each tool call and group independent reads with
-`asyncio.gather`. This example prints the length of the first page of each file.
+Scripts use JavaScript (ES2023) in QuickJS-NG WebAssembly via `quickjs-rs`.
+Each invocation runs in a fresh Python worker with a 64 MiB JS heap. No Node,
+`fs`, `fetch` or `process` is available. Pass one object per tool and await
+every call. For independent network operations, use `Promise.all` when every result is required. Use `Promise.allSettled`
+to keep individual errors alongside successful results. Chain dependent calls
+inside each async task so faster tasks can proceed independently.
 
-```python
-import asyncio
-pages = await asyncio.gather(tools.read_file("a.txt"), tools.read_file("b.txt"))
-print([len(page) for page in pages])
+```js
+for (const path of ["a.md", "b.md", "c.md"]) {
+  const text = await tools.read_file({path});
+  console.log(path, text.split("\n").filter(line => line.includes("TODO")));
+}
 ```
 
-Use `with_meta=True` for pagination. Discover MCP tools with `tool_search`
+Logs and the final JSON-serializable return value share a 32 KiB output limit.
+Use `with_meta: true` for pagination. Discover MCP tools with `tool_search`
 outside the script and follow the returned invocation. For tools routed through
 `tools.call`, pass the exact discovered name in V3 (`await tools.call(name, args)`)
 or the returned `tool_ref` in V2 (`await tools.call(ref, args)`). In both cases,
-`args` is a Python dictionary matching `input_schema`. Child calls use the
+`args` is a JavaScript object matching `input_schema`. Child calls use the
 main loop's permissions, approvals, hooks and budgets. Approval resumes the
 pending call. A denial stops the script.
 
 When available, `write_file`, `edit_file`, `append_file`, `apply_patch` and Bash
 calls run serially. Completed writes survive later failures. Check the receipt
-before retrying. `await tools.bash(command)` returns `stdout`, `stderr` and
+before retrying. `await tools.bash({command})` returns `stdout`, `stderr` and
 `exit_code`, including nonzero exits. A result hook can replace this with text.
-Use `run_in_background=True` for long commands. A foreground command can also
+Use `run_in_background: true` for long commands. A foreground command can also
 move to the background if the Bash wait limit is reached before the script deadline.
 In either case, pass the returned `job_id` to `job_output` or `job_kill`.
 
@@ -152,11 +158,12 @@ For exposure experiments, set `tools.run_code_exposure_mode`. If omitted,
 | `hide_readonly` | Route available `web_search`, `web_extract`, `read_file`, `search_files`, `glob` and `grep` through scripts. |
 | `hide_all_eligible` | Route available shortcuts and eligible discovered MCP tools through scripts. Keep discovery, control and other direct-only tools outside. |
 
-Hidden tools are listed in the script description. In the two hiding modes,
+Hidden tools are listed in the script description. Full hiding always rejects direct calls
+to script-only tools. In `hide_readonly`,
 `tools.run_code_direct_call_policy` defaults to `strict`, which rejects a direct
 call and shows the script syntax. `remind` allows normal execution, adds a
 reminder and records `direct_call_fallback` in the response trace. Neither
-mode grants new permissions. Without the Monty worker, no tools are hidden.
+mode grants new permissions. Without the QuickJS worker, no tools are hidden.
 State updates through `todo_write`, `memory_write` and the three Obsidian note
 tools are serial and use the session's registered backends.
 

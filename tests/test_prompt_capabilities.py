@@ -266,11 +266,11 @@ def test_excel_instructions_stay_in_the_tool_and_skill():
     ("hide_all_eligible", True, 2),
     ("hide_all_eligible", True, 3),
 ])
-async def test_session_tool_guidance_matches_monty_schema(tmp_path, monkeypatch, mode, worker, version):
+async def test_session_tool_guidance_matches_quickjs_schema(tmp_path, monkeypatch, mode, worker, version):
     from box_agent.tools import run_code
     from box_agent.tools.engine.engine import DefaultToolEngine
 
-    monkeypatch.setattr(run_code, "monty_binary", lambda: tmp_path / "worker" if worker else None)
+    monkeypatch.setattr(run_code, "quickjs_available", lambda: worker)
     config = Config(
         llm=LLMConfig(api_key="test"),
         agent=AgentConfig(enable_memory=False, workspace_dir=str(tmp_path), tool_interface_version=version,
@@ -297,8 +297,8 @@ async def test_session_tool_guidance_matches_monty_schema(tmp_path, monkeypatch,
         assert ("独立调用尽量同一次响应发出" in prompt) == (not hidden)
         assert "依赖前一步结果、写同一文件或复用同一 Python 内核时，等前一步完成" in prompt
         assert ("run_in_background=true" in prompt) == (not hidden)
-        assert ("run_in_background=True" in prompt) == hidden
-        assert ('lifetime="runtime"' in prompt) == hidden
+        assert ("run_in_background: true" in prompt) == hidden
+        assert ('lifetime: "runtime"' in prompt) == hidden
         assert ("lifetime=runtime" in prompt) == (not hidden)
         if hidden:
             assert prompt.count("## 工具调用") == 1
@@ -310,13 +310,15 @@ async def test_session_tool_guidance_matches_monty_schema(tmp_path, monkeypatch,
         if enabled:
             runner = next(d for d in step.definitions if d.name == "run_code")
             help_text = runner.parameters["properties"]["code"]["description"]
-            assert ("Use top-level await" in runner.description) == hidden
-            assert ("import asyncio" in help_text) == (not hidden)
-            assert ('for path in ["a.md", "b.md", "c.md"]' in help_text) == hidden
+            assert "JavaScript (QuickJS)" in runner.description and "Top-level await" in help_text
+            assert "asyncio" not in help_text and "asyncio" not in runner.description
+            assert ('for (const path of ["a.md", "b.md", "c.md"])' in help_text) == hidden
             assert ("pwd && which python3" in help_text) == hidden
             assert ("python -m pytest -q" in help_text) == hidden
         assert ("单次工具调用即可获得所需结果时，直接使用对应工具" in prompt) == (enabled and not hidden)
-        assert ("await tools.xxx(...)" in prompt) == hidden
+        assert ("await tools.xxx({...})" in prompt) == hidden
+        assert ("编写 JavaScript 脚本" in prompt) == hidden
+        assert "编写 Python 脚本" not in prompt
         if not hidden:
             assert "主动使用 `todo_write` 跟踪进度" in prompt
             assert "直接用 `bash`" in prompt
@@ -333,12 +335,12 @@ async def test_session_tool_guidance_matches_monty_schema(tmp_path, monkeypatch,
         assert "added by their real tool name" not in prompt
         for phrase in ("只能在脚本中", "仅外层", "保持脚本简单", "减少模型往返", "同一脚本", "改完即测",
                        "直接传递中间结果", "禁止用 Bash", "相关短命令合并", "32 KiB",
-                       "只打印必要结果与关键状态", "外层 `tool_search`",
+                       "只返回必要结果与关键状态", "外层 `tool_search`",
                        "开始一项工作前标记进行中", "拒绝后本轮不得重试或绕过", "有序分块",
                        "不要为了通过校验修改输入文件", "权限拒绝和访问限制不能靠切换绕过"):
             assert phrase in prompt
-        for phrase in ("plain loops", "asyncio.run()", "default 60s", "capped at 120s",
-                       "cannot extend", "run_in_background=True", "native batch"):
+        for phrase in ("plain loops", "Promise.allSettled", "default 60s", "capped at 120s",
+                       "cannot extend", "run_in_background: true", "native batch"):
             assert phrase in runner.description
         assert "asyncio.gather" not in help_text and "RETURNED_REF" not in help_text
         assert "Prefer direct tools" not in runner.description
@@ -366,7 +368,7 @@ def test_hidden_prompt_requires_registered_runner_and_keeps_sandbox_separate(tmp
     for missing in (None, frozenset(), names):
         assert "run_code" not in build(missing)
     prompt = build(names | {"run_code"})
-    assert "await tools.xxx(...)" in prompt
+    assert "await tools.xxx({...})" in prompt
     assert "启用 `run_in_background`" in prompt and "run_in_background=true" not in prompt
     assert "run_in_background=true" in build(names)
     assert "用 `write_file` 写入" not in prompt and "用 `read_file` 读回" not in prompt
@@ -421,8 +423,8 @@ async def test_hidden_prompt_follows_discovery_for_web_and_local_tools(tmp_path,
         guidance = f"independent web searches and page fetches, including those via tools.call({key}, args)"
         for description in (runner.to_schema()["description"], runner.to_openai_schema()["function"]["description"]):
             assert guidance in description
-            assert "import asyncio" in description and "await asyncio.gather(...)" in description
-            assert "Do not pass return_exceptions" in description
+            assert "Promise.allSettled" in description
+            assert "return_exceptions" not in description
         names = ["web_extract", "mcp__docs__lookup", "query_jsonl", "extract_email_attachment"]
         result = await agent.tools["tool_search"].invoke(
             {"tool_names": names}, context=ToolInvocationContext(parent_tool_call_id="lookup"),
@@ -435,12 +437,12 @@ async def test_hidden_prompt_follows_discovery_for_web_and_local_tools(tmp_path,
         assert set(names) <= step.routed_targets.keys()
         runner = next(d for d in step.definitions if d.name == "run_code")
         assert guidance in runner.description
-        assert runner.description.count("await asyncio.gather(...)") == 1
-        assert "Do not pass return_exceptions" in runner.description
-        assert step.script_routes["web_extract"] == "await tools.web_extract(...)"
-        assert step.script_routes["query_jsonl"] == "await tools.query_jsonl(...)"
+        assert "Promise.allSettled" in runner.description
+        assert "return_exceptions" not in runner.description
+        assert step.script_routes["web_extract"] == "await tools.web_extract({...})"
+        assert step.script_routes["query_jsonl"] == "await tools.query_jsonl({...})"
         route = step.script_routes["mcp__docs__lookup"]
-        assert route == f"await tools.call({'name' if version == 3 else 'tool_ref'}, arguments_dict)"
+        assert route == f"await tools.call({'name' if version == 3 else 'tool_ref'}, args)"
         code = runner.parameters["properties"]["code"]["description"]
         assert route in result.content and route in code
         wrapper = next(d for d in step.definitions if d.name == "call_tool")
@@ -450,7 +452,7 @@ async def test_hidden_prompt_follows_discovery_for_web_and_local_tools(tmp_path,
                 assert "tool_ref" not in text and "arguments_json" not in text
         else:
             assert set(wrapper.parameters["properties"]) == {"tool_ref", "arguments_json"}
-        assert step.script_routes["extract_email_attachment"] == "await tools.extract_email_attachment(...)"
+        assert step.script_routes["extract_email_attachment"] == "await tools.extract_email_attachment({...})"
         assert prompt == agent.system_prompt
     finally:
         await session.aclose()
@@ -479,7 +481,7 @@ def test_hidden_guidance_and_examples_follow_available_tools(tmp_path):
         assert schema["description"] == function["description"]
         assert schema["input_schema"] == function["parameters"]
         help_text = function["parameters"]["properties"]["code"]["description"]
-        assert ("for path in" in help_text) == ("read_file" in available)
+        assert ("for (const path of" in help_text) == ("read_file" in available)
         assert ("pwd && which python3" in help_text) == ("bash" in available)
         assert ("python -m pytest -q" in help_text) == ({"bash", "edit_file"} <= available)
         assert ("tools.bash" in runner.description) == ("bash" in available)

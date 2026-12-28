@@ -90,25 +90,30 @@ box-agent --task "分析 sales.csv — 按收入展示前 10 名产品的柱状�
 
 使用 Python 3.11 或更高版本，将默认关闭的 `tools.enable_run_code` 设为 `true`，
 用 `uv run --extra run-code python -m box_agent.cli` 启动。
-在 Monty 沙箱中，所有工具调用都要用 `await`。独立的读取可以用 `asyncio.gather`
-并发执行。下面的示例输出两个文件各自第一页的字符数。
+脚本使用 JavaScript（ES2023），由 `quickjs-rs` 在独立的 Python 子进程内运行
+QuickJS-NG WebAssembly。每次调用使用全新环境，JS 堆上限为 64 MiB。无需 Node，
+沙箱不提供 `fs`、`fetch` 或 `process`。每个工具接收一个对象，调用时要用 `await`。
+如果每一项都必须成功，用 `Promise.all`。独立的联网请求可用 `Promise.allSettled` 保留成功结果和各项错误。
+每个任务有多个步骤时，把后续调用放在该任务内部，让先完成的任务可以立即继续。
 
-```python
-import asyncio
-pages = await asyncio.gather(tools.read_file("a.txt"), tools.read_file("b.txt"))
-print([len(page) for page in pages])
+```js
+for (const path of ["a.md", "b.md", "c.md"]) {
+  const text = await tools.read_file({path});
+  console.log(path, text.split("\n").filter(line => line.includes("TODO")));
+}
 ```
 
-需要分页信息时传入 `with_meta=True`。先在脚本外用 `tool_search` 发现 MCP 工具，按返回的方式调用。
+日志与可 JSON 序列化的返回值合计最多展示 32 KiB，超出时保留首尾。
+需要分页信息时传入 `with_meta: true`。先在脚本外用 `tool_search` 发现 MCP 工具，按返回的方式调用。
 对标明使用 `tools.call` 的工具，V3 用返回的完整名称调用 `await tools.call(name, args)`，
 V2 用返回的 `tool_ref` 调用 `await tools.call(ref, args)`。两者的 `args` 都是符合
-`input_schema` 的 Python 字典。子调用沿用主循环的权限、
+`input_schema` 的 JavaScript 对象。子调用沿用主循环的权限、
 审批、Hook 和预算。批准后继续执行等待中的调用，拒绝后脚本停止。
 
 当本轮提供 `write_file`、`edit_file`、`append_file`、`apply_patch` 和 Bash 工具时，
 脚本会串行执行这些调用。后续失败不会回滚已完成的写入，重试前先看回执。
-`await tools.bash(command)` 返回 `stdout`、`stderr` 和 `exit_code`，退出码非零时也会返回。
-若 Hook 改写了结果，脚本只收到过滤后的文本。耗时命令可用 `run_in_background=True` 直接在后台启动。
+`await tools.bash({command})` 返回 `stdout`、`stderr` 和 `exit_code`，退出码非零时也会返回。
+若 Hook 改写了结果，脚本只收到过滤后的文本。耗时命令可用 `run_in_background: true` 直接在后台启动。
 如果 Bash 的前台等待时间先于脚本到期，命令也可能自动转入后台。
 两种情况下都可用返回的 `job_id` 调用 `job_output` 或 `job_kill`。
 
@@ -121,10 +126,10 @@ V2 用返回的 `tool_ref` 调用 `await tools.call(ref, args)`。两者的 `arg
 | `hide_readonly` | 将本轮可用的 `web_search`、`web_extract`、`read_file`、`search_files`、`glob`、`grep` 转到脚本内调用。 |
 | `hide_all_eligible` | 可用快捷工具和已发现且支持脚本调用的 MCP 工具均在脚本内调用。发现、交互和其他只能直调的工具保留在外层。 |
 
-隐藏模式下，`run_code` 说明开头会列出本轮转入脚本的工具。
-`tools.run_code_direct_call_policy` 默认值 `strict` 会拒绝误直调并提示脚本写法。
+隐藏模式下，`run_code` 的说明会列出本轮转入脚本的工具。全隐藏模式始终拒绝直接调用这些工具。
+在 `hide_readonly` 模式下，`tools.run_code_direct_call_policy` 默认值 `strict` 会拒绝误直调并提示脚本写法。
 选用 `remind` 时，按原流程执行并提醒模型，在响应轨迹记录 `direct_call_fallback`。
-两种策略均沿用原权限。缺少 Monty 时不会隐藏工具。
+两种策略均沿用原权限。缺少 QuickJS 时不会隐藏工具。
 `todo_write`、`memory_write` 和三个 Obsidian 笔记工具复用当前会话的后端，串行执行。
 
 ### 多 LLM 提供商

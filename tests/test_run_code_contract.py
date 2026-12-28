@@ -1,4 +1,4 @@
-"""Exercise the native result contract through the real Monty worker."""
+"""Exercise the native result contract through the real QuickJS worker."""
 
 import asyncio
 import base64
@@ -29,7 +29,7 @@ from box_agent.tools.sub_agent_handoff import SubAgentHandoff
 from tests.test_image_context import RecordingLLM, image_block, image_blocks, make_agent, request_text
 from tests.test_image_context import run as run_agent
 from tests.test_image_generation_tool import PNG_BYTES, patch_async_client
-from tests.test_run_code import document_reference, document_tools, requires_monty, run
+from tests.test_run_code import document_reference, document_tools, requires_quickjs, run
 from tests.test_video_tool import make_tool as make_video_tool
 from tests.test_video_tool import media as video_media
 
@@ -58,29 +58,29 @@ class SampleTool(Tool):
         )
 
 
-@requires_monty
+@requires_quickjs
 async def test_unregistered_shortcut_uses_public_schema_and_all_result_channels(tmp_path):
     target = SampleTool()
     target.script_description = "Use the program's result directly."
     assert target.name not in SHORTCUTS
     tools = {target.name: target, "run_code": RunCodeTool(exposure_mode="hide_all_eligible")}
     view, = DefaultToolEngine(tools=tools).prepare_tools().definitions
-    for schema in (view.to_schema(), view.to_openai_schema()):
-        assert target.script_description in str(schema) and target.description not in str(schema)
-        assert "legacy" not in str(schema)
-        assert "mode: 'structured'|'model'|'text'" in str(schema)
+    for params in (view.to_schema()["input_schema"], view.to_openai_schema()["function"]["parameters"]):
+        help_text = params["properties"]["code"]["description"]
+        assert target.script_description in help_text and target.description not in help_text
+        assert "legacy" not in help_text
+        assert 'mode: "structured"|"model"|"text"' in help_text
     reply = await run(tmp_path, """
-for mode in ["structured", "model", "text"]:
-    print(await tools.sample(mode=mode))
+for (const mode of ["structured", "model", "text"]) console.log(await tools.sample({mode}));
 """, tools=tools)
     assert reply.success, reply.error
-    assert reply.content.splitlines() == ["{'ok': False}", "for model", "display"]
+    assert reply.content.splitlines() == ['{"ok":false}', "for model", "display"]
     assert reply.image_source == "sample" and len(reply.image_content) == 3
     assert "host only" not in str(reply.raw_output)
     assert image_block()["data"] not in str(reply.raw_output)
 
 
-@requires_monty
+@requires_quickjs
 @pytest.mark.parametrize("mode", ["structured", "model"])
 async def test_explicit_same_text_hook_revokes_side_channels(tmp_path, mode):
     async def after(ctx):
@@ -88,14 +88,14 @@ async def test_explicit_same_text_hook_revokes_side_channels(tmp_path, mode):
             return ResultTextDecision.replace("display")
         return ResultTextDecision.keep()
 
-    reply = await run(tmp_path, f'print(await tools.sample(mode="{mode}"))',
+    reply = await run(tmp_path, f'console.log(await tools.sample({{mode: "{mode}"}}))',
                       tools={"sample": SampleTool(), "run_code": RunCodeTool()},
                       specs=(HookSpec("filter", ("tool.after_execution",), "result_text", after),))
     assert reply.success and reply.content == "display\n"
     assert not reply.image_content
 
 
-@requires_monty
+@requires_quickjs
 @pytest.mark.parametrize("parallel", [True, False])
 async def test_new_tool_controls_parallelism(tmp_path, parallel):
     target = SampleTool()
@@ -112,14 +112,13 @@ async def test_new_tool_controls_parallelism(tmp_path, parallel):
 
     target.execute = execute
     reply = await run(tmp_path, """
-import asyncio
-print(await asyncio.gather(tools.sample(mode="text"), tools.sample(mode="model")))
+return await Promise.all([tools.sample({mode:"text"}), tools.sample({mode:"model"})]);
 """, tools={"sample": target, "run_code": RunCodeTool()}, max_parallel_tools=2)
     assert reply.success, reply.error
     assert peak == (2 if parallel else 1)
 
 
-@requires_monty
+@requires_quickjs
 @pytest.mark.parametrize("inspect_first", [False, True])
 @pytest.mark.parametrize("fail", [False, True])
 async def test_mixed_images_keep_source_and_only_anchor_inspections(tmp_path, inspect_first, fail):
@@ -129,12 +128,12 @@ async def test_mixed_images_keep_source_and_only_anchor_inspections(tmp_path, in
     (tmp_path / "blue.png").write_bytes(base64.b64decode(image_block("blue")["data"]))
     tools = [RunCodeTool(exposure_mode="hide_all_eligible"), SampleTool(),
              ImageInspectionTool(None, str(tmp_path), native_supported=True)]
-    calls = ['print(await tools.sample(mode="text"))',
-             'await tools.inspect_images(["blue.png"], question="what color?")']
+    calls = ['console.log(await tools.sample({mode: "text"}))',
+             'await tools.inspect_images({image_paths: ["blue.png"], question: "what color?"})']
     if inspect_first:
         calls.reverse()
     if fail:
-        calls.append("1 / 0")
+        calls.append('throw Error("test error")')
     llm = RecordingLLM([ToolCall(id="parent", type="function", function=FunctionCall(
         name="run_code", arguments={"code": "\n".join(calls)},
     ))])
@@ -142,7 +141,7 @@ async def test_mixed_images_keep_source_and_only_anchor_inspections(tmp_path, in
     agent.add_user_message("Capture")
     await run_agent(agent)
     sent = llm.requests[-1]
-    assert ("ZeroDivisionError" in request_text(sent)) is fail
+    assert ("test error" in request_text(sent)) is fail
     assert len(image_blocks(sent)) == 2
     assert "what color?" in request_text(sent)
     for client in (AnthropicClient, OpenAIClient):
@@ -156,7 +155,7 @@ async def test_mixed_images_keep_source_and_only_anchor_inspections(tmp_path, in
     assert image_blocks([followup])[0]["data"] != image_block()["data"]
 
 
-@requires_monty
+@requires_quickjs
 @pytest.mark.parametrize("mode", ["coexist", "hide_readonly", "hide_all_eligible"])
 async def test_independent_repls_keep_native_code_and_session_boundary(tmp_path, mode):
     runtime = SimpleNamespace(cua_service=None, invalidate_user_target=lambda: None, reset=AsyncMock(),
@@ -178,7 +177,7 @@ async def test_independent_repls_keep_native_code_and_session_boundary(tmp_path,
     reply = await run(tmp_path, "", tools=tools, direct=direct)
     assert reply.success and reply.image_source == "browser" and reply.image_content == [image_block()]
     assert runtime.execute.await_args.args[2] == code
-    denied = await run(tmp_path, 'await tools.browser_repl_reset(mode="managed")', tools=tools)
+    denied = await run(tmp_path, 'await tools.browser_repl_reset({mode: "managed"})', tools=tools)
     assert not denied.success and "CHILD_TOOL_UNAVAILABLE" in denied.error
     runtime.reset.assert_not_awaited()
 
@@ -198,7 +197,7 @@ def test_read_only_tools_retain_parallel_admission_for_all_backends():
         assert not DesktopMemoryTool(None, operation).parallel_safe
 
 
-@requires_monty
+@requires_quickjs
 async def test_independent_table_reads_can_overlap_in_a_script(tmp_path, monkeypatch):
     from box_agent.tools.file.validate_table_tool import ValidateTableTool
 
@@ -218,16 +217,14 @@ async def test_independent_table_reads_can_overlap_in_a_script(tmp_path, monkeyp
 
     monkeypatch.setattr(tool, "_invoke_validated", read)
     reply = await run(tmp_path, """
-import asyncio
-fields = {"id": {"type": "integer"}}
-rows = await asyncio.gather(tools.validate_table("a.csv", fields=fields),
-                            tools.validate_table("b.csv", fields=fields))
-print([row["records"] for row in rows])
+const fields = {id: {type: "integer"}};
+const rows = await Promise.all(["a.csv", "b.csv"].map(path => tools.validate_table({path, fields})));
+return rows.map(row => row.records);
 """, tools={tool.name: tool, "run_code": RunCodeTool()}, max_parallel_tools=2)
-    assert reply.success and reply.content.strip() == "[1, 1]", reply.error
+    assert reply.success and json.loads(reply.content) == [1, 1], reply.error
 
 
-@requires_monty
+@requires_quickjs
 @pytest.mark.parametrize("publish", [False, True])
 async def test_generated_path_from_model_context_and_native_file_receipt(tmp_path, monkeypatch, publish):
     patch_async_client(monkeypatch, lambda request: httpx.Response(
@@ -236,9 +233,8 @@ async def test_generated_path_from_model_context_and_native_file_receipt(tmp_pat
     generator = GenerateImageTool(workspace_dir=str(tmp_path), allow_full_access=False,
                                   endpoint="https://image.example.test/v1/images/generations", api_key="fixture")
     reply = await run(tmp_path, f"""
-import json
-result = await tools.generate_image(prompt="tree", output_path="tree.png", publish_artifact={publish})
-print(json.loads(result)["rel_path"])
+const result = await tools.generate_image({{prompt: "tree", output_path: "tree.png", publish_artifact: {json.dumps(publish)}}});
+return JSON.parse(result).rel_path;
 """, tools={"generate_image": generator, "run_code": RunCodeTool(exposure_mode="hide_all_eligible")})
     assert reply.success, reply.error
     assert reply.content.strip() == "tree.png"
@@ -247,7 +243,7 @@ print(json.loads(result)["rel_path"])
     assert reply.raw_output["calls"][0]["paths"] == ["tree.png"]
 
 
-@requires_monty
+@requires_quickjs
 async def test_acknowledged_mcp_reference_keeps_model_context_and_image(tmp_path, monkeypatch):
     docs = document_tools()
     docs.tools["run_code"] = RunCodeTool(exposure_mode="hide_all_eligible")
@@ -257,14 +253,14 @@ async def test_acknowledged_mcp_reference_keeps_model_context_and_image(tmp_path
         image_content=[image_block()], image_source="docs",
     ))
     monkeypatch.setattr(docs.readers[0], "execute", invoke)
-    reply = await run(tmp_path, f'print((await tools.call({ref!r}, {{"query": "q"}}))["title"])',
+    reply = await run(tmp_path, f'console.log((await tools.call({ref!r}, {{"query": "q"}}))["title"])',
                       tools=docs.tools, tool_exposure_manager=docs.manager)
     assert reply.success and reply.content == "report\n", reply.error
     assert reply.image_source == "docs" and reply.image_content == [image_block()]
     invoke.assert_awaited_once_with(query="q")
 
 
-@requires_monty
+@requires_quickjs
 @pytest.mark.parametrize("filtered", [False, True])
 async def test_new_tool_file_receipt_respects_replacement_and_survives_later_failure(tmp_path, filtered):
     target = SampleTool()
@@ -282,7 +278,7 @@ async def test_new_tool_file_receipt_respects_replacement_and_survives_later_fai
         return ResultTextDecision.keep()
 
     target.execute = execute
-    reply = await run(tmp_path, 'await tools.sample(mode="text")\n1/0',
+    reply = await run(tmp_path, 'await tools.sample({mode: "text"})\nthrow Error("test error")',
                       tools={target.name: target, "run_code": RunCodeTool()},
                       specs=(HookSpec("filter", ("tool.after_execution",), "result_text", after),))
     assert not reply.success and reply.raw_output["calls"][0]["write_completed"]
@@ -310,7 +306,7 @@ async def _discover_hidden(docs, *names):
     return hits, engine.prepare_tools()
 
 
-@requires_monty
+@requires_quickjs
 async def test_discovered_host_dialog_keeps_its_own_draft_event(tmp_path):
     docs = document_tools()
     target, config = CreateScheduledTaskTool(), McpConfigTool()
@@ -330,7 +326,7 @@ async def test_discovered_host_dialog_keeps_its_own_draft_event(tmp_path):
     assert reply.raw_output["draft"]["prompt"] == args["prompt"]
 
 
-@requires_monty
+@requires_quickjs
 @pytest.mark.parametrize("filtered", ["sample", "run_code"])
 async def test_failure_does_not_restore_filtered_child_images(tmp_path, filtered):
     async def after(ctx):
@@ -338,13 +334,13 @@ async def test_failure_does_not_restore_filtered_child_images(tmp_path, filtered
             return ResultTextDecision.suppress("withheld")
         return ResultTextDecision.keep()
 
-    reply = await run(tmp_path, 'await tools.sample(mode="text")\n1 / 0',
+    reply = await run(tmp_path, 'await tools.sample({mode: "text"})\nthrow Error("test error")',
                       tools={"sample": SampleTool(), "run_code": RunCodeTool()},
                       specs=(HookSpec("filter", ("tool.after_execution",), "result_text", after),))
     assert not reply.success and not reply.image_content
 
 
-@requires_monty
+@requires_quickjs
 async def test_failed_video_keeps_the_native_diagnostic_in_a_catchable_error(tmp_path, video_media):
     video = make_video_tool(tmp_path, proxy_llm_resolver=lambda: None)
     tools = {video.name: video, "run_code": RunCodeTool()}
@@ -355,17 +351,16 @@ async def test_failed_video_keeps_the_native_diagnostic_in_a_catchable_error(tmp
     tools[video.name] = make_video_tool(tmp_path, proxy_llm_resolver=lambda: None)
     tools["run_code"] = RunCodeTool(exposure_mode="hide_all_eligible")
     reply = await run(tmp_path, """
-try:
-    await tools.read_video("clip.mp4", instruction="Read")
-except RuntimeError as exc:
-    print(str(exc))
+try {
+    await tools.read_video({path: "clip.mp4", instruction: "Read"})
+} catch (error) { console.log(error.message); }
 """, tools=tools)
     assert reply.success and reply.raw_output["successful_child_calls"] == 0
     assert json.loads(reply.content) == json.loads(messages[0])
     assert "No image-capable model" in reply.content
 
 
-@requires_monty
+@requires_quickjs
 @pytest.mark.parametrize("filtered", [False, True])
 async def test_failed_child_obeys_model_projection_and_hook_redaction(tmp_path, filtered):
     target = SampleTool()
@@ -380,10 +375,9 @@ async def test_failed_child_obeys_model_projection_and_hook_redaction(tmp_path, 
         return ResultTextDecision.keep()
 
     code = """
-try:
-    await tools.sample(mode="text")
-except RuntimeError as exc:
-    print(str(exc))
+try {
+    await tools.sample({mode: "text"})
+} catch (error) { console.log(error.message); }
 """
     reply = await run(tmp_path, code, tools={target.name: target, "run_code": RunCodeTool()},
                       specs=(HookSpec("filter", ("tool.after_execution",), "result_text", after),))
@@ -396,13 +390,13 @@ except RuntimeError as exc:
     assert "host secret" not in str(reply) and "host detail" not in str(reply)
 
 
-@requires_monty
+@requires_quickjs
 @pytest.mark.parametrize("fail", [False, True])
 async def test_child_agent_handoff_recognizes_completed_writes_without_artifact_detection(tmp_path, fail):
     tools = {"write_file": WriteTool(str(tmp_path), allow_full_access=False),
              "run_code": RunCodeTool(exposure_mode="hide_all_eligible")}
-    code = 'await tools.write_file("doc.txt", content="saved")'
-    reply = await run(tmp_path, code + ("\n1 / 0" if fail else ""), tools=tools, artifact_detection_enabled=False)
+    code = 'await tools.write_file({path: "doc.txt", content: "saved"})'
+    reply = await run(tmp_path, code + ('\nthrow Error("test error")' if fail else ""), tools=tools, artifact_detection_enabled=False)
     assert reply.success is not fail
     assert (tmp_path / "doc.txt").read_text() == "saved"
     handoff = SubAgentHandoff()
@@ -411,7 +405,7 @@ async def test_child_agent_handoff_recognizes_completed_writes_without_artifact_
     assert event_reports_file_change(SubAgentEvent("outer", "test", reply))
 
 
-@requires_monty
+@requires_quickjs
 @pytest.mark.parametrize("surface", ["card", "aux_pane"])
 @pytest.mark.parametrize("version", [2, 3])
 async def test_host_mcp_surface_keeps_direct_event_while_plain_query_uses_script(tmp_path, surface, monkeypatch, version):
@@ -456,7 +450,7 @@ async def test_host_mcp_surface_keeps_direct_event_while_plain_query_uses_script
     docs.remote.assert_awaited_once()
 
 
-@requires_monty
+@requires_quickjs
 async def test_script_timeout_preserves_only_already_completed_images(tmp_path):
     target = SampleTool()
 
@@ -466,21 +460,20 @@ async def test_script_timeout_preserves_only_already_completed_images(tmp_path):
         return ToolResult(success=True, image_content=[image_block()], image_source="sample")
 
     target.execute = execute
-    reply = await run(tmp_path, 'await tools.sample(mode="text")\nawait tools.sample(mode="model")',
+    reply = await run(tmp_path, 'await tools.sample({mode: "text"})\nawait tools.sample({mode: "model"})',
                       tools={target.name: target, "run_code": RunCodeTool()}, timeout=1)
     assert not reply.success and "timed out" in reply.error
     assert reply.image_content == [image_block()]
 
 
-@requires_monty
+@requires_quickjs
 async def test_failure_with_partial_output_keeps_the_error_prefix(tmp_path):
     target = SampleTool()
     target.execute = AsyncMock(return_value=ToolResult(success=False, error="PARTIAL: stopped", content="row 1"))
     reply = await run(tmp_path, """
-try:
-    await tools.sample(mode="text")
-except RuntimeError as exc:
-    print(str(exc))
+try {
+    await tools.sample({mode: "text"})
+} catch (error) { console.log(error.message); }
 """, tools={target.name: target, "run_code": RunCodeTool()})
     assert reply.success and reply.content.startswith("PARTIAL: stopped") and "row 1" in reply.content
 
@@ -497,7 +490,7 @@ def test_handoff_ignores_malformed_file_receipts():
     assert not event_reports_file_change(SubAgentEvent("outer", "test", reply))
 
 
-@requires_monty
+@requires_quickjs
 def test_interactive_tools_stay_outside_timed_programs_only_while_confirmation_is_active(tmp_path):
     from box_agent.tools.billing import confirmation
 
@@ -519,7 +512,7 @@ def test_interactive_tools_stay_outside_timed_programs_only_while_confirmation_i
     assert image.name in engine.prepare_tools().script_routes
 
 
-@requires_monty
+@requires_quickjs
 async def test_user_browser_keeps_its_own_tab_receipt_in_full_hiding(tmp_path):
     from tests.test_browser_continuation_compatibility import B
     from tests.test_browser_policy_followup import Gateway, tool

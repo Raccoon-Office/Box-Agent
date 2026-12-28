@@ -46,10 +46,10 @@ Verify with `tests/test_execution_result_prompt.py` and
 input tokens. Revert the exposure and history projection changes together
 to return to on-demand discovery.
 
-## 2026-12-28 — Monty tool contract
+## 2026-12-28 — QuickJS tool contract
 
-- On `exp/run-code-inner-tools`, this extends the schema work in `b16ad0b5`.
-  Ordinary tools offered for the current step accept keyword calls without a
+- On `exp/run-code-quickjs`, QuickJS shares the tool contract from `56361128`.
+  Ordinary tools offered for the current step accept object arguments without a
   shortcut entry. Discovery, permissions, completion gates and tool limits still
   apply. Use `allow_in_run_code = False` for host-only operations.
 - Publish parameters through the native schema. Declare concurrency with

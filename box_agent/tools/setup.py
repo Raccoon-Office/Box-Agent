@@ -222,10 +222,10 @@ def build_file_delivery_prompt(tools: Collection[str] | None = None, *, script_f
     image = tools is None or "generate_image" in tools
     background_shell = tools is None or {"bash", "job_output", "job_kill"} <= set(tools)
     shell = (
-        "在后台运行命令（`bash`，`run_in_background=True` 和 `service=True`）"
+        "在后台运行命令（`bash`，`run_in_background: true` 和 `service: true`）"
         if script_first else "用 bash 设置 `run_in_background=true` 和 `service=true`"
     )
-    lifetime = 'lifetime="runtime"' if script_first else "lifetime=runtime"
+    lifetime = 'lifetime: "runtime"' if script_first else "lifetime=runtime"
     read_port = (
         "通过 `job_output` 读取端口并访问页面，无需等服务退出"
         if script_first else "用 `job_output` 读端口并访问页面，无需等服务退出"
@@ -774,9 +774,9 @@ def _workspace_tool_registrations(
     if mode is None:
         mode = "coexist" if getattr(config.tools, "enable_run_code", False) is True else "off"
     if mode != "off":
-        from .run_code import RunCodeTool, monty_binary
+        from .run_code import RunCodeTool, quickjs_available
 
-        if monty_binary() is not None:
+        if quickjs_available():
             yield "run_code", lambda: RunCodeTool(
                 exposure_mode=mode, direct_call_policy=getattr(config.tools, "run_code_direct_call_policy", "strict"),
             )

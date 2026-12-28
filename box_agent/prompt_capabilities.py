@@ -354,7 +354,7 @@ def _render_analysis_execution(tools: Collection[str] | None, *, script_first: b
 
 
 def uses_script_first_prompt(tool: object) -> bool:
-    """Match the registered Monty implementation, including host-provided tools."""
+    """Match the registered QuickJS implementation, including host-provided tools."""
     if tool is None:
         return False
     from .tools.run_code import RunCodeTool
@@ -370,11 +370,11 @@ def _render_tool_selection(tools: Collection[str] | None, *, script_first: bool 
         examples = f"（如 {outer}）" if outer else ""
         guidance = (
             "\n\n## 工具调用\n\n"
-            "本轮通过 `run_code` 编写 Python 脚本。它声明的脚本工具只能在脚本中用 `await tools.xxx(...)` 调用。"
+            "本轮通过 `run_code` 编写 JavaScript 脚本。它声明的脚本工具只能在脚本中用 `await tools.xxx({...})` 调用。"
             f"仅外层可用的工具{examples}直接调用，禁止写进脚本。MCP 工具须明确支持脚本调用才能写进脚本。"
             "\n\n- 保持脚本简单，尽量减少模型往返。把已确定的步骤（如批量读取、搜索、多文件修改、改完即测）"
             "合并到同一脚本，直接传递中间结果。需要新判断时再返回。"
-            "\n- 在脚本内筛选、比较和计算，只打印必要结果与关键状态（超过 32 KiB 会截断）。"
+            "\n- 在脚本内筛选、比较和计算，只返回必要结果与关键状态（超过 32 KiB 会截断）。"
         )
         choices = []
         for action, candidates in (

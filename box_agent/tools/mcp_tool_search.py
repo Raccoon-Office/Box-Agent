@@ -221,7 +221,7 @@ def _script_invocation(tool: Tool, mode: str | None, *, routed: bool, by_name: b
         return {}
     return {
         "callable_function": "run_code",
-        "invocation": f"Next step: only inside run_code use {route}. Follow the Python signature "
+        "invocation": f"Next step: only inside run_code use {route}. Follow the JavaScript signature "
                       "in run_code. Do not call the tool directly or via outer call_tool.",
     }
 
@@ -863,8 +863,8 @@ class ToolSearchTool(Tool):
                 if view is not None:
                     script_hits[view.name] = {
                         "name": view.name, "already_active": True, "callable_function": "run_code",
-                        "invocation": f"Only inside run_code: await tools.{view.name}(...). "
-                                      "See its Python signature in the code parameter.",
+                        "invocation": f"Only inside run_code: await tools.{view.name}({{...}}). "
+                                      "See its JavaScript signature in the code parameter.",
                     }
                     continue
                 local = local_index.get(_normalize(requested_name))
