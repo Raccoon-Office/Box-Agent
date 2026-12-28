@@ -1952,8 +1952,10 @@ async def _run_agent_loop_impl(
 
         async def prepare_progress_check(request: list[Message]) -> tuple[Message | None, int]:
             """Spend only spare room after compaction, image selection and other request overlays."""
+            can_execute = getattr(tool_engine, "can_execute_tool", None)
             if (not allow_progress_check or step_budget_exhausted or plan_approval_gate_enabled
-                    or "todo_write" not in prepared_tools.targets):
+                    or "todo_write" not in prepared_tools.targets
+                    or (callable(can_execute) and not can_execute("todo_write"))):
                 return None, 0
             hint = todo_progress.reminder()
             if not hint:
@@ -1962,14 +1964,15 @@ async def _run_agent_loop_impl(
             candidate = list(request)
             candidate.insert(len(candidate) - int(transient_message is not None), check)
             cost = request_input_tokens([check], {}, llm=llm, calibration=calibration)
-            estimated = request_input_tokens(candidate, budget_tools_by_name, llm=llm, calibration=calibration)
             if context_engine is not None:
-                # The projection may also reserve tokens not represented in message text.
-                estimated = max(estimated, projected_input_tokens(projection) + cost)
-            elif transient_message is not None:
-                estimated += transient_tokens - request_input_tokens(
-                    [transient_message], {}, llm=llm, calibration=calibration,
-                )
+                # The projection already accounts for messages, tools and reserved image tokens.
+                estimated = projected_input_tokens(projection) + cost
+            else:
+                estimated = request_input_tokens(candidate, budget_tools_by_name, llm=llm, calibration=calibration)
+                if transient_message is not None:
+                    estimated += transient_tokens - request_input_tokens(
+                        [transient_message], {}, llm=llm, calibration=calibration,
+                    )
             if estimated + REQUEST_INPUT_HEADROOM_TOKENS >= projection_input_limit:
                 return None, 0
             size = (image_manifest or {}).get("requestSize")

@@ -52,12 +52,23 @@ async def test_direct_tools_record_their_committed_versions_and_not_replayed_wri
     assert noop.success and not (noop.raw_output or {}).get('file_changes')
 
 
-def test_external_change_respects_requested_version_check(tmp_path):
+def test_external_change_marks_diff_without_rehashing(tmp_path, monkeypatch):
+    from box_agent.tools import file_change_receipts
+
     target = tmp_path / 'outside.txt'
-    target.write_bytes(b'replaced')
-    result = file_change_result(ToolResult(success=True), tmp_path / 'workspace', target,
-                                digest(b'old'), digest(b'new'), verify_current=True)
-    assert not result._external_file_changed
+    target.write_bytes(b'new')
+    calls = []
+    monkeypatch.setattr(file_change_receipts, 'file_hash', lambda path: calls.append(path) or 'unexpected')
+
+    base = ToolResult(success=True)
+    changed = file_change_result(base, tmp_path / 'workspace', target,
+                                 digest(b'old'), digest(b'new'), verify_current=True)
+    unchanged = file_change_result(base, tmp_path / 'workspace', target,
+                                   digest(b'new'), digest(b'new'), verify_current=True)
+    assert calls == []
+    assert not base._external_file_changed
+    assert changed._external_file_changed and 'file_changes' not in (changed.raw_output or {})
+    assert not unchanged._external_file_changed
 
 
 @pytest.mark.asyncio

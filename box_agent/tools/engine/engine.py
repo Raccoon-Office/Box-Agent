@@ -263,6 +263,16 @@ class DefaultToolEngine:
                 self._job_registry.unbind_run()
                 self._job_registry = None
 
+    def can_execute_tool(self, tool_name: str) -> bool:
+        """Return whether run-level tool budgets currently admit ``tool_name``."""
+        if (self._options.max_tool_calls is not None
+                and self._budget.tool_call_total >= self._options.max_tool_calls):
+            return False
+        if any(ancestor.used >= ancestor.limit for ancestor in self._ancestor_budgets):
+            return False
+        limit = self._budget.tool_call_limits.get(tool_name)
+        return limit is None or self._budget.tool_call_counts.get(tool_name, 0) < limit
+
     def budget_guidance(self) -> list[str]:
         """Return original one-shot budget notices at the next request boundary."""
         budget, options = self._budget, self._options

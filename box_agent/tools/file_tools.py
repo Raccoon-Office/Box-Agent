@@ -19,7 +19,7 @@ from contextvars import ContextVar
 from dataclasses import dataclass, field
 from fnmatch import fnmatch
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Callable, Iterator
+from typing import TYPE_CHECKING, Any, Iterator
 
 from ..events import ProgressEvent
 from ..model_history import is_model_history_placeholder
@@ -1377,7 +1377,6 @@ class WriteTool(FileChangeReceiptMixin, Tool):
                     )
                 return None
             replay = receipt.result.model_copy(deep=True)
-            replay._external_file_changed = False
             raw = dict(replay.raw_output or {})
             raw.pop("file_changes_version", None)
             raw.pop("file_changes", None)
@@ -1607,15 +1606,6 @@ class WriteTool(FileChangeReceiptMixin, Tool):
 class AppendTool(FileChangeReceiptMixin, Tool):
     """Append content to a file."""
 
-    uses_invocation_context = True
-
-    async def _invoke_validated(self, arguments: dict, *, context: ToolInvocationContext | None):
-        token = _active_write_context.set(context)
-        try:
-            return await super()._invoke_validated(arguments, context=context)
-        finally:
-            _active_write_context.reset(token)
-
     def __init__(
         self,
         workspace_dir: str = ".",
@@ -1715,13 +1705,19 @@ class AppendTool(FileChangeReceiptMixin, Tool):
             existed = file_path.exists()
             from .attachment_versions import attachment_baseline, check_pinned_version
             source_version = attachment_baseline(self, file_path)
-            prepared = await run_session_io(self._prepare_append, file_path, existed, content)
-            if isinstance(prepared, ToolResult):
-                return prepared
-            original, expected, before, digest = prepared
+            original = file_path.read_bytes() if existed else b""
+            existing = original.decode("utf-8")
+            bypass_error = detect_pptx_self_check_bypass(
+                str(file_path), f"{existing}\n{content}"
+            )
+            if bypass_error:
+                return ToolResult(success=False, content="", error=bypass_error)
+
+            if existed and not content:
+                return ToolResult(success=True, content=f"Successfully appended to {file_path}")
 
             await acapture_before_bytes(file_path, original if existed else None)
-            await run_session_io(backup_file, file_path)
+            backup_file(file_path)
             file_path.parent.mkdir(parents=True, exist_ok=True)
             if self._perm:
                 decision = await asyncio.to_thread(self._perm.check, "filesystem.write", {"path": str(file_path)}, tool_name=self.name)
@@ -1731,59 +1727,31 @@ class AppendTool(FileChangeReceiptMixin, Tool):
                 return ToolResult(success=False, error=error)
             if error := await asyncio.to_thread(check_pinned_version, file_path, source_version):
                 return ToolResult(success=False, error=error)
-            external = not file_path.resolve().is_relative_to(self.workspace_dir.resolve())
+            check_tool_cancellation()
+            expected = original + content.replace("\n", os.linesep).encode("utf-8")
+            if child_file_versions.get() is not None:
+                if error := await run_session_io(_replace_child_file, file_path.resolve(), expected):
+                    return error
+            else:
+                with file_path.open("a", encoding="utf-8") as f:
+                    f.write(content)
+            digest = hashlib.sha256(expected).hexdigest()
+            from .attachment_versions import record_unrestricted_write
+            await asyncio.to_thread(record_unrestricted_write, self, file_path, digest)
+            if self._perm:
+                await asyncio.to_thread(self._perm.record_attachment_write, file_path, digest)
             result = ToolResult(
                 success=True,
                 content=f"Successfully appended to {file_path}",
                 raw_output={"type": "artifact", "path": str(file_path)},
             )
-            context = _active_write_context.get()
-
-            def record_commit() -> None:
-                # The write is committed even if version bookkeeping outlasts
-                # cancellation. Only final verification can claim a file change.
-                if context is not None and context.interruption_receipt is not None:
-                    context.interruption_receipt.committed_result = result.model_copy()
-
-            check_tool_cancellation()
-            if child_file_versions.get() is not None:
-                if error := await run_session_io(
-                    _replace_child_file, file_path.resolve(), expected, on_commit=record_commit,
-                ):
-                    return error
-            else:
-                with file_path.open("a", encoding="utf-8") as f:
-                    f.write(content)
-                if external:
-                    record_commit()
-            from .attachment_versions import record_unrestricted_write
-            await run_session_io(record_unrestricted_write, self, file_path, digest)
-            if self._perm:
-                await run_session_io(self._perm.record_attachment_write, file_path, digest)
-            if external:
-                return await run_session_io(
-                    file_change_result, result, self.workspace_dir, file_path, before, digest, verify_current=True,
-                )
-            # No cancellation point during the workspace version-2 receipt handoff.
-            return file_change_result(result, self.workspace_dir, file_path, before, digest, verify_current=True)
+            return file_change_result(result, self.workspace_dir.resolve(), file_path,
+                                      hashlib.sha256(original).hexdigest() if existed else None,
+                                      hashlib.sha256(expected).hexdigest(), verify_current=True)
         except ToolInvocationRejected:
             raise
         except Exception as e:
             return ToolResult(success=False, content="", error=str(e))
-
-    @staticmethod
-    def _prepare_append(
-        file_path: Path, existed: bool, content: str,
-    ) -> tuple[bytes, bytes, str | None, str] | ToolResult:
-        original = file_path.read_bytes() if existed else b""
-        existing = original.decode("utf-8")
-        if error := detect_pptx_self_check_bypass(str(file_path), f"{existing}\n{content}"):
-            return ToolResult(success=False, error=error)
-        if existed and not content:
-            return ToolResult(success=True, content=f"Successfully appended to {file_path}")
-        expected = original + content.replace("\n", os.linesep).encode("utf-8")
-        before = hashlib.sha256(original).hexdigest() if existed else None
-        return original, expected, before, hashlib.sha256(expected).hexdigest()
 
 
 def _edit_destination(path: Path) -> Path:
@@ -1842,16 +1810,12 @@ def record_child_write(target: Path) -> None:
         versions[target] = _file_stamp(target.stat())
 
 
-def _replace_child_file(
-    target: Path, data: bytes, *, on_commit: Callable[[], None] | None = None,
-) -> ToolResult | None:
+def _replace_child_file(target: Path, data: bytes) -> ToolResult | None:
     with draft_bytes(target, data) as draft:
         if error := check_child_write(target):
             return error
         check_tool_cancellation()
         replace_preserving_access(draft, target)
-        if on_commit is not None:
-            on_commit()
         record_child_write(target)
     return None
 

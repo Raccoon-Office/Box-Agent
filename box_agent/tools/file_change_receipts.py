@@ -422,12 +422,13 @@ def file_change_result(result: ToolResult, workspace_dir: str | Path, target: Pa
     root = Path(workspace_dir).resolve()
     try:
         target = target.resolve()
+        if not target.is_relative_to(root):
+            external = result.model_copy()
+            external._external_file_changed = True
+            return external
+        relative = target.relative_to(root).as_posix()
         if verify_current and file_hash(target) != after:
             return result
-        if not target.is_relative_to(root):
-            result._external_file_changed = True
-            return result
-        relative = target.relative_to(root).as_posix()
     except (OSError, RuntimeError, ValueError):
         return result
     raw = dict(result.raw_output or {})

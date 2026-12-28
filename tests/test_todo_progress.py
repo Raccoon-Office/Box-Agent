@@ -259,6 +259,17 @@ async def test_publication_counts_only_a_committed_change(tmp_path):
         staged.write("hello")
     await publish(action="commit", write_id=second["write_id"])
     assert progress.operations == 1 and progress.reminder()
+    progress.mark_sent()
+    # Unchanged commits do not count, while an explicit publish does.
+    for _ in range(2):
+        same = await publish(action="begin", path="a.txt")
+        with open(same["staging_path"], "w") as staged:
+            staged.write("hello")
+        receipt = await publish(action="commit", write_id=same["write_id"])
+        assert receipt["type"] == "artifact" and "file_changes" not in receipt
+    assert progress.operations == 0
+    await publish(path="a.txt")
+    assert progress.operations == 1
 
 
 @pytest.mark.asyncio
@@ -404,3 +415,63 @@ def test_parallel_progress_bounds_large_lists_without_singling_out_one_task():
     progress.observe(result())
     hint = progress.reminder()
     assert "100 项" in hint and "ID 1" not in hint and "private title" not in hint
+
+
+@pytest.mark.asyncio
+async def test_progress_skips_reminder_when_tool_call_budget_is_exhausted():
+    llm = CapturingStreamLLM([
+        response(create_todos(), call("a", text="a"), call("b", text="b")),
+        LLMResponse(content="done", finish_reason="stop"),
+    ])
+    events = await collect(run_agent_loop(
+        llm=llm, messages=_msgs(), tools={"todo_write": TodoWriteTool(TodoStore()), "echo": EchoTool()},
+        max_steps=8, max_tool_calls=3,
+    ))
+    assert events[-1].stop_reason == StopReason.END_TURN
+    assert len(llm.message_calls) == 2
+    assert not any("待办进度核对" in str(m.content) for m in llm.message_calls[-1])
+
+
+@pytest.mark.asyncio
+async def test_progress_filters_job_controls_and_counts_each_completed_job_once():
+    from box_agent.tools.jobs import BackgroundJobRegistry, JobKillTool, JobListTool, JobOutputTool
+
+    jobs = BackgroundJobRegistry()
+    lister = JobListTool(job_registry=jobs)
+    reader = JobOutputTool(job_registry=jobs)
+    killer = JobKillTool(job_registry=jobs)
+    progress = TodoProgress(open_items=(("1", "in_progress"), ("2", "pending")))
+
+    def observe(name, res):
+        assert res.success
+        progress.observe(ToolCallResult("call", name, res.success, res.content, raw_output=res.raw_output))
+
+    # Empty and non-empty job_list, background handoff, empty poll and job_kill never count.
+    observe("job_list", await lister.execute())
+    observe("job_list", await lister.execute())
+    job = jobs.register_job(kind="bash", label="check")
+    observe("job_list", await lister.execute())
+    progress.observe(result("bash", raw_output={"code": "BACKGROUND_JOB_STARTED", "job_id": job.job_id}))
+    progress.observe(result("bash", raw_output={"code": "BACKGROUND_JOB_PROMOTED", "job_id": job.job_id}))
+    observe("job_output", await reader.execute(job_id=job.job_id))
+    assert progress.operations == 0 and progress.reminder() is None
+
+    # Failed or cancelled jobs do not count; silent completed job counts once across repeated reads.
+    cancelled_job = jobs.register_job(kind="bash", label="cancel")
+    observe("job_kill", await killer.execute(job_id=cancelled_job.job_id))
+    observe("job_output", await reader.execute(job_id=cancelled_job.job_id))
+    failed_job = jobs.register_job(kind="bash", label="fail")
+    jobs.settle(failed_job.job_id, status="failed", cause="producer", exit_code=1)
+    observe("job_output", await reader.execute(job_id=failed_job.job_id))
+    assert progress.operations == 0
+
+    jobs.settle(job.job_id, status="completed", cause="producer", exit_code=0)
+    observe("job_output", await reader.execute(job_id=job.job_id))
+    observe("job_output", await reader.execute(job_id=job.job_id))
+    assert progress.operations == 1 and progress.reminder() is None
+
+    # Running job with real output counts once.
+    live_job = jobs.register_job(kind="bash", label="stream")
+    live_job.append_output(b"progress line\n")
+    observe("job_output", await reader.execute(job_id=live_job.job_id))
+    assert progress.operations == 2 and progress.reminder()

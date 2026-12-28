@@ -46,7 +46,6 @@ class ToolResult(BaseModel):
     _inspection_keys: tuple[bytes, ...] = PrivateAttr(default=())
     # A committed change outside the workspace has no relative path receipt.
     _external_file_changed: bool = PrivateAttr(default=False)
-    _empty_job_poll: bool = PrivateAttr(default=False)
 
     success: bool
     # By default the model sees both the acquired output (even if partial)
@@ -196,13 +195,8 @@ class ToolInterruptionReceipt:
     """Latest completed steps, copied into an interrupted invocation's result."""
 
     result: ToolResult | None = None
-    # A completed operation may still be collecting optional evidence. Unlike
-    # a partial result, its commit must survive cancellation of the turn.
-    committed_result: ToolResult | None = None
 
     def capture(self, interrupted: ToolResult) -> ToolResult:
-        if self.committed_result is not None:
-            return self.committed_result
         if self.result is None:
             return interrupted
         return self.result.model_copy(deep=True, update={

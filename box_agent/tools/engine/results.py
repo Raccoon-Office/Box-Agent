@@ -376,10 +376,6 @@ def process_tool_result(
         image_source=result.image_source,
         image_context_eligible=result.image_context_eligible,
         external_file_changed=result._external_file_changed,
-        empty_job_poll=result._empty_job_poll,
-        artifact_commit=(
-            pipeline_input.tool_name == "publish_artifact" and pipeline_input.arguments.get("action") == "commit"
-        ),
         todo_open_items=(
             open_todo_items(result.raw_output)
             if pipeline_input.tool_name in {"todo_write", "todo_read"} and not pipeline_input.server_name

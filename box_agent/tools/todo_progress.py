@@ -1,11 +1,18 @@
 """Request-only progress checks for a single run. Never change the list or tool policy."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 from ..events import ToolCallResult
 from ..loop_guards import FINAL_SUMMARY_EXCLUDED_TOOLS
 
-_EXCLUDED = FINAL_SUMMARY_EXCLUDED_TOOLS | {"tool_search", "report_execution_result", "goal_read", "goal_write"}
+_EXCLUDED = FINAL_SUMMARY_EXCLUDED_TOOLS | {
+    "tool_search",
+    "report_execution_result",
+    "goal_read",
+    "goal_write",
+    "job_list",
+    "job_kill",
+}
 _FILE_WRITES = {"write_file", "staged_file_write", "append_file", "edit_file", "apply_patch"}
 _MAX_CHECKS = 3
 _MAX_HINT_IDS = 4
@@ -39,6 +46,7 @@ class TodoProgress:
     wrote_file: bool = False
     checks: int = 0
     reminded: bool = False
+    _counted_jobs: set[str] = field(default_factory=set, repr=False)
 
     def observe(self, result: ToolCallResult) -> None:
         if not result.success or not result.user_visible or self.checks >= _MAX_CHECKS:
@@ -57,13 +65,25 @@ class TodoProgress:
         elif self.open_items and name not in _EXCLUDED and not name.startswith("memory_"):
             if not result.server_name:
                 raw = result.raw_output if isinstance(result.raw_output, dict) else {}
-                if result.empty_job_poll or raw.get("code") in ("BACKGROUND_JOB_STARTED", "BACKGROUND_JOB_PROMOTED"):
+                if raw.get("replayed") or raw.get("code") in ("BACKGROUND_JOB_STARTED", "BACKGROUND_JOB_PROMOTED"):
                     return
+                if name == "job_output":
+                    job = raw.get("job") if isinstance(raw.get("job"), dict) else {}
+                    status = job.get("status")
+                    job_id = job.get("jobId")
+                    if status in ("failed", "cancelled"):
+                        return
+                    if status == "completed":
+                        if not isinstance(job_id, str) or job_id in self._counted_jobs:
+                            return
+                        self._counted_jobs.add(job_id)
+                    elif not result.content.strip() or result.content == "(no new output)" or result.content.startswith("(no new output)\n["):
+                        return
                 changes = raw.get("file_changes")
                 if result.external_file_changed or (isinstance(changes, list) and changes):
                     self.wrote_file = True
                 elif name in _FILE_WRITES or (
-                    name == "publish_artifact" and (result.artifact_commit or raw.get("type") != "artifact")
+                    name == "publish_artifact" and (raw.get("type") != "artifact" or "sha256" in raw)
                 ):
                     # Staging, cancellation, replay and no-op writes can all succeed.
                     return

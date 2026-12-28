@@ -166,7 +166,7 @@ class JobOutputTool(_BaseJobTool):
         except KeyError:
             return self._not_found(job_id, registry)
 
-        result = self._format_result(
+        return self._format_result(
             read_result.job,
             read_result.output or "(no new output)",
             user_steered=read_result.user_steered,
@@ -175,9 +175,6 @@ class JobOutputTool(_BaseJobTool):
                 "timed_out": read_result.timed_out,
             },
         )
-        # The first successful completion can be meaningful even without stdout.
-        result._empty_job_poll = not read_result.job.record_output_delivery(read_result.output)
-        return result
 
 
 class JobListTool(_BaseJobTool):
@@ -268,14 +265,13 @@ class JobKillTool(_BaseJobTool):
         if existing is None or existing.externally_managed:
             return self._not_found(job_id, registry)
         was_active = existing.is_active
-        stop = await registry.kill_with_status(
+        job, remaining = await registry.kill(
             job_id,
             owner_id=self.process_owner_id,
             reason=reason,
             cause="model_kill",
             preserve_output=True,
         )
-        job, remaining = stop.job, stop.output
         if job.status == "stopping":
             summary = f"Stop requested for {job.job_id}. Cleanup is pending. Verify its outcome before retrying."
         elif was_active and job.status == "cancelled":
@@ -285,8 +281,4 @@ class JobKillTool(_BaseJobTool):
         else:
             summary = f"Job {job.job_id} had already finished."
         body = f"{summary}\n{remaining}".strip() if remaining else summary
-        result = self._format_result(job, body, extra_raw={"was_active": was_active})
-        # Record delivery even when this call also initiated cleanup.
-        has_update = job.record_output_delivery(remaining)
-        result._empty_job_poll = not stop.started_stop and not has_update
-        return result
+        return self._format_result(job, body, extra_raw={"was_active": was_active})

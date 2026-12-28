@@ -324,7 +324,7 @@ class _WriteScopedTool(Tool):
 
     def __init__(self, tool: Tool, workspace_dir: str | None, scopes: tuple[str, ...]):
         self._tool = tool
-        self.uses_invocation_context = tool.name in {"apply_patch", "append_file"}
+        self.uses_invocation_context = tool.name == "apply_patch"
         root = getattr(tool, "relative_root_dir", None) or getattr(tool, "workspace_dir", None)
         base = Path(root or workspace_dir or ".").expanduser().resolve()
         self._roots = tuple((base / Path(scope).expanduser()).resolve() for scope in scopes)
