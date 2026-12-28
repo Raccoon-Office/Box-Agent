@@ -232,7 +232,7 @@ async def test_timed_handoff_uses_the_request_decision_in_result_and_log(tmp_pat
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("ending", ["timeout", "filtered", "eof"])
+@pytest.mark.parametrize("ending", ["timeout", "filtered", "eof", "provider_stale"])
 async def test_deadline_keeps_only_public_unfiltered_summary_text(tmp_path, ending):
     (tmp_path / "A.py").write_text("pass")
     remaining = 300
@@ -257,6 +257,8 @@ async def test_deadline_keeps_only_public_unfiltered_summary_text(tmp_path, endi
             streaming.set()
             if ending == "filtered":
                 yield StreamEvent(type="finish", finish_reason="content_filter")
+            elif ending == "provider_stale":
+                yield StreamEvent(type="finish", finish_reason=ending)
             elif ending == "timeout":
                 await asyncio.Event().wait()
 
@@ -269,7 +271,7 @@ async def test_deadline_keeps_only_public_unfiltered_summary_text(tmp_path, endi
         if ending != "timeout":
             result = await asyncio.wait_for(task, 5)
             assert not result.success and not result.persistence_content
-            if ending == "eof":
+            if ending in ("eof", "provider_stale"):
                 assert result.raw_output["code"] == "SUB_AGENT_WRAPUP"
                 assert result.raw_output["partial_answer"] == "Found a guard issue. Review pending."
                 assert "PRIVATE" not in result.error
@@ -288,11 +290,15 @@ async def test_deadline_keeps_only_public_unfiltered_summary_text(tmp_path, endi
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("finish", ["length", "max_tokens", "eof", "disconnect", "empty_disconnect"])
-async def test_parent_gets_visible_handoff_instead_of_just_the_continuation(tmp_path, finish):
+@pytest.mark.parametrize("finish", [
+    "length", "max_tokens", "eof", "disconnect", "empty_disconnect", "provider_stale", "stall",
+])
+async def test_parent_gets_visible_handoff_instead_of_just_the_continuation(tmp_path, finish, monkeypatch):
     from box_agent.retry import StreamInterrupted
 
     (tmp_path / "A.py").write_text("pass")
+    if finish == "stall":
+        monkeypatch.setenv("BOX_AGENT_PROVIDER_STALE_SECONDS", "0.2")
     finding = "B.py:17 missing a lock."
     text = finding + " details" * 400 + "C.py pending."
 
@@ -309,6 +315,8 @@ async def test_parent_gets_visible_handoff_instead_of_just_the_continuation(tmp_
                 return
             yield StreamEvent(type="thinking", delta="PRIVATE")
             yield StreamEvent(type="text", delta=text)
+            if finish == "stall":
+                await asyncio.sleep(1)
             if finish in ("disconnect", "empty_disconnect"):
                 partial = text if finish == "disconnect" else ""
                 raise StreamInterrupted(ConnectionError(), partial_text=partial, partial_thinking="PRIVATE")
@@ -346,3 +354,45 @@ async def test_parent_gets_visible_handoff_instead_of_just_the_continuation(tmp_
     assert llm.requests == [(True, 100_000, True), (False, 32_768, False)]
     saved = Path(parent.received.split("Full output saved to: ", 1)[1].splitlines()[0])
     assert json.loads(saved.read_text())["partial_answer"] == text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reason", [None, "stop", "content_filter"])
+async def test_wire_handoff_requires_an_upstream_finish_reason(tmp_path, reason):
+    import httpx
+
+    from tests.test_reasoning_disabled_policy import wire_client
+
+    (tmp_path / "A.py").write_text("pass")
+    answer = "B.py:17 needs a lock because " + "details " * 120 + "the writer"
+
+    def respond(params):
+        first = len(calls) == 1
+        delta = {"content": answer}
+        if first:
+            delta = {"tool_calls": [{
+                "index": 0, "id": "read", "type": "function",
+                "function": {"name": "read_file", "arguments": json.dumps({"path": "A.py"})},
+            }]}
+        choice = {"index": 0, "finish_reason": "tool_calls" if first else reason, "delta": delta}
+        data = {"id": "response", "created": 1, "model": params["model"],
+                "object": "chat.completion.chunk", "choices": [choice]}
+        end = "data: [DONE]\n\n" if choice["finish_reason"] else ""
+        return httpx.Response(200, headers={"content-type": "text/event-stream"},
+                              text="data: " + json.dumps(data) + "\n\n" + end)
+
+    async with wire_client(model="sn-kimi-k3-2-flash", respond=respond) as (client, calls):
+        child = SubAgentTool(llm=client, parent_tools={"read_file": ReadTool(str(tmp_path))},
+                             workspace_dir=str(tmp_path), thinking_enabled=True)
+        result = await child.execute(
+            task="Review", _context=ToolInvocationContext(child_budgets=(DelegatedBudget(1),)),
+        )
+    assert len(calls) == 2
+    if reason == "stop":
+        assert result.success and result.content == answer
+    elif reason == "content_filter":
+        assert not result.success and answer not in str(result.raw_output)
+        assert not result.persistence_content
+    else:
+        assert not result.success and result.raw_output["code"] == "SUB_AGENT_WRAPUP"
+        assert result.raw_output["partial_answer"] == answer

@@ -43,7 +43,9 @@ class SubAgentHandoff:
                 self._stream_preview += event.content[:_PARTIAL_ANSWER_CHARS - len(self._stream_preview)]
             return
         if isinstance(event, LLMOutputEvent):
-            if self._stream_preview and not event.tool_calls and event.finish_reason in ("stop", "end_turn"):
+            if self._stream_preview and not event.tool_calls and event.finish_reason in (
+                "stop", "end_turn", "provider_stale", "missing_finish", "length", "max_tokens",
+            ):
                 self._stream_preview = event.content[:_PARTIAL_ANSWER_CHARS]
             else:
                 self._stream_preview = ""

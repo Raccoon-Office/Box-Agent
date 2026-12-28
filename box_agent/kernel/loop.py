@@ -2342,6 +2342,10 @@ async def _run_agent_loop_impl(
                     if finish_event.raw_finish_reason == "content_filter"
                     else finish_event.finish_reason or "stop"
                 )
+                # Some clients synthesize a final event even on upstream EOF.
+                # Preserve usage accounting without treating a missing reason as success.
+                if child_handoff and not finish_event.finish_reason and not finish_event.raw_finish_reason:
+                    finish_reason = "missing_finish"
                 # Build LLMResponse equivalent from streamed data
                 response = LLMResponse(
                     content=text_content,
@@ -2697,7 +2701,9 @@ async def _run_agent_loop_impl(
         receipt_response = None
         model_receipts = {}
         if (not invalid_tool_ids
-                and response.finish_reason not in {"provider_stale", "length", "max_tokens", "content_filter"}
+                and response.finish_reason not in {
+                    "provider_stale", "missing_finish", "length", "max_tokens", "content_filter",
+                }
                 and not (response.truncated_tool_calls or response.stream_dropped_mid_tool or response.oversized_tool_calls)
                 and ((response.content or "").strip() or response.tool_calls)):
             if callable(on_response_received):
@@ -2754,6 +2760,20 @@ async def _run_agent_loop_impl(
         ):
             pending_transient_followup_blocks.clear()
             pending_transient_followup_tokens = 0
+
+        if (
+            child_handoff and response.content.strip()
+            and response.finish_reason in {"length", "max_tokens", "missing_finish", "provider_stale"}
+            and not (response.tool_calls or response.truncated_tool_calls or response.oversized_tool_calls)
+        ):
+            await commit_model_response(assistant_msg)
+            capped = response.finish_reason in {"length", "max_tokens"}
+            reason = StopReason.MAX_TOKENS if capped else StopReason.INTERRUPTED
+            error = ("Child handoff reached the output limit." if capped
+                     else f"Child handoff stream interrupted ({response.finish_reason}).")
+            for event in await incomplete_child_handoff(response.content, reason, error):
+                yield event
+            return
 
         if response.finish_reason == "provider_stale":
             has_partial_content = bool(response.content.strip())
@@ -2970,14 +2990,6 @@ async def _run_agent_loop_impl(
                 yield ErrorEvent(message=msg, is_fatal=True,
                                  error_code="LLM_INVALID_TOOL_CALL_IDS" if invalid_tool_ids else None)
                 yield DoneEvent(stop_reason=reason, final_content=msg)
-                return
-
-            if child_handoff and visible_text:
-                await commit_model_response(assistant_msg)
-                for event in await incomplete_child_handoff(
-                    response.content, StopReason.MAX_TOKENS, "Child handoff reached the output limit.",
-                ):
-                    yield event
                 return
 
             # No tool attempt: preserve the existing text continuation and
