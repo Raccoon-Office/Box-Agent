@@ -103,8 +103,11 @@ _DSML_CALL = (
     r'(?P<call>(?P<wrapper><[｜|]DSML[｜|](?:(?:tool|function)_)?calls?\s*>\s*)?'
     + _DSML_INVOKE + r')'
 )
+_LIST_MARKER = r'(?:[-+*]|[0-9]{1,9}[.)])'
+_LIST_ITEM = re.compile(_LIST_MARKER + r'[ \t]+')
+_PENDING_ITEM = re.compile(r'[0-9]{1,9}|' + _LIST_MARKER + r'[ \t]*')
 _DSML_LINES = re.compile(
-    r'^(?P<indent>[ \t]*)(?P<item>(?:[-+*]|\d{1,9}[.)])[ \t]+)?'
+    r'^(?P<indent>[ \t]*)(?P<item>' + _LIST_ITEM.pattern + r')?'
     r'(?:(?P<fence>~{3,}|`{3,})(?P<info>[^\n]*)|' + _DSML_CALL + r'|\S)',
     re.MULTILINE,
 )
@@ -189,15 +192,22 @@ class DsmlStreamGuard:
                 if suffix and not suffix[0].isspace():
                     self._fence.begin_line(self._indent)
                 max_indent = 3 + self._fence.offset
-                if self._indent <= max_indent and suffix and suffix[0] in "~`-+*0123456789\t":
-                    self._fence_line.append(" " * self._indent + suffix)
-                elif self._indent <= 3 and not self._fence.marker and suffix.startswith("<"):
-                    if suffix.startswith(_DSML_PREFIXES):
+                if self._indent <= 3 and not self._fence.marker and suffix:
+                    # A list marker can arrive one character at a time. Hold it
+                    # only until we know whether the item begins with a call.
+                    item = _LIST_ITEM.match(suffix)
+                    body = suffix[item.end():] if item else suffix
+                    if body.startswith(_DSML_PREFIXES):
                         self._holding = True
                         return text[:end - len(suffix)]
-                    if end == len(text) and any(prefix.startswith(suffix) for prefix in _DSML_PREFIXES):
+                    if end == len(text) and (
+                        _PENDING_ITEM.fullmatch(suffix)
+                        or (body.startswith("<") and any(prefix.startswith(body) for prefix in _DSML_PREFIXES))
+                    ):
                         self._pending = suffix
                         return text[:end - len(suffix)]
+                if self._indent <= max_indent and suffix and suffix[0] in "~`-+*0123456789\t":
+                    self._fence_line.append(" " * self._indent + suffix)
                 if suffix or self._indent > max_indent:
                     self._indent = None
             if end < len(text):
@@ -262,13 +272,13 @@ def without_textual_tool_call(text: str, offered: dict[str, Any], *, user_text: 
         if match.start() < scanned:
             continue
         fence.observe(match)
-        if match["call"] and not match["item"] and not fence.marker and len(match["indent"].expandtabs(4)) <= 3:
+        if match["call"] and not fence.marker and len(match["indent"].expandtabs(4)) <= 3:
             scanned, known = _textual_call_span(text, match, offered)
             if not known:
                 continue
             if not kept and _DSML_EXAMPLE_REQUEST.search(user_text):
                 return None
-            kept.append(text[cursor:match.start("call")])
+            kept.append(text[cursor:match.start("item" if match["item"] else "call")])
             cursor = scanned
     return "".join(kept) + text[cursor:] if kept else None
 

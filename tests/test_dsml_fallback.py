@@ -616,12 +616,15 @@ _TEXT_CALL = _DSML_ECHO.replace("tool_calls>", "calls>").replace("｜calls>", "�
     ("hi", _DSML_ECHO.replace("tool_calls", "function_calls").replace("\n", "")),
     ("hi", '<｜DSML｜function_calls><｜DSML｜invoke name="unknown"/><｜DSML｜invoke name="echo"/></｜DSML｜function_calls>'),
     ("hi", _DSML_ECHO + _DSML_ECHO),
+    ("hi", "1. " + _DSML_ECHO.replace("\n", "")),
+    ("hi", "- " + _DSML_ECHO),
     ("hi", '<｜DSML｜invoke name="echo"/> <｜DSML｜invoke name="echo"/>'),
     ("hi", '<｜DSML｜invoke name="echo">\n</｜DSML｜invoke>'),
     ("hi", '<｜DSML｜calls><｜DSML｜invoke name="echo" /></｜DSML｜calls>'),
     ("刚才怎么吐 DSML 了，帮我继续跑测试", _TEXT_CALL),
     ("The DSML example failed. Continue testing.", _TEXT_CALL),
-], ids=["multiline", "inline-call", "inline-tool-calls", "function", "inline-function", "mixed", "adjacent", "bare-pair",
+], ids=["multiline", "inline-call", "inline-tool-calls", "function", "inline-function", "mixed", "adjacent",
+        "ordered", "bullet", "bare-pair",
         "empty", "self-closing", "mention", "failed-example"])
 async def test_text_call_regenerates_only_through_structured_tools(delimiter, prompt, markup):
     text = "Next step.\n" + markup.replace("｜", delimiter)
@@ -705,6 +708,45 @@ async def test_delegated_text_call_requires_structured_recovery(tmp_path, outcom
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("prefix", ["", "1. ", "- ", "  10) "])
+@pytest.mark.parametrize("repeat", [True, False])
+async def test_child_recovery_when_sibling_spends_last_tool_call(tmp_path, prefix, repeat):
+    from box_agent.tools.base import ToolInvocationContext
+    from box_agent.tools.delegated_budget import BudgetCharge, DelegatedBudget
+    from box_agent.tools.file.read_tool import ReadTool
+    from box_agent.tools.sub_agent_tool import SubAgentTool
+
+    quota = DelegatedBudget(1)
+    markup = _DSML_ECHO.replace("echo", "read_file").replace("\n", "")
+    requests = []
+
+    class Provider(MockLLM):
+        async def generate_stream(self, messages, tools=None, **kwargs):
+            requests.append(bool(tools))
+            if len(requests) == 1:
+                assert BudgetCharge().reserve((quota,))
+                text = prefix + markup
+            else:
+                assert any("printed a tool invocation" in str(m.content) for m in messages)
+                text = "Partial finding." + ("\n" + prefix + markup if repeat else "")
+            for char in text:
+                yield StreamEvent(type="text", delta=char)
+            yield StreamEvent(type="finish", finish_reason="stop")
+
+    child = SubAgentTool(llm=Provider([]), parent_tools={"read_file": ReadTool(str(tmp_path))},
+                         workspace_dir=str(tmp_path), thinking_enabled=True)
+    result = await child.execute(task="Review input.txt", _context=ToolInvocationContext(child_budgets=(quota,)))
+    assert requests == [True, False]
+    assert quota.used == 1 and result.raw_output["tool_calls"] == 0
+    if repeat:
+        assert not result.success and result.raw_output["error_code"] == "INCOMPLETE_CHILD_HANDOFF"
+        assert "Partial finding." in result.raw_output["partial_answer"]
+        assert "DSML" not in result.error and "hello-dsml" not in result.error
+    else:
+        assert result.success and result.content == "Partial finding."
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("steps,tool_limit,expected", [(1, None, 1), (4, 0, 1), (4, None, 2)])
 async def test_repeated_malformed_text_calls_are_unverified_and_never_run(steps, tool_limit, expected):
     errors = []
@@ -742,6 +784,8 @@ async def test_repeated_malformed_text_calls_are_unverified_and_never_run(steps,
     '> <｜DSML｜call><｜DSML｜invoke name="echo"/>',
     '~~~xml\n<｜DSML｜call><｜DSML｜invoke name="echo"/>\n~~~',
     '`<｜DSML｜invoke name="echo"/>`',
+    '1. ```xml\n   - <｜DSML｜invoke name="echo"/>\n   ```',
+    '- <｜DSML｜invoke name="unknown"/>',
     _TEXT_CALL.replace("echo", "unknown"),
     _DSML_ECHO.replace("echo", "unknown").replace("hello-dsml", '<｜DSML｜invoke name="echo"/>'),
     "See `<｜DSML｜invoke name=\"echo\">`.", "x < y <|D",

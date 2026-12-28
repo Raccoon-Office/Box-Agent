@@ -2207,7 +2207,9 @@ async def _run_agent_loop_impl(
                 text_tail = ""
                 sent_chars = 0
                 placeholder = ""
-                dsml = DsmlStreamGuard() if tool_list else None
+                # A child's final request offers no tools. Still recognize
+                # known names in its reply without restoring permission to run.
+                dsml = DsmlStreamGuard() if budget_tools_by_name else None
                 thinking_content = ""
                 finish_event: StreamEvent | None = None
                 generated_output = False
@@ -2417,7 +2419,7 @@ async def _run_agent_loop_impl(
                         response.content, budget_tools_by_name, user_text=_latest_user_text(messages),
                     )
                 retry_textual_call = (
-                    cleaned_content is not None and not textual_call_retried
+                    cleaned_content is not None and not textual_call_retried and not child_handoff
                     and has_next_step and not plan_approval_gate_enabled
                     and (max_tool_calls is None or visible_tool_call_total < max_tool_calls)
                 )
