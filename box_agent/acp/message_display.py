@@ -35,6 +35,7 @@ class MessageDisplay:
         self.last_text = ""
         self.answer_ids: list[str] = []
         self.answer_parts: list[str] = []
+        self.previous_answer_ids: list[str] = []
         self.final_ids: list[str] = []
         self.final_content = ""
 
@@ -66,6 +67,12 @@ class MessageDisplay:
             self.text_parts = []
             return {"version": 1, "messageId": identifier, "outputId": output_id}
         if isinstance(event, InjectedMessageEvent):
+            # Capture the answer once even when several supplements arrive together.
+            # Later tool calls may replace the candidate, but not the earlier answer.
+            if event.after_answer and event.status == "injected":
+                self.previous_answer_ids.extend(self.answer_ids)
+                self.answer_ids = []
+                self.answer_parts = []
             # Text continuation completes a truncated answer. Task continuation,
             # recovery and user steering produce a new answer instead.
             # Reuse the logical message ID for truncation: a continuation may
@@ -90,6 +97,8 @@ class MessageDisplay:
             elif self.last_text == event.final_content and self.last_text.strip():
                 self.final_ids = self.answer_ids.copy()
                 self.final_content = "".join(self.answer_parts)
+            if self.final_ids:
+                self.final_ids = [*self.previous_answer_ids, *self.final_ids]
         return None
 
     def receipt(self, *, completed: bool, duration_ms: int) -> dict:

@@ -1578,6 +1578,7 @@ async def _run_agent_loop_impl(
 
     # Explicitly bounded runs get one extra iteration for their final answer.
     steps = step_counter() if max_steps is None else range(max_steps + 1)
+    after_answer = False
     for step in steps:
         step_budget_exhausted = step == max_steps
         has_next_step = max_steps is None or step + 1 < max_steps
@@ -1610,12 +1611,13 @@ async def _run_agent_loop_impl(
                             checkpoint_messages(step)
                     injection, injected_event = await inject_queue.aapply_next(
                         messages, commit=commit_injection, cancelled=cancelled, session_log=session_log,
+                        after_answer=after_answer,
                     )
                 else:
                     injection = parse_queued_injection(inject_queue.get_nowait())
                     if injection is None:
                         continue
-                    injected_event = injection.apply(messages)
+                    injected_event = injection.apply(messages, after_answer=after_answer)
                 if (injection.kind is InjectionKind.USER_SUPPLEMENT and injected_event.status == "injected"
                         and injected_event.local_reply is None):
                     browser_intent_policy.include_user_supplement(injection.content)
@@ -1632,6 +1634,7 @@ async def _run_agent_loop_impl(
                         turn_id=turn_id, step=step + 1,
                     )
                 yield injected_event
+        after_answer = False
 
         if tool_run_context.background_artifacts:
             if not receipt_tool_exposed:
@@ -3375,7 +3378,11 @@ async def _run_agent_loop_impl(
                     return
                 async for event in apply_local_replies(step):
                     yield event
+            # Both queue checks can resume the loop after this answer. Only the
+            # next batch of user supplements should see it as already delivered.
+            answered = response.finish_reason in ("stop", "end_turn") and bool(response.content.strip())
             if cancelled() or _has_queued_injections() or _has_pending_turn_jobs():
+                after_answer = answered
                 elapsed = perf_counter() - step_start
                 total = perf_counter() - run_start
                 if hook_mgr.hooks:
@@ -3484,6 +3491,7 @@ async def _run_agent_loop_impl(
             async for event in apply_local_replies(step):
                 yield event
             if cancelled() or _has_queued_injections() or _has_pending_turn_jobs():
+                after_answer = answered
                 continue
             if completion_issues:
                 message = "Completion blocked: " + "\n".join(

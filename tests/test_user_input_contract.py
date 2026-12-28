@@ -5,6 +5,7 @@ import pytest
 
 from box_agent.api import UserInput
 from box_agent.agent import Agent
+from box_agent.input_context import project_user_message
 from box_agent.input_preparation import prepare_user_input
 from box_agent.input_resources import verify_input_versions
 from box_agent.session_log import SessionLog
@@ -294,7 +295,7 @@ async def test_refused_and_allowed_injections_keep_order_without_extra_model_cal
 async def test_input_policy_preserves_allowed_injections(tmp_path, injection_connection, case):
     import asyncio
 
-    host, llm, client, _ = injection_connection
+    host, llm, client, updates = injection_connection
     await client.send_request("initialize", {"protocolVersion": 1, "clientCapabilities": {},
         **({"_meta": {"input_policy": INPUT_POLICY}} if case != "no_policy" else {})})
     session = await client.send_request("session/new", {"cwd": str(tmp_path), "mcpServers": [],
@@ -310,12 +311,23 @@ async def test_input_policy_preserves_allowed_injections(tmp_path, injection_con
             "text": raw, "injectionId": "allowed-supplement", "_meta": meta})
         assert receipt["status"] == "pending"
         llm.release.set()
-        await asyncio.wait_for(running, 10)
+        response = await asyncio.wait_for(running, 10)
         assert len(llm.requests) == 2 and raw in str(llm.requests[-1])
+        follow_up = next(m for m in llm.requests[-1] if m.role == "user" and raw in m.content)
+        assert "Mid-turn user message:" not in follow_up.content
+        answer_ids = [
+            item["update"]["_meta"]["messageDisplay"]["messageId"]
+            for item in updates
+            if item["update"].get("content", {}).get("text") == "generated-answer"
+        ]
+        assert len(set(answer_ids)) == 2
+        assert response["_meta"]["messageDisplay"]["finalMessageIds"] == answer_ids
         messages = host._sessions[session["sessionId"]].agent.session_log.replay().messages
         supplement = next(message for message in messages if message.input_facts and
                           message.input_facts["id"] == "allowed-supplement")
         assert "local_reply" not in supplement.input_facts["policy"]
+        assert supplement.content == raw
+        assert project_user_message(supplement).content == follow_up.content
     finally:
         llm.release.set()
         if not running.done():

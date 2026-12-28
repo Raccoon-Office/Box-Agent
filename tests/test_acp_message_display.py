@@ -3,7 +3,7 @@
 import pytest
 
 from box_agent.acp.message_display import MessageDisplay
-from box_agent.events import ContentEvent, DoneEvent, LLMOutputEvent, StopReason
+from box_agent.events import ContentEvent, DoneEvent, InjectedMessageEvent, LLMOutputEvent, StopReason
 from box_agent.injections import InjectionKind, MessageInjection
 
 
@@ -71,6 +71,7 @@ def test_new_task_or_recovery_cancels_pending_text_continuation(kind):
     second = display.observe(LLMOutputEvent(step=2, content="Replacement"))
     assert first["messageId"] != second["messageId"]
     display.observe(DoneEvent(stop_reason=StopReason.END_TURN, final_content="Replacement"))
+    assert display.receipt(completed=True, duration_ms=1)["finalMessageIds"] == [second["messageId"]]
     assert display.final_content == "Replacement"
 
 
@@ -93,3 +94,56 @@ def test_tool_preamble_is_distinct_from_snapshot_only_final_answer():
     display.observe(DoneEvent(stop_reason=StopReason.END_TURN, final_content="Answer"))
     assert display.receipt(completed=True, duration_ms=1)["finalMessageIds"] == [final["messageId"]]
     assert display.final_content == "Answer"
+
+
+def test_user_supplements_retain_completed_answers_once_across_later_tools():
+    display = MessageDisplay()
+    first = display.observe(ContentEvent(content="First", _streaming=True))
+    display.observe(LLMOutputEvent(step=1, content="First"))
+    supplement = MessageInjection(InjectionKind.USER_SUPPLEMENT, "Next question").apply([], after_answer=True)
+    display.observe(supplement)
+    display.observe(supplement)
+    display.observe(LLMOutputEvent(step=2, content="Checking", tool_calls=[{"name": "search"}]))
+    second = display.observe(LLMOutputEvent(step=3, content="Second", finish_reason="end_turn"))
+    display.observe(supplement)
+    last = display.observe(ContentEvent(content="Last", _streaming=True))
+    assert display.receipt(completed=True, duration_ms=1)["finalMessageIds"] == []
+    display.observe(DoneEvent(stop_reason=StopReason.END_TURN, final_content="Last"))
+    assert display.receipt(completed=True, duration_ms=1)["finalMessageIds"] == [
+        first["messageId"], second["messageId"], last["messageId"],
+    ]
+    assert display.final_content == "Last"
+    assert display.receipt(completed=False, duration_ms=1)["finalMessageIds"] == []
+    display.begin_run()
+    fresh = display.observe(LLMOutputEvent(step=1, content="Fresh"))
+    display.observe(DoneEvent(stop_reason=StopReason.END_TURN, final_content="Fresh"))
+    assert display.receipt(completed=True, duration_ms=1)["finalMessageIds"] == [fresh["messageId"]]
+
+
+@pytest.mark.parametrize("output", [
+    LLMOutputEvent(step=1, content="Searching", tool_calls=[{"name": "search"}]),
+    LLMOutputEvent(step=1, content="Partial", finish_reason="length"),
+    LLMOutputEvent(step=1, content="   "),
+])
+def test_supplement_before_a_complete_answer_keeps_only_the_last_answer(output):
+    display = MessageDisplay()
+    display.observe(output)
+    display.observe(MessageInjection(InjectionKind.USER_SUPPLEMENT, "More").apply([]))
+    last = display.observe(LLMOutputEvent(step=2, content="Combined"))
+    display.observe(DoneEvent(stop_reason=StopReason.END_TURN, final_content="Combined"))
+    assert display.receipt(completed=True, duration_ms=1)["finalMessageIds"] == [last["messageId"]]
+
+
+@pytest.mark.parametrize("injection", [
+    InjectedMessageEvent(content="More", kind=InjectionKind.USER_SUPPLEMENT.value,
+                         status="cancelled", after_answer=True),
+    InjectedMessageEvent(content="More", kind=InjectionKind.USER_SUPPLEMENT.value, local_reply="Refused"),
+    MessageInjection(InjectionKind.RUNTIME_STATE, "Update").apply([]),
+])
+def test_internal_or_unapplied_input_does_not_promote_an_answer(injection):
+    display = MessageDisplay()
+    display.observe(LLMOutputEvent(step=1, content="Draft"))
+    display.observe(injection)
+    last = display.observe(LLMOutputEvent(step=2, content="Last"))
+    display.observe(DoneEvent(stop_reason=StopReason.END_TURN, final_content="Last"))
+    assert display.receipt(completed=True, duration_ms=1)["finalMessageIds"] == [last["messageId"]]

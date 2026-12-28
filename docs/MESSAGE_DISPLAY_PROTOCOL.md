@@ -22,6 +22,13 @@ Budget and no-progress advice preserve a pending explicit text continuation;
 these runtime nudges do not guarantee that the model will rewrite the full answer.
 A model-call `finish_reason=stop` alone never establishes finality.
 
+When the loop consumes a user follow-up after a nonblank, tool-free answer
+ending in `stop` or `end_turn`, the follow-up is sent as an ordinary user
+message. On successful completion, `finalMessageIds` lists earlier completed
+answers in order, followed by the last answer. Several follow-ups queued at
+the same boundary retain that answer only once. Input consumed during tool
+work still steers the unfinished task and does not promote tool commentary.
+
 Failures, cancellations, waiting and exhausted budgets have no final IDs. Missing,
 unknown-version or incomplete metadata must not hide partial answers. Legacy
 histories keep their existing display rules. The host may persist this metadata

@@ -361,6 +361,8 @@ class InjectedMessageEvent:
     kind: str | None = None
     status: str = "injected"
     local_reply: str | None = field(default=None, repr=False, compare=False)
+    # True only for follow-ups consumed after a complete, tool-free answer.
+    after_answer: bool = False
 
 
 # ── Memory promotion proposal ───────────────────────────────────

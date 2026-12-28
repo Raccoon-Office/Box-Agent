@@ -9,6 +9,7 @@ from box_agent.events import (
     ContentEvent,
     DoneEvent,
     InjectedMessageEvent,
+    LLMOutputEvent,
     StepEnd,
     StepStart,
     StopReason,
@@ -276,10 +277,29 @@ async def test_no_tool_calls_continues_with_injection():
     done = [e for e in events if isinstance(e, DoneEvent)]
     assert len(done) == 1
     assert done[0].final_content == "after injection"
+    follow_up = next(m.content for m in msgs if "follow-up question" in (m.content or ""))
+    assert follow_up == "follow-up question"
 
     # Should have had 2 steps (first ended with continue, second is final)
     steps = [e for e in events if isinstance(e, StepStart)]
     assert len(steps) == 2
+
+
+@pytest.mark.asyncio
+async def test_supplements_queued_after_stop_request_only_new_content():
+    queue = asyncio.Queue()
+    msgs = _msgs()
+    llm = MockLLM([
+        LLMResponse(content="First answer", finish_reason="stop"),
+        LLMResponse(content="Follow-up answers", finish_reason="stop"),
+    ])
+    async for event in run_agent_loop(llm=llm, messages=msgs, tools={}, max_steps=5, inject_queue=queue):
+        if isinstance(event, LLMOutputEvent) and event.step == 1:
+            await queue.put("Question two")
+            await queue.put("Question three")
+
+    supplements = [m.content for m in msgs if m.role == "user" and "Question " in m.content]
+    assert supplements == ["Question two", "Question three"]
 
 
 @pytest.mark.asyncio
@@ -388,3 +408,5 @@ async def test_inject_during_tool_execution():
     injected = [e for e in events if isinstance(e, InjectedMessageEvent)]
     assert len(injected) == 1
     assert injected[0].content == "injected during tool"
+    follow_up = next(m.content for m in msgs if "injected during tool" in (m.content or ""))
+    assert "then continue the original task" in follow_up
