@@ -1454,10 +1454,9 @@ def _carry_skill_demotions(messages: list[Message], cut: int, new_messages: list
             if not isinstance(name, str):
                 continue
             tier = entry.get("tier")
-            if type(tier) is int and (tier == 1 or (tier in (2, 3) and not entry.get("has_body", entry.get("spans")))):
-                carried[name] = {**entry, "has_body": False, "omitted": True, "spans": ()}
-            else:
-                carried.pop(name, None)
+            # A body removed by fallback was not demoted; keep Tier 1 metadata so restore still checks policy.
+            carried_tier = 1 if entry.get("has_body", entry.get("spans")) else tier
+            carried[name] = {**entry, "tier": carried_tier, "has_body": False, "omitted": True, "spans": ()}
     if carried and len(new_messages) > 1 and new_messages[1].compaction_node == "fallback_head":
         new_messages[1] = new_messages[1].model_copy(update={"skill_compaction_ranges": tuple(carried.values())})
 

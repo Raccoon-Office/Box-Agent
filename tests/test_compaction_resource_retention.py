@@ -1398,6 +1398,91 @@ async def test_fallback_rechecks_restore_policy_before_and_after_reopen(tmp_path
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("provider_error", [False, True])
+@pytest.mark.parametrize("policy", ["blocked", "scope", "filter", "exception"])
+@pytest.mark.parametrize("control_tier", [2, 3])
+@pytest.mark.parametrize("with_reader", [False, True])
+async def test_fallback_rechecks_tier2_body_after_reopen(tmp_path, provider_error, policy, control_tier, with_reader):
+    from contextlib import closing
+    from box_agent.context_input import DefaultContextEngine
+    from box_agent.session_log import SessionLog
+    from box_agent.tools.engine.preparation import prepare_tools
+    from box_agent.tools.skill_tool import GetSkillTool
+
+    runtime, context, history = skill_context(tmp_path)
+    root = tmp_path / "sessions"
+    with closing(SessionLog.create(root, session_id="tier2", cwd=tmp_path)) as log:
+        runtime.session_log = log
+        runtime.select(["slides", "analysis"])
+        original = context.prepare_request(history, budget_chars=50000).messages
+        body = runtime.state.reads["analysis"].prompt
+        original.append(Message(role="user", content="Continue"))
+        log.append_unlogged_messages(original[1:], turn=1, step=1)
+        runtime.begin_turn()
+        runtime.select([])
+        summary = await DefaultCompactEngine().compact_if_needed(CompactionInput(
+            history=tuple(original), token_limit=42000, force=True, llm=_SummaryProvider(), session_log=log,
+            compacted_history_projector=lambda messages: context.compact_history(
+                original, messages, max_skill_bodies=1,
+                active_skills=frozenset({"analysis"}) if control_tier == 3 else None,
+            ),
+        ))
+        assert summary.mode == "summary"
+        attachment, = [m for m in summary.messages if m.name == "invoked_skills"]
+        entries = {e["name"]: e for e in attachment.skill_compaction_ranges}
+        assert entries["analysis"]["tier"] == 2 and entries["analysis"]["has_body"]
+        assert entries["slides"]["tier"] == control_tier and not entries["slides"]["has_body"]
+        for name, entry in entries.items():
+            record = runtime.state.reads[name]
+            assert all(entry[key] == getattr(record, key) for key in ("revision", "source", "path", "order"))
+        assert "ANALYSIS_BODY" in attachment.content and "SLIDES_BODY" not in attachment.content
+        log.commit_compaction(summary.plan, turn=1, step=1)
+        messages = [history[0], *log.replay().messages, Message(role="user", content="Continue again")]
+        log.append_unlogged_messages(messages[1:], turn=2, step=1)
+        fallback = await _local_fallback(messages, log, provider_error)
+        assert fallback.mode == "fallback" and fallback.summary_calls > 0
+        log.commit_compaction(fallback.plan, turn=2, step=1)
+
+    def access(skill):
+        if policy == "exception":
+            raise RuntimeError("filter unavailable")
+        return policy != "filter"
+
+    with closing(SessionLog.open(root, session_id="tier2", cwd=tmp_path)) as log:
+        saved = log.replay()
+        restored = SkillRuntime(runtime.loader, session_log=log, append_only_context=True)
+        restored.restore_records(saved.skills)
+        restored.begin_turn()
+        assert set(restored.restoring_names) == {"analysis", "slides"}
+        engine = DefaultContextEngine()
+        engine.configure_run(skill_engine=restored, session_store=log)
+        denied = GetSkillTool(runtime.loader, blocked_skill_names={"analysis"} if policy == "blocked" else set(),
+                              allowed_skill_names=frozenset({"slides"}) if policy == "scope" else None,
+                              skill_access_filter=access)
+        readers = [GetSkillTool(runtime.loader)] if with_reader else []
+        for copies, tools in ((0, prepare_tools([denied])), (1, prepare_tools(readers))):
+            engine.bind_skill_reader(tools.targets)
+            request = engine.prepare_request([history[0], *saved.messages], prepared_tools=tools, token_limit=42000)
+            assert not request.blocked_reason
+            text = "".join(m.content for m in request.messages)
+            assert text.count(body) == text.count("ANALYSIS_BODY") == copies
+            assert "SLIDES_BODY" not in text
+            request.on_committed()
+            assert restored._restore_pending == restored.restoring_names == ("analysis",)
+            request.on_response()
+            restored.begin_turn()
+            assert restored._restore_pending == restored.restoring_names == (() if copies else ("analysis",))
+
+        head = saved.messages[0]
+        assert head.compaction_node == "fallback_head"
+        assert {e["name"]: e for e in head.skill_compaction_ranges} == {
+            name: {**entry, "tier": 1 if name == "analysis" else control_tier,
+                   "has_body": False, "omitted": True, "spans": []}
+            for name, entry in entries.items()
+        }
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("omitted", [False, True])
 @pytest.mark.parametrize("provider_error", [False, True])
 async def test_session_keeps_demoted_skills_after_repeated_fallback(tmp_path, omitted, provider_error):
@@ -1642,6 +1727,8 @@ async def test_fallback_only_carries_latest_runtime_demotions_without_model_text
         Message(role="user", source="runtime", name="invoked_skills", content="Skills", compaction_node="appended",
                 skill_compaction_ranges=(latest, {**old, "name": "active", "tier": 1},
                                          {**old, "name": "body", "has_body": True, "tier": 2},
+                                         {"name": "legacy_body", "spans": [(0, 1)]},
+                                         {"name": "legacy_locator", "spans": []},
                                          {**old, "name": "invalid", "tier": 2.0})),
         Message(role="user", content="Continue"),
     ]
@@ -1651,6 +1738,10 @@ async def test_fallback_only_carries_latest_runtime_demotions_without_model_text
     assert result.plan.head.skill_compaction_ranges == (
         {**latest, "omitted": True, "spans": ()},
         {**old, "name": "active", "tier": 1, "omitted": True, "spans": ()},
+        {**old, "name": "body", "tier": 1, "omitted": True, "spans": ()},
+        {**old, "name": "legacy_body", "tier": 1, "omitted": True, "spans": ()},
+        {**old, "name": "legacy_locator", "tier": None, "omitted": True, "spans": ()},
+        {**old, "name": "invalid", "tier": 2.0, "omitted": True, "spans": ()},
     )
     assert [m.model_content() for m in result.messages] == [m.model_content() for m in baseline.messages]
     assert result.estimated_after == baseline.estimated_after
