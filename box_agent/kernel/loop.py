@@ -2500,7 +2500,8 @@ async def _run_agent_loop_impl(
                             message=str(error_details["message"]), is_fatal=True, exception=exc,
                             error_code=error_code, error_category="content_filter", error_details=error_details,
                         )) from exc
-                    partial = text_content or (exc.partial_text if isinstance(exc, StreamInterrupted) else "")
+                    # text_content is only finalized after a clean stream exit.
+                    partial = "".join(text_parts) or (exc.partial_text if isinstance(exc, StreamInterrupted) else "")
                     if partial.strip():
                         await commit_model_response(Message(role="assistant", content=partial))
                         reason = StopReason.INTERRUPTED if isinstance(exc, StreamInterrupted) else StopReason.ERROR
