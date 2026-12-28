@@ -206,6 +206,15 @@ async def test_invalid_extraction_requests_create_no_files(mail, kwargs):
     assert not (mail.parent / 'x.csv').exists()
 
 
+async def test_attachment_extra_argument_does_not_suggest_read_file_pagination(mail):
+    result = await ExtractEmailAttachmentTool(workspace_dir=str(mail.parent)).invoke({
+        'path': str(mail), 'attachment_index': 1, 'output_path': 'x.csv', 'extra': True,
+    })
+    assert result.raw_output['code'] == 'INVALID_TOOL_ARGUMENTS'
+    assert 'offset' not in result.error and 'limit' not in result.error
+    assert not (mail.parent / 'x.csv').exists()
+
+
 def test_rejects_excessive_mime_structure(monkeypatch):
     monkeypatch.setattr(email_parser, 'MAX_EMAIL_PARTS', 2)
     message = EmailMessage()
