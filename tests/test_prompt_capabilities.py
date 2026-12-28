@@ -15,15 +15,17 @@ from box_agent.tools.setup import build_image_generation_prompt
 def test_todo_guidance_follows_tool_availability(plan):
     tools = {"plan_write"} if plan else set()
     without = resolve_capability_placeholders("{PLANNING_TOOLS}", tools)
-    assert "todo_write" not in without and "补建" not in without
+    assert without == ""
 
     prompt = resolve_capability_placeholders("{PLANNING_TOOLS}", tools | {"todo_write"})
     assert "plan_write" not in prompt and "plan_read" not in prompt
     assert prompt.count("主动使用 `todo_write` 跟踪进度") == 1
-    assert "3 个及以上独立步骤的任务、用户提出的多项任务或明确的清单要求" in prompt
-    assert "执行中发现任务复杂时及时补建" in prompt
+    assert "多个独立交付目标、复杂长流程或用户明确要求进度清单" in prompt
+    assert "单一交付物的模板选择、内容生成、必要校验和发布视为一个完整任务，通常无需创建待办" in prompt
+    assert "创建待办时提供 `task` 和 `status`，省略 `id`" in prompt
+    assert "更新时使用工具返回的 `id`" in prompt
     assert "开始一项工作前标记进行中，完成后立即更新，不要在最后集中补记" in prompt
-    assert "最终回复前核对清单与实际进度是否一致" in prompt
+    assert "最终回复前核对已有清单与实际进度是否一致" in prompt
     assert "Todo 只记录进度" in prompt
 
 
