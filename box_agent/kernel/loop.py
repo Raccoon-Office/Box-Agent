@@ -1000,7 +1000,7 @@ async def _run_agent_loop_impl(
     model_receipts: dict[str, dict[str, int]] = {}
 
     async def incomplete_child_handoff(
-        text: str, reason: StopReason, error: str,
+        text: str, reason: StopReason, error: str, *, details: dict[str, Any] | None = None,
     ) -> tuple[ErrorEvent, DoneEvent]:
         # A child returns one final answer, so continuing in a new step would
         # replace these findings with only the tail of the response.
@@ -1008,7 +1008,10 @@ async def _run_agent_loop_impl(
             await hook_mgr.fire_error(message=error, is_fatal=True, exception=None)
             await hook_mgr.fire_done(stop_reason=reason, final_content=text)
         return (
-            ErrorEvent(message=error, is_fatal=True, error_code="INCOMPLETE_CHILD_HANDOFF"),
+            ErrorEvent(
+                message=error, is_fatal=True, error_code="INCOMPLETE_CHILD_HANDOFF",
+                error_category=details.get("category") if details else None, error_details=details,
+            ),
             DoneEvent(stop_reason=reason, final_content=text),
         )
 
@@ -2426,6 +2429,24 @@ async def _run_agent_loop_impl(
                 error_code = error_details.get("code")
                 if isinstance(exc, StreamInterrupted):
                     generated_output |= bool(exc.partial_text or exc.partial_thinking)
+                if child_handoff:
+                    if cancelled():
+                        yield await cancellation_done_event()
+                        return
+                    if error_details["category"] == "content_filter":
+                        raise _ProviderFailure(ErrorEvent(
+                            message=str(error_details["message"]), is_fatal=True, exception=exc,
+                            error_code=error_code, error_category="content_filter", error_details=error_details,
+                        )) from exc
+                    partial = text_content or (exc.partial_text if isinstance(exc, StreamInterrupted) else "")
+                    if partial.strip():
+                        await commit_model_response(Message(role="assistant", content=partial))
+                        reason = StopReason.INTERRUPTED if isinstance(exc, StreamInterrupted) else StopReason.ERROR
+                        for event in await incomplete_child_handoff(
+                            partial, reason, str(error_details["message"]), details=error_details,
+                        ):
+                            yield event
+                        return
                 if error_details["category"] == "image_count_limit":
                     error_code = "IMAGE_COUNT_LIMIT_EXCEEDED"
                     if cancelled():
@@ -2527,7 +2548,7 @@ async def _run_agent_loop_impl(
                         ))
                     error_details["reactiveCompactionAttempts"] = reactive_compaction_attempts
                 elif isinstance(exc, StreamInterrupted):
-                    partial_text = (text_content if child_handoff else "") or exc.partial_text or ""
+                    partial_text = exc.partial_text or ""
                     partial_thinking = exc.partial_thinking or ""
                     if partial_text or partial_thinking:
                         await commit_model_response(
@@ -2548,12 +2569,6 @@ async def _run_agent_loop_impl(
                             stop_reason=StopReason.CANCELLED,
                             final_content="Task cancelled by user.",
                         )
-                        return
-                    if child_handoff and partial_text.strip() and error_details["category"] != "content_filter":
-                        for event in await incomplete_child_handoff(
-                            partial_text, StopReason.INTERRUPTED, "Child handoff stream interrupted.",
-                        ):
-                            yield event
                         return
                     recovery_text = stream_recovery.request(step=step, max_steps=max_steps)
                     if recovery_text is not None:
@@ -2669,7 +2684,7 @@ async def _run_agent_loop_impl(
         # turn without admitting it (vs the honest "length" path below).
         # Logged unconditionally — independent of the continuation feature —
         # so the frequency is visible in box-agent-stderr.log for triage.
-        if (
+        suspected_truncation = bool(
             not response.tool_calls
             and response.finish_reason in (None, "stop", "end_turn")
             and response.content
@@ -2678,7 +2693,8 @@ async def _run_agent_loop_impl(
                 response.usage.completion_tokens if response.usage else None,
             )
             and looks_like_truncated_output(response.content)
-        ):
+        )
+        if suspected_truncation:
             # Mask the diagnostic copy before slicing can separate a credential
             # from its label. Continuation and history use the original content.
             _tail = redact_diagnostic_text(response.content).rstrip()[-40:]
@@ -2700,7 +2716,16 @@ async def _run_agent_loop_impl(
         invalid_tool_ids = not valid_tool_call_ids(response.tool_calls or ())
         receipt_response = None
         model_receipts = {}
-        if (not invalid_tool_ids
+        incomplete_handoff = (
+            child_handoff
+            and not (response.tool_calls or response.truncated_tool_calls or response.oversized_tool_calls)
+            and (
+                response.finish_reason == "missing_finish"
+                or (truncation_continuation_enabled and suspected_truncation)
+                or (response.content.strip() and response.finish_reason not in {"stop", "end_turn", "stop_sequence"})
+            )
+        )
+        if (not invalid_tool_ids and not incomplete_handoff
                 and response.finish_reason not in {
                     "provider_stale", "missing_finish", "length", "max_tokens", "content_filter",
                 }
@@ -2733,7 +2758,7 @@ async def _run_agent_loop_impl(
                 local_reply_tokens=_local_message_tokens(assistant_msg, context_text_counter(llm)),
             )
 
-        if response.finish_reason == "content_filter":
+        if response.finish_reason == "content_filter" or (child_handoff and response.finish_reason == "refusal"):
             await commit_model_response(assistant_msg)
             msg = "模型输出触发内容安全拦截，本轮未完成。"
             if hook_mgr.hooks:
@@ -2761,16 +2786,16 @@ async def _run_agent_loop_impl(
             pending_transient_followup_blocks.clear()
             pending_transient_followup_tokens = 0
 
-        if (
-            child_handoff and (response.content.strip() or response.finish_reason == "missing_finish")
-            and response.finish_reason in {"length", "max_tokens", "missing_finish", "provider_stale"}
-            and not (response.tool_calls or response.truncated_tool_calls or response.oversized_tool_calls)
-        ):
+        if incomplete_handoff:
             await commit_model_response(assistant_msg)
             capped = response.finish_reason in {"length", "max_tokens"}
             reason = StopReason.MAX_TOKENS if capped else StopReason.INTERRUPTED
-            error = ("Child handoff reached the output limit." if capped
-                     else f"Child handoff stream interrupted ({response.finish_reason}).")
+            if capped:
+                error = "Child handoff reached the output limit."
+            elif suspected_truncation:
+                error = "Child handoff appears to end mid-sentence. Verify the partial answer."
+            else:
+                error = f"Child handoff stream interrupted ({response.finish_reason})."
             for event in await incomplete_child_handoff(response.content, reason, error):
                 yield event
             return
@@ -3262,13 +3287,7 @@ async def _run_agent_loop_impl(
                 truncation_continuation_enabled
                 and not child_handoff and not step_budget_exhausted
                 and truncation_continuations < max_truncation_continuations
-                and response.finish_reason in (None, "stop", "end_turn")
-                and response.content.strip()
-                and reply_is_substantial(
-                    len(response.content.strip()),
-                    response.usage.completion_tokens if response.usage else None,
-                )
-                and looks_like_truncated_output(response.content)
+                and suspected_truncation
             ):
                 truncation_continuations += 1
                 tail = response.content.rstrip()[-40:]

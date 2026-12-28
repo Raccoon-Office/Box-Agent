@@ -232,7 +232,9 @@ async def test_timed_handoff_uses_the_request_decision_in_result_and_log(tmp_pat
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("ending", ["timeout", "filtered", "eof", "provider_stale"])
+@pytest.mark.parametrize("ending", [
+    "timeout", "filtered", "eof", "provider_stale", "provider_error", "filter_error",
+])
 async def test_deadline_keeps_only_public_unfiltered_summary_text(tmp_path, ending):
     (tmp_path / "A.py").write_text("pass")
     remaining = 300
@@ -255,6 +257,10 @@ async def test_deadline_keeps_only_public_unfiltered_summary_text(tmp_path, endi
             yield StreamEvent(type="text", delta="Found a guard issue. ")
             yield StreamEvent(type="text", delta="Review pending.")
             streaming.set()
+            if ending == "filter_error":
+                raise RuntimeError("content_filter")
+            if ending == "provider_error":
+                raise RuntimeError("service overloaded")
             if ending == "filtered":
                 yield StreamEvent(type="finish", finish_reason="content_filter")
             elif ending == "provider_stale":
@@ -271,7 +277,7 @@ async def test_deadline_keeps_only_public_unfiltered_summary_text(tmp_path, endi
         if ending != "timeout":
             result = await asyncio.wait_for(task, 5)
             assert not result.success and not result.persistence_content
-            if ending in ("eof", "provider_stale"):
+            if ending in ("eof", "provider_stale", "provider_error"):
                 assert result.raw_output["code"] == "SUB_AGENT_WRAPUP"
                 assert result.raw_output["partial_answer"] == "Found a guard issue. Review pending."
                 assert "PRIVATE" not in result.error
@@ -283,7 +289,7 @@ async def test_deadline_keeps_only_public_unfiltered_summary_text(tmp_path, endi
         await asyncio.gather(task, return_exceptions=True)
     timeout = window.timeout_result(True)
     assert "PRIVATE" not in timeout.error
-    if ending == "filtered":
+    if ending in ("filtered", "filter_error"):
         assert "partial_answer" not in timeout.raw_output
     else:
         assert timeout.raw_output["partial_answer"] == "Found a guard issue. Review pending."
@@ -291,7 +297,8 @@ async def test_deadline_keeps_only_public_unfiltered_summary_text(tmp_path, endi
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("finish", [
-    "length", "max_tokens", "eof", "disconnect", "empty_disconnect", "provider_stale", "stall",
+    "length", "max_tokens", "eof", "disconnect", "empty_disconnect",
+    "provider_stale", "stall", "mid_sentence", "provider_error",
 ])
 async def test_parent_gets_visible_handoff_instead_of_just_the_continuation(tmp_path, finish, monkeypatch):
     from box_agent.retry import StreamInterrupted
@@ -301,6 +308,8 @@ async def test_parent_gets_visible_handoff_instead_of_just_the_continuation(tmp_
         monkeypatch.setenv("BOX_AGENT_PROVIDER_STALE_SECONDS", "0.2")
     finding = "B.py:17 missing a lock."
     text = finding + " details" * 400 + "C.py pending."
+    if finish == "mid_sentence":
+        text += " The remaining risk appears when the second writer"
 
     class InterruptedReview(Reviewer):
         async def generate_stream(self, *, max_output_tokens=None, **kwargs):
@@ -315,6 +324,11 @@ async def test_parent_gets_visible_handoff_instead_of_just_the_continuation(tmp_
                 return
             yield StreamEvent(type="thinking", delta="PRIVATE")
             yield StreamEvent(type="text", delta=text)
+            if finish == "provider_error":
+                raise RuntimeError("provider stream failed")
+            if finish == "mid_sentence":
+                yield StreamEvent(type="finish", finish_reason="stop")
+                return
             if finish == "stall":
                 await asyncio.sleep(1)
             if finish in ("disconnect", "empty_disconnect"):
@@ -357,7 +371,7 @@ async def test_parent_gets_visible_handoff_instead_of_just_the_continuation(tmp_
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("reason", [None, "stop", "content_filter"])
+@pytest.mark.parametrize("reason", [None, "stop", "mid_sentence", "content_filter"])
 async def test_wire_handoff_requires_an_upstream_finish_reason(tmp_path, reason):
     import httpx
 
@@ -365,6 +379,8 @@ async def test_wire_handoff_requires_an_upstream_finish_reason(tmp_path, reason)
 
     (tmp_path / "A.py").write_text("pass")
     answer = "B.py:17 needs a lock because " + "details " * 120 + "the writer"
+    if reason == "stop":
+        answer += " can race."
 
     def respond(params):
         first = len(calls) == 1
@@ -374,7 +390,8 @@ async def test_wire_handoff_requires_an_upstream_finish_reason(tmp_path, reason)
                 "index": 0, "id": "read", "type": "function",
                 "function": {"name": "read_file", "arguments": json.dumps({"path": "A.py"})},
             }]}
-        choice = {"index": 0, "finish_reason": "tool_calls" if first else reason, "delta": delta}
+        upstream = "stop" if reason == "mid_sentence" else reason
+        choice = {"index": 0, "finish_reason": "tool_calls" if first else upstream, "delta": delta}
         data = {"id": "response", "created": 1, "model": params["model"],
                 "object": "chat.completion.chunk", "choices": [choice]}
         end = "data: [DONE]\n\n" if choice["finish_reason"] else ""
@@ -399,7 +416,9 @@ async def test_wire_handoff_requires_an_upstream_finish_reason(tmp_path, reason)
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("reason, budget", [(None, 1), ("end_turn", 1), ("max_tokens", 1), (None, 5)])
+@pytest.mark.parametrize("reason, budget", [
+    (None, 1), ("end_turn", 1), ("max_tokens", 1), (None, 5), ("refusal", 1), ("error", 1),
+])
 async def test_anthropic_handoff_uses_actual_stream_termination(tmp_path, reason, budget):
     import anthropic
     import httpx
@@ -427,7 +446,9 @@ async def test_anthropic_handoff_uses_actual_stream_termination(tmp_path, reason
             {"type": "content_block_delta", "index": 0, "delta": delta},
             {"type": "content_block_stop", "index": 0},
         ]
-        if first or reason:
+        if not first and reason == "error":
+            frames.append({"type": "error", "error": {"type": "overloaded_error", "message": "Overloaded"}})
+        elif first or reason:
             frames += [
                 {"type": "message_delta", "delta": {"stop_reason": "tool_use" if first else reason,
                                                     "stop_sequence": None}, "usage": {"output_tokens": 10}},
@@ -459,7 +480,12 @@ async def test_anthropic_handoff_uses_actual_stream_termination(tmp_path, reason
     assert not calls[-1].get("tools") and calls[-1]["max_tokens"] == 32_768
     if reason == "end_turn":
         assert result.success and result.content == answer
+    elif reason == "refusal":
+        assert not result.success and not result.persistence_content
+        assert answer not in str(result.raw_output) and answer not in result.error
     else:
+        if reason == "error":
+            assert result.raw_output["error_category"]
         assert not result.success and result.raw_output["code"] == "SUB_AGENT_WRAPUP"
         assert result.raw_output["partial_answer"] == answer
 

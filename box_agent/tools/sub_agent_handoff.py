@@ -33,6 +33,9 @@ class SubAgentHandoff:
             if digest or path not in self.artifacts:
                 self.artifacts[path] = digest
 
+    def discard_stream_preview(self) -> None:
+        self._stream_preview = ""
+
     def note_partial_answer(self, content: str) -> None:
         if content.strip():
             self.partial_answer = content.strip()[:_PARTIAL_ANSWER_CHARS]
@@ -48,7 +51,7 @@ class SubAgentHandoff:
             ):
                 self._stream_preview = event.content[:_PARTIAL_ANSWER_CHARS]
             else:
-                self._stream_preview = ""
+                self.discard_stream_preview()
             # Never promote private reasoning, tool arguments, or raw tool output.
             if event.tool_calls and event.finish_reason in ("tool", "tool_use", "tool_calls", "stop"):
                 for line in event.content.splitlines():

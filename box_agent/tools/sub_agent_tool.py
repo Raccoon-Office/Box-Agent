@@ -565,6 +565,8 @@ class SubAgentTool(EventEmittingTool):
                     self._accumulate_usage(usage, self._usage_payload(event.usage))
                 elif isinstance(event, ErrorEvent) and event.is_fatal:
                     fatal_error = event
+                    if handoff is not None and event.error_category == "content_filter":
+                        handoff.discard_stream_preview()
 
                 if isinstance(event, DoneEvent):
                     final_content = event.final_content
