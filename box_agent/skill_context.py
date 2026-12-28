@@ -805,7 +805,7 @@ class SkillReferenceContext:
                     or previous.source != skill.source or previous.path != str(skill.skill_path or "")):
                 diagnostics.append(f"Skill '{name}' changed. Read its current revision before using it; previous text is historical.")
             elif (name not in self.runtime.selected_names and name not in self.runtime.restoring_names
-                  and not has_compacted_skill_reference(messages, skill)
+                  and not has_compacted_skill_reference(messages, skill, include_omitted=True)
                   and not _skill_in_effective_system(projected, skill, suffixes)
                   and not visible_ranges(messages, name=name, revision=previous.revision,
                                          lines=previous.prompt.splitlines(keepends=True),

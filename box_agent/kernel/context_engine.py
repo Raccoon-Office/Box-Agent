@@ -1412,7 +1412,7 @@ def _omission_notice(ranges: list[tuple[int, int]], path: PurePath | None) -> Me
 _FALLBACK_HEAD_TEXT = "Earlier conversation context was omitted."
 
 
-def _delivered_skill_name(message: Message) -> str | None:
+def _delivered_skill_reference(message: Message) -> dict[str, Any] | None:
     """Recognize a framework Skill reference without loading the Skill runtime."""
     tool = message.role == "tool" and message.name in ("get_skill", "skill_view") and bool(message.tool_call_id)
     runtime = message.role == "user" and message.source == "runtime"
@@ -1431,16 +1431,20 @@ def _delivered_skill_name(message: Message) -> str | None:
             or not isinstance(header.get("name"), str)
             or (runtime and header.get("kind") != "runtime_skill_instructions")):
         return None
-    return header["name"]
+    return {"name": header["name"], "revision": header["revision"],
+            "source": str(header.get("source", "")), "path": str(header.get("path", ""))}
 
 
 def _carry_skill_demotions(messages: list[Message], cut: int, new_messages: list[Message]) -> None:
-    """Preserve prior demotions across a local cut without adding model-visible locators."""
-    demoted = {}
+    """Preserve replay authorization and demotions without adding model-visible locators."""
+    carried = {}
     for index, message in enumerate(messages):
-        # A later delivery supersedes a demotion on either side of the cut.
-        if demoted and (name := _delivered_skill_name(message)) is not None:
-            demoted.pop(name, None)
+        # A later delivery supersedes a demotion. A cut delivery still needs a policy check on restore.
+        if (ref := _delivered_skill_reference(message)) is not None:
+            if index < cut:
+                carried[ref["name"]] = {**ref, "tier": 1, "has_body": False, "omitted": True, "spans": ()}
+            else:
+                carried.pop(ref["name"], None)
         if index >= cut or not (message.role == "user" and message.source == "runtime" and (
             message.compaction_node in ("summary_head", "fallback_head") or message.name == "invoked_skills"
         )):
@@ -1449,13 +1453,13 @@ def _carry_skill_demotions(messages: list[Message], cut: int, new_messages: list
             name = entry.get("name")
             if not isinstance(name, str):
                 continue
-            if (not entry.get("has_body", entry.get("spans"))
-                    and type(entry.get("tier")) is int and entry["tier"] in (2, 3)):
-                demoted[name] = {**entry, "has_body": False, "omitted": True, "spans": ()}
+            tier = entry.get("tier")
+            if type(tier) is int and (tier == 1 or (tier in (2, 3) and not entry.get("has_body", entry.get("spans")))):
+                carried[name] = {**entry, "has_body": False, "omitted": True, "spans": ()}
             else:
-                demoted.pop(name, None)
-    if demoted and len(new_messages) > 1 and new_messages[1].compaction_node == "fallback_head":
-        new_messages[1] = new_messages[1].model_copy(update={"skill_compaction_ranges": tuple(demoted.values())})
+                carried.pop(name, None)
+    if carried and len(new_messages) > 1 and new_messages[1].compaction_node == "fallback_head":
+        new_messages[1] = new_messages[1].model_copy(update={"skill_compaction_ranges": tuple(carried.values())})
 
 
 def _fallback_head(

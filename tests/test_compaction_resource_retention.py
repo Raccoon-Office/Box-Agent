@@ -1277,16 +1277,134 @@ def test_session_keeps_over_budget_locators_demoted(tmp_path, tier, policy):
                 assert "".join(m.content for m in selected.messages).count(body) == 1
 
 
+def test_omitted_skill_stays_out_of_status_until_reselected(tmp_path):
+    runtime, context, history = skill_context(tmp_path)
+    read(context, history, "analysis")
+    runtime.begin_turn()
+    head = Message(role="user", source="runtime", content="Summary", compaction_node="summary_head")
+    compacted = context.compact_history(history, [history[0], head, history[1]], target=100, active_skills=frozenset())
+    entry, = compacted[1].skill_compaction_ranges
+    assert entry["tier"] == 3 and entry["omitted"]
+
+    def request_text(messages):
+        request = context.prepare_request(messages, budget_chars=50000,
+                                          can_replay=lambda skill: runtime.allows_replay(None, skill.name))
+        assert not request.blocked_reason
+        return "".join(m.content for m in request.messages)
+
+    text = request_text(compacted)
+    assert "analysis" not in text and "Skill Root Directory" not in text and "is outside the current input" not in text
+    missing = request_text(history[:2])
+    assert "Previously read Skill 'analysis'" in missing and "is outside the current input" in missing
+    assert f"Skill Root Directory is `{tmp_path / 'skills' / 'analysis'}`" in missing and "Use get_skill" in missing
+    runtime.select(["analysis"])
+    assert request_text(compacted).count(runtime.state.reads["analysis"].prompt) == 1
+
+
+async def _local_fallback(messages, log, provider_error):
+    from box_agent.kernel.context_engine import recover_compaction
+    from tests.test_context_compaction_recovery import _Summary, _fallback
+
+    if not provider_error:
+        return await _fallback(messages, log=log)
+    inputs = CompactionInput(history=tuple(messages), token_limit=42000, force=True,
+                             llm=_Summary([RuntimeError("unavailable")]), session_log=log)
+    failed = await DefaultCompactEngine().compact_if_needed(inputs)
+    assert failed.mode == "error"
+    return await recover_compaction(inputs, failed)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("provider_error", [False, True])
+@pytest.mark.parametrize("source", ["summary_locator", "summary_body", "get_skill", "runtime"])
+@pytest.mark.parametrize("policy", ["blocked", "filter", "exception"])
+async def test_fallback_rechecks_restore_policy_before_and_after_reopen(tmp_path, provider_error, source, policy):
+    from contextlib import closing
+    from box_agent.context_input import DefaultContextEngine
+    from box_agent.schema import FunctionCall, ToolCall
+    from box_agent.session_log import SessionLog
+    from box_agent.tools.engine.preparation import prepare_tools
+    from box_agent.tools.skill_tool import GetSkillTool
+
+    def access(skill):
+        if policy == "exception":
+            raise RuntimeError("filter unavailable")
+        return policy != "filter"
+
+    runtime, context, history = skill_context(tmp_path)
+    denied = prepare_tools([GetSkillTool(runtime.loader, skill_access_filter=access,
+                                         blocked_skill_names={"analysis"} if policy == "blocked" else set())])
+    allowed = prepare_tools([GetSkillTool(runtime.loader)])
+
+    def check_restore(engine, current, messages):
+        assert "ANALYSIS_BODY" not in str(messages)
+        for tools, copies in ((denied, 0), (allowed, 1)):
+            engine.bind_skill_reader(tools.targets)
+            request = engine.prepare_request(messages, prepared_tools=tools, token_limit=42000)
+            assert not request.blocked_reason
+            text = "".join(m.content for m in request.messages)
+            assert text.count(body) == text.count("ANALYSIS_BODY") == copies
+            request.on_committed()
+            assert current._restore_pending == ("analysis",)
+            request.on_response()
+            assert current._restore_pending == (() if copies else ("analysis",))
+            current.begin_turn()
+
+    root = tmp_path / "sessions"
+    with closing(SessionLog.create(root, session_id="policy", cwd=tmp_path)) as log:
+        runtime.session_log = log
+        if source == "get_skill":
+            call = ToolCall(id="read-3", type="function",
+                            function=FunctionCall(name="get_skill", arguments={"skill_name": "analysis"}))
+            history.append(Message(role="assistant", content="", tool_calls=[call]))
+            read(context, history, "analysis")
+        else:
+            runtime.select(["analysis"])
+            history = context.prepare_request(history, budget_chars=50000).messages
+        body = runtime.state.reads["analysis"].prompt
+        history.append(Message(role="user", content="Continue"))
+        log.append_unlogged_messages(history[1:], turn=1, step=1)
+        runtime.restore_records(log.replay().skills)
+        runtime.begin_turn()
+        engine = DefaultContextEngine()
+        engine.configure_run(skill_engine=runtime, session_store=log)
+        if source.startswith("summary"):
+            with_body = source == "summary_body"
+            engine.bind_skill_reader((allowed if with_body else denied).targets)
+            summary = await DefaultCompactEngine().compact_if_needed(CompactionInput(
+                history=tuple(history), token_limit=42000, force=True, llm=_SummaryProvider(), session_log=log,
+                compacted_history_projector=lambda messages: engine.compact_history(history, messages, token_limit=42000),
+            ))
+            assert summary.mode == "summary"
+            entry, = [e for m in summary.messages for e in m.skill_compaction_ranges or ()]
+            assert entry["tier"] == 1 and entry["has_body"] is with_body
+            log.commit_compaction(summary.plan, turn=1, step=1)
+        engine.bind_skill_reader(denied.targets)
+        messages = [history[0], *log.replay().messages, Message(role="user", content="Continue again")]
+        log.append_unlogged_messages(messages[1:], turn=2, step=1)
+        fallback = await _local_fallback(messages, log, provider_error)
+        assert fallback.mode == "fallback" and fallback.summary_calls > 0
+        log.commit_compaction(fallback.plan, turn=2, step=1)
+        check_restore(engine, runtime, list(fallback.messages))
+
+    with closing(SessionLog.open(root, session_id="policy", cwd=tmp_path)) as log:
+        saved = log.replay()
+        restored = SkillRuntime(runtime.loader, session_log=log, append_only_context=True)
+        restored.restore_records(saved.skills)
+        restored.begin_turn()
+        engine = DefaultContextEngine()
+        engine.configure_run(skill_engine=restored, session_store=log)
+        check_restore(engine, restored, [history[0], *saved.messages])
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("omitted", [False, True])
 @pytest.mark.parametrize("provider_error", [False, True])
 async def test_session_keeps_demoted_skills_after_repeated_fallback(tmp_path, omitted, provider_error):
     from contextlib import closing
     from box_agent.context_input import DefaultContextEngine
-    from box_agent.kernel.context_engine import recover_compaction
     from box_agent.session_log import SessionLog
     from box_agent.tools.engine.preparation import prepare_tools
-    from tests.test_context_compaction_recovery import _Summary, _fallback
 
     runtime, context, history = skill_context(tmp_path)
     root = tmp_path / "sessions"
@@ -1320,15 +1438,7 @@ async def test_session_keeps_demoted_skills_after_repeated_fallback(tmp_path, om
         with closing(SessionLog.open(root, session_id="fallback", cwd=tmp_path)) as log:
             messages = [history[0], *log.replay().messages, Message(role="user", content="Continue")]
             log.append_unlogged_messages(messages[1:], turn=turn, step=1)
-            if not provider_error:
-                fallback = await _fallback(messages, log=log)
-            else:
-                # A provider error takes a different local recovery path from malformed summaries.
-                inputs = CompactionInput(history=tuple(messages), token_limit=42000, force=True,
-                                         llm=_Summary([RuntimeError("unavailable")]), session_log=log)
-                failed = await DefaultCompactEngine().compact_if_needed(inputs)
-                assert failed.mode == "error"
-                fallback = await recover_compaction(inputs, failed)
+            fallback = await _local_fallback(messages, log, provider_error)
             assert fallback.mode == "fallback" and fallback.summary_calls > 0
             log.commit_compaction(fallback.plan, turn=turn, step=1)
 
@@ -1349,8 +1459,9 @@ async def test_session_keeps_demoted_skills_after_repeated_fallback(tmp_path, om
             assert "ANALYSIS_BODY" not in text and text.count("SLIDES_BODY") == 1
             head = saved.messages[0]
             assert head.compaction_node == "fallback_head"
-            entry, = head.skill_compaction_ranges
-            assert entry == {**entries["analysis"], "omitted": True, "spans": []}
+            assert {e["name"]: e for e in head.skill_compaction_ranges} == {
+                name: {**entry, "has_body": False, "omitted": True, "spans": []} for name, entry in entries.items()
+            }
             if turn == 3:
                 restored.select(["analysis"])
                 selected = engine.prepare_request(messages, prepared_tools=tools, token_limit=42000)
@@ -1367,6 +1478,7 @@ async def test_reselected_skill_survives_fallback_and_reopen(tmp_path, append_on
     from box_agent.schema import FunctionCall, ToolCall
     from box_agent.session_log import SessionLog
     from box_agent.tools.engine.preparation import prepare_tools
+    from box_agent.tools.skill_tool import GetSkillTool
     from tests.test_context_compaction_recovery import _fallback
 
     def text(messages):
@@ -1432,7 +1544,16 @@ async def test_reselected_skill_survives_fallback_and_reopen(tmp_path, append_on
         restored.begin_turn()
         engine = DefaultContextEngine()
         engine.configure_run(skill_engine=restored, session_store=log)
-        request = engine.prepare_request([history[0], *saved.messages], prepared_tools=tools, token_limit=42000)
+        messages = [history[0], *saved.messages]
+        denied = prepare_tools([GetSkillTool(runtime.loader, blocked_skill_names={"analysis"})])
+        engine.bind_skill_reader(denied.targets)
+        blocked = engine.prepare_request(messages, prepared_tools=denied, token_limit=42000)
+        assert not blocked.blocked_reason and "ANALYSIS_BODY" not in text(blocked.messages)
+        blocked.on_committed()
+        blocked.on_response()
+        assert restored._restore_pending == ("analysis",)
+        engine.bind_skill_reader(tools.targets)
+        request = engine.prepare_request(messages, prepared_tools=tools, token_limit=42000)
         assert not request.blocked_reason
         assert restored._restore_pending == restored.restoring_names == ("analysis",)
         assert text(request.messages).count(body) == 1 and "SLIDES_BODY" not in text(request.messages)
@@ -1447,8 +1568,8 @@ async def test_reselected_skill_survives_fallback_and_reopen(tmp_path, append_on
         assert records["analysis"]["loadOrder"] == max(orders.values()) + 1
         assert records["analysis"]["reason"] == "explicit"
         # Only request projections without a durable reference need the order check on reopen.
-        carried = {e["name"] for e in saved.messages[0].skill_compaction_ranges}
-        assert carried == ({"slides"} if append_only or omitted else {"analysis", "slides"})
+        carried = {e["name"]: e["tier"] for e in saved.messages[0].skill_compaction_ranges}
+        assert carried == {"slides": 3, "analysis": 1 if append_only or omitted else 3}
 
 
 @pytest.mark.parametrize("order,demoted", [("legacy", True), (True, False), (1.0, False), (None, False),
@@ -1495,7 +1616,13 @@ def test_fallback_supersedes_only_prior_demotions_for_trusted_deliveries(retaine
     ]
     result = [system, Message(role="user", source="runtime", content="Fallback", compaction_node="fallback_head")]
     _carry_skill_demotions(history, 3 if retained else len(history), result)
-    assert {e["name"] for e in result[1].skill_compaction_ranges} == set(names[3:])
+    carried = {e["name"]: e for e in result[1].skill_compaction_ranges}
+    assert set(carried) == set(names[3:] if retained else names)
+    assert all(carried[name]["tier"] == 3 for name in names[3:])
+    if not retained:
+        for name in names[:3]:
+            assert carried[name] == {"name": name, "revision": "v1", "source": "", "path": "",
+                                     "tier": 1, "has_body": False, "omitted": True, "spans": ()}
 
 
 @pytest.mark.asyncio
@@ -1521,7 +1648,10 @@ async def test_fallback_only_carries_latest_runtime_demotions_without_model_text
     result = await _fallback(history)
     baseline = await _fallback([m.model_copy(update={"skill_compaction_ranges": None}) for m in history])
     assert result.mode == baseline.mode == "fallback"
-    assert result.plan.head.skill_compaction_ranges == ({**latest, "omitted": True, "spans": ()},)
+    assert result.plan.head.skill_compaction_ranges == (
+        {**latest, "omitted": True, "spans": ()},
+        {**old, "name": "active", "tier": 1, "omitted": True, "spans": ()},
+    )
     assert [m.model_content() for m in result.messages] == [m.model_content() for m in baseline.messages]
     assert result.estimated_after == baseline.estimated_after
 
