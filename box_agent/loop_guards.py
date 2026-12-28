@@ -104,14 +104,15 @@ _DSML_CALL = (
     + _DSML_INVOKE + r')'
 )
 _DSML_LINES = re.compile(
-    r'^ {0,3}(?:(?P<item>(?:[-+*]|\d{1,9}[.)])[ \t]+)?(?P<fence>~{3,}|`{3,})(?P<info>[^\n]*)|'
-    + _DSML_CALL + r')',
+    r'^(?:(?P<indent>[ \t]*)(?P<item>(?:[-+*]|\d{1,9}[.)])[ \t]+)?(?P<fence>~{3,}|`{3,})(?P<info>[^\n]*)|'
+    + r' {0,3}' + _DSML_CALL + r')',
     re.MULTILINE,
 )
 _DSML_SIBLING = re.compile(r'\s*' + _DSML_INVOKE)
 _DSML_ADJACENT = re.compile(r'[ \t]*' + _DSML_CALL)
-_DSML_CALL_END = re.compile(r"</[｜|]DSML[｜|](?:(?:tool|function)_)?calls?\s*>")
-_DSML_INVOKE_END = re.compile(r"</[｜|]DSML[｜|]invoke\s*>")
+_DSML_WRAPPER_END = r"</[｜|]DSML[｜|](?:(?:tool|function)_)?calls?\s*>"
+_DSML_CALL_END = re.compile(r"\s*" + _DSML_WRAPPER_END)
+_DSML_BLOCK_END = re.compile(r"(?P<invoke></[｜|]DSML[｜|]invoke\s*>)|" + _DSML_WRAPPER_END)
 # A request for a literal example can legitimately produce unfenced markup.
 # Mentioning a previous DSML failure while asking to continue is not such a request.
 _DSML_EXAMPLE_REQUEST = re.compile(
@@ -123,20 +124,27 @@ _DSML_EXAMPLE_REQUEST = re.compile(
 )
 
 
-def _next_fence(fence: str, match: re.Match[str]) -> str:
+def _next_fence(fence: tuple[str, int] | None, match: re.Match[str]) -> tuple[str, int] | None:
     marker, info = match["fence"], match["info"]
-    if not fence:
+    indent = len(match["indent"].expandtabs(4))
+    if fence is None:
         # A backtick fence cannot itself contain a backtick in its info string.
-        return "" if marker.startswith("`") and "`" in info else marker
-    # A list marker inside an open fence is literal code, not a closing fence.
-    return "" if not match["item"] and marker.startswith(fence) and not info.strip() else fence
+        if indent > 3 or (marker.startswith("`") and "`" in info):
+            return None
+        # Closing indentation is relative to the content of the list item.
+        offset = len((match["indent"] + match["item"]).expandtabs(4)) if match["item"] else 0
+        return marker, offset
+    opening, offset = fence
+    if not match["item"] and indent <= offset + 3 and marker.startswith(opening) and not info.strip():
+        return None
+    return fence
 
 
 class DsmlStreamGuard:
     """Hold only possible unquoted calls. The loop owns the full response."""
 
     def __init__(self) -> None:
-        self._fence = ""
+        self._fence: tuple[str, int] | None = None
         self._fence_line: list[str] = []
         self._indent: int | None = 0
         self._pending = ""
@@ -157,8 +165,9 @@ class DsmlStreamGuard:
             elif self._indent is not None:
                 suffix = part.lstrip(" ")
                 self._indent += len(part) - len(suffix)
-                if self._indent <= 3 and suffix and suffix[0] in "~`-+*0123456789":
-                    self._fence_line.append(suffix)
+                max_indent = 3 + (self._fence[1] if self._fence else 0)
+                if self._indent <= max_indent and suffix and suffix[0] in "~`-+*0123456789\t":
+                    self._fence_line.append(" " * self._indent + suffix)
                 elif self._indent <= 3 and not self._fence and suffix.startswith("<"):
                     if suffix.startswith(_DSML_PREFIXES):
                         self._holding = True
@@ -166,7 +175,7 @@ class DsmlStreamGuard:
                     if end == len(text) and any(prefix.startswith(suffix) for prefix in _DSML_PREFIXES):
                         self._pending = suffix
                         return text[:end - len(suffix)]
-                if suffix or self._indent > 3:
+                if suffix or self._indent > max_indent:
                     self._indent = None
             if end < len(text):
                 if self._fence_line:
@@ -185,31 +194,33 @@ def _textual_call_span(text: str, first: re.Match[str], offered: dict[str, Any])
     call = first
     while call is not None:
         wrapper = call["wrapper"]
-        closing = _DSML_CALL_END.search(text, call.end()) if wrapper else None
-        limit = closing.start() if closing else len(text)
         invoke = call
         while invoke is not None:
             known |= invoke["name"] in offered
             end = invoke.end()
             if text[end - 1] != ">":
                 # A parameter starts here. Never scan its value for tool names.
-                close = _DSML_INVOKE_END.search(text, end, limit)
+                close = _DSML_BLOCK_END.search(text, end)
                 if close is None:
-                    end = limit
-                    break
+                    return len(text), known
                 end = close.end()
-            if not wrapper or known:
+                if not close["invoke"]:
+                    break
+            if not wrapper:
                 break
-            invoke = _DSML_SIBLING.match(text, end, limit)
-        if wrapper:
-            end = closing.end() if closing else len(text)
+            # A missing outer end tag must not consume prose or the next block.
+            closing = _DSML_CALL_END.match(text, end)
+            if closing:
+                end = closing.end()
+                break
+            invoke = _DSML_SIBLING.match(text, end)
         call = _DSML_ADJACENT.match(text, end)
     return end, known
 
 
 def without_textual_tool_call(text: str, offered: dict[str, Any], *, user_text: str) -> str | None:
     """Keep prose around a rejected invocation. Never interpret its arguments."""
-    fence = ""
+    fence = None
     kept = []
     cursor = 0
     scanned = 0

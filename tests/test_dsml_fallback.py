@@ -660,7 +660,7 @@ async def test_text_call_regenerates_only_through_structured_tools(delimiter, pr
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("outcome", ["repeat", "mixed", "adjacent", "corrected"])
+@pytest.mark.parametrize("outcome", ["repeat", "mixed", "adjacent", "list", "corrected"])
 async def test_delegated_text_call_requires_structured_recovery(tmp_path, outcome):
     from box_agent.tools.file.read_tool import ReadTool
     from box_agent.tools.sub_agent_tool import SubAgentTool
@@ -685,6 +685,8 @@ async def test_delegated_text_call_requires_structured_recovery(tmp_path, outcom
             markup = markup.replace("<｜DSML｜invoke", unknown + "<｜DSML｜invoke")
         elif outcome == "adjacent":
             markup += markup
+        elif outcome == "list":
+            markup = '10. ~~~xml\n    <｜DSML｜invoke name="read_file"/>\n    ~~~\n' + markup
         responses.append(LLMResponse(content="One item pending.\n" + markup, finish_reason="stop"))
     llm = MockLLM(responses)
     child = SubAgentTool(llm=llm, parent_tools={"read_file": ReadTool(str(tmp_path))},
@@ -775,8 +777,18 @@ async def test_text_call_does_not_replace_native_calls_or_explicit_dsml_examples
 
 
 @pytest.mark.asyncio
-async def test_recovery_preserves_a_quoted_example_before_the_actual_text_call():
-    prefix = 'Example:\n~~~\n<｜DSML｜invoke name="echo"/>\n~~~\nVerified the input.\n'
+@pytest.mark.parametrize("prefix", [
+    'Example:\n~~~\n<｜DSML｜invoke name="echo"/>\n~~~\nVerified the input.\n',
+    '10. ~~~xml\n    <｜DSML｜invoke name="echo"/>\n    ~~~\nVerified the input.\n',
+    '10. ~~~xml\n\t<｜DSML｜invoke name="echo"/>\n\t~~~\n',
+    '  123) ```xml\r\n       <｜DSML｜invoke name="echo"/>\r\n        ```\r\n',
+])
+async def test_recovery_preserves_a_quoted_example_before_the_actual_text_call(prefix):
+    from box_agent.loop_guards import DsmlStreamGuard
+
+    guard = DsmlStreamGuard()
+    assert "".join(guard.feed(c) for c in prefix) == prefix
+    assert "".join(guard.feed(c) for c in _TEXT_CALL) == ""
     llm = MockLLM([
         LLMResponse(content=prefix + _TEXT_CALL, finish_reason="stop"),
         LLMResponse(content="done", finish_reason="stop"),
@@ -844,8 +856,13 @@ async def test_interrupted_stream_releases_pending_prose_once(suffix, expected):
     ("Before.\n", '\nAfter.\n```xml\n<｜DSML｜invoke name="echo"/>\n```'),
     ("Before.\n", "\nBetween.\n" + _DSML_ECHO + "\nAfter."),
 ])
-async def test_recovery_preserves_prose_after_a_closed_text_call(prefix, suffix):
-    text = prefix + _DSML_ECHO + suffix
+@pytest.mark.parametrize("markup", [
+    _DSML_ECHO,
+    _DSML_ECHO.removesuffix("\n</｜DSML｜tool_calls>"),
+    _DSML_ECHO.replace("</｜DSML｜invoke>", ""),
+], ids=["complete", "no-wrapper-end", "no-invoke-end"])
+async def test_recovery_preserves_prose_after_a_closed_text_call(prefix, suffix, markup):
+    text = prefix + markup + suffix
     expected = prefix + suffix.replace(_DSML_ECHO, "")
     messages, echo = _msgs(), CountingEchoTool()
     llm = MockLLM([LLMResponse(content=text, finish_reason="stop"),

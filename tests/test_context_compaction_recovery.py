@@ -1590,6 +1590,49 @@ async def test_only_a_reported_total_window_clamps_later_output(tmp_path, overfl
 
 
 @pytest.mark.asyncio
+async def test_learned_window_reserves_fixed_output_before_each_request():
+    from box_agent.context_input import DefaultContextEngine
+    from box_agent.runtime import run_agent_loop
+
+    inputs = []
+
+    class FixedOutput:
+        max_output_tokens = 16_000
+        model = "fixed-model"
+        provider = "openai"
+
+        def estimate_text_tokens(self, text):
+            return (len(text.encode()) + 1) // 2
+
+        async def generate_stream(self, messages, *, tools=None, thinking_enabled=False,
+                                  session_id="", turn_id="", title="", call_kind=""):
+            if call_kind == "context_summary":
+                async for chunk in _Summary().generate_stream(messages):
+                    yield chunk
+                return
+            inputs.append(context_engine.request_input_tokens(messages, {}, llm=self))
+            yield StreamEvent(type="text", delta="Done.")
+            yield StreamEvent(type="finish", finish_reason="stop")
+
+    provider = FixedOutput()
+    context = DefaultContextEngine(llm=provider)
+    context.token_calibration.limits(provider).observe({"contextWindowTokens": 20_000})
+    # The server limit is already known. No further rejection should be necessary.
+    history = [Message(role="system", content="System.")]
+    for _ in range(2):
+        history.extend([Message(role="user", content="Earlier question"),
+                        Message(role="assistant", content="X" * 10_000),
+                        Message(role="user", content="Follow up.")])
+        assert context_engine.request_input_tokens(history, {}, llm=provider) > 4_000
+        events = [event async for event in run_agent_loop(
+            llm=provider, context_engine=context, tools={}, messages=history, token_limit=50_000, max_steps=1,
+        )]
+        assert events[-1].stop_reason == StopReason.END_TURN, (inputs, events[-1].final_content)
+    assert len(inputs) == 2
+    assert all(size + provider.max_output_tokens <= 20_000 for size in inputs), inputs
+
+
+@pytest.mark.asyncio
 async def test_learned_window_keeps_a_sendable_latest_request_when_summary_cannot_fit():
     from box_agent.context_input import DefaultContextEngine
     from box_agent.runtime import run_agent_loop

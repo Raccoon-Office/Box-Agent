@@ -704,11 +704,16 @@ async def _run_agent_loop_impl(
     configured_output = getattr(llm, "max_output_tokens", None)
     output_budget = configured_output if type(configured_output) is int and configured_output > 0 else 0
     configured_input_limit = bound_context_token_limit(llm, token_limit)
-    token_limit = limits.bound_input(configured_input_limit, output_budget)
 
     def request_limit() -> int:
         required_output = 1 if request_output_override and output_budget else output_budget
         return limits.request_limit(configured_input_limit, required_output)
+
+    def compaction_target(limit: int) -> int:
+        # Clients without a per-request override must reserve their full output.
+        return min(limits.bound_input(limit, output_budget), request_limit())
+
+    token_limit = compaction_target(configured_input_limit)
 
     compaction_state = getattr(context_engine, "compaction_state", None) or ContextCompactionState()
     if context_engine is not None:
@@ -1814,7 +1819,7 @@ async def _run_agent_loop_impl(
             async def prepare_request(history, *, allow_headroom=False):
                 nonlocal token_limit
                 # A same-route summary can also reveal a tighter ceiling.
-                bounded_limit = limits.bound_input(token_limit, output_budget)
+                bounded_limit = compaction_target(token_limit)
                 if bounded_limit != token_limit and initial_context_transition is None:
                     result_storage.set_context_token_limit(bounded_limit)
                 token_limit = bounded_limit
@@ -2540,7 +2545,7 @@ async def _run_agent_loop_impl(
                         return
                     actual_input = error_details.get("actualInputTokens")
                     limits.observe(error_details)
-                    token_limit = limits.bound_input(token_limit, output_budget)
+                    token_limit = compaction_target(token_limit)
                     if initial_context_transition is None:
                         result_storage.set_context_token_limit(token_limit)
                     rejected_request_input = None
