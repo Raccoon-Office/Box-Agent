@@ -95,9 +95,9 @@ _DSML_PREFIXES = tuple(
     f"<{bar}DSML{bar}{name}" for bar in ("｜", "|") for name in ("call", "tool_call", "function_call", "invoke")
 )
 _DSML_LINES = re.compile(
-    r'^ {0,3}(?:(?:(?:[-+*]|\d{1,9}[.)])[ \t]+)?(~{3,}|`{3,})([^\n]*)|'
+    r'^ {0,3}(?:(?P<item>(?:[-+*]|\d{1,9}[.)])[ \t]+)?(?P<fence>~{3,}|`{3,})(?P<info>[^\n]*)|'
     r'(?P<call>(?P<wrapper><[｜|]DSML[｜|](?:(?:tool|function)_)?calls?\s*>[ \t]*(?:\r?\n {0,3})?)?'
-    r'<[｜|]DSML[｜|]invoke\s+name\s*=\s*"([^"\n]+)"\s*'
+    r'<[｜|]DSML[｜|]invoke\s+name\s*=\s*"(?P<name>[^"\n]+)"\s*'
     r'(?:/>|>\s*(?:</[｜|]DSML[｜|]invoke\s*>|'
     r'<[｜|]DSML[｜|]parameter\s+name\s*=\s*"[^"\n]+"))))',
     re.MULTILINE,
@@ -115,10 +115,13 @@ _DSML_EXAMPLE_REQUEST = re.compile(
 )
 
 
-def _next_fence(fence: str, marker: str, info: str) -> str:
+def _next_fence(fence: str, match: re.Match[str]) -> str:
+    marker, info = match["fence"], match["info"]
     if not fence:
-        return marker
-    return "" if marker.startswith(fence) and not info.strip() else fence
+        # A backtick fence cannot itself contain a backtick in its info string.
+        return "" if marker.startswith("`") and "`" in info else marker
+    # A list marker inside an open fence is literal code, not a closing fence.
+    return "" if not match["item"] and marker.startswith(fence) and not info.strip() else fence
 
 
 class DsmlStreamGuard:
@@ -161,7 +164,7 @@ class DsmlStreamGuard:
                 if self._fence_line:
                     match = _DSML_LINES.match("".join(self._fence_line))
                     if match:
-                        self._fence = _next_fence(self._fence, match[1], match[2])
+                        self._fence = _next_fence(self._fence, match)
                     self._fence_line.clear()
                 self._indent = 0
             start = end + 1
@@ -171,27 +174,29 @@ class DsmlStreamGuard:
 def without_textual_tool_call(text: str, offered: dict[str, Any], *, user_text: str) -> str | None:
     """Keep prose around a rejected invocation. Never interpret its arguments."""
     fence = ""
+    kept = []
+    cursor = 0
     for match in _DSML_LINES.finditer(text):
-        marker, info, _, wrapper, name = match.groups()
-        if marker:
-            fence = _next_fence(fence, marker, info)
-        elif not fence and name in offered:
-            if _DSML_EXAMPLE_REQUEST.search(user_text):
+        if match.start() < cursor:
+            continue
+        if match["fence"]:
+            fence = _next_fence(fence, match)
+        elif not fence and match["name"] in offered:
+            if not kept and _DSML_EXAMPLE_REQUEST.search(user_text):
                 return None
-            prefix = text[:match.start("call")]
+            kept.append(text[cursor:match.start("call")])
+            wrapper = match["wrapper"]
             # Only release a distinct suffix after a closed block. An incomplete
             # invocation can still contain arbitrary parameter text.
             if not wrapper and match["call"].endswith(("/>", ">")):
-                end = match.end()
+                cursor = match.end()
             else:
                 closing = _DSML_CALL_END if wrapper else _DSML_INVOKE_END
                 close = closing.search(text, match.end())
                 if close is None:
-                    return prefix
-                end = close.end()
-            tail = text[end:]
-            return prefix if re.search(r"</?[｜|]DSML[｜|]", tail) else prefix + tail
-    return None
+                    return "".join(kept)
+                cursor = close.end()
+    return "".join(kept) + text[cursor:] if kept else None
 
 
 def repeated_stream_pattern(text: str) -> str | None:

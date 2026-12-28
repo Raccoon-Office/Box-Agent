@@ -845,7 +845,11 @@ async def test_reactive_reprojects_in_same_step_and_never_retries_output(tmp_pat
             # In either case the submitted history must fit the learned budget.
             summaries = [event for event in events if isinstance(event, SummarizationEvent)]
             assert [entry["data"]["summaryPath"] for entry in compactions] == [e.summary_path for e in summaries]
-            assert all(e.estimated_after <= e.token_limit == 8_800 for e in summaries)
+            # The second cut may retain fixed input above the proactive target.
+            assert summaries[0].estimated_after <= 8_800
+            assert all(e.token_limit == 8_800 for e in summaries)
+            assert all(e.estimated_after + provider.max_output_tokens
+                       + context_engine.REQUEST_INPUT_HEADROOM_TOKENS <= 12_000 for e in summaries)
             assert summaries[0].summary_path == "shared"
             assert summaries[1].summary_path in {"independent", "deterministic"}
             first, *independent = provider.summary_provider.requests
@@ -1051,9 +1055,10 @@ async def test_each_successful_request_gets_a_new_reactive_budget_in_provider_un
     assert llm.main_calls == 6
     # Only the total-window fixture reports an actual input count. Repeating
     # 13,000 against shrinking requests prices even the first summary over
-    # budget and triggers a preflight compaction before the last tool follow-up.
+    # budget. The last proactive fallback is skipped because the complete
+    # tool follow-up still fits the safe send limit.
     compactions = [event for event in events if isinstance(event, SummarizationEvent)]
-    expected_modes = ["fallback"] * 4 if reserves_output else ["summary"] * 3
+    expected_modes = ["fallback"] * 3 if reserves_output else ["summary"] * 3
     assert [event.mode for event in compactions] == expected_modes
     assert len(llm.requests) == expected_modes.count("summary")
     # Tool follow-ups use the proactive target. After compaction the full
@@ -1582,6 +1587,44 @@ async def test_only_a_reported_total_window_clamps_later_output(tmp_path, overfl
     else:
         # An input-only limit says nothing about output room.
         assert retried in (None, 30_000)
+
+
+@pytest.mark.asyncio
+async def test_learned_window_keeps_a_sendable_latest_request_when_summary_cannot_fit():
+    from box_agent.context_input import DefaultContextEngine
+    from box_agent.runtime import run_agent_loop
+
+    sent = []
+
+    class Provider(_LimitProvider):
+        def estimate_text_tokens(self, text):
+            return (len(text.encode()) + 1) // 2
+
+        async def generate_stream(self, messages, *, call_kind="", **kwargs):
+            if call_kind != "context_summary":
+                sent.append([m.content for m in messages])
+            async for chunk in super().generate_stream(messages, call_kind=call_kind, **kwargs):
+                yield chunk
+
+    provider = Provider("maximum context length is 32768 tokens", max_output_tokens=63_999)
+    context = DefaultContextEngine(llm=provider)
+    history = [Message(role="system", content="System."), Message(role="user", content="First request.")]
+
+    async def turn():
+        events = [event async for event in run_agent_loop(
+            llm=provider, context_engine=context, tools={}, messages=history, token_limit=50_000, max_steps=1,
+        )]
+        assert events[-1].stop_reason == StopReason.END_TURN
+
+    await turn()
+    prompt = "x" * 31_660 + "KEEP-MIDDLE" + "y" * 31_660
+    history.append(Message(role="user", content=prompt))
+    size = context_engine.request_input_tokens(history, {}, llm=provider)
+    assert size < 32_768 - context_engine.REQUEST_INPUT_HEADROOM_TOKENS
+    await turn()
+    assert len(sent) == 3 and prompt in sent[-1]
+    assert 0 < provider.main_options[-1]["max_output_tokens"] <= 32_768 - size
+    assert any(m.content == prompt for m in history)
 
 
 @pytest.mark.asyncio

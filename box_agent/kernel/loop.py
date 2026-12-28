@@ -1196,7 +1196,7 @@ async def _run_agent_loop_impl(
         history_token_limit, *, force=False, estimate_tools=None, skip_check=False, request_headroom_tokens=None,
         main_projection=None, rejected_request_input=None,
     ):
-        nonlocal prepared_tools
+        nonlocal prepared_tools, projection
         # Fit toward the proactive target, but allow irreducible history up
         # to the safe send limit. The final projection prices the whole request.
         if force and (slack := request_limit() - token_limit) > 0:
@@ -1309,6 +1309,17 @@ async def _run_agent_loop_impl(
             else:
                 reason = type(exc).__name__
             result = CompactionOutcome(None, estimated_before, estimated_before, mode="error", error=reason)
+
+        # A fallback adds its own instructions and may truncate the latest
+        # request. Prefer the complete original over that cut if it fits.
+        # Only a local budget rejection is eligible, never a failed API call.
+        if (getattr(main_projection, "budget_blocked", False) and not cancelled()
+                and result.mode != "summary" and request_limit() > token_limit):
+            original = await prepare_request(messages, allow_headroom=True)
+            if not original.blocked_reason:
+                projection = original
+                await run_session_write(session_log, end_failed_compaction, "cut", "Original request fits")
+                return CompactionOutcome(None, result.estimated_before, result.estimated_before)
 
         if result.blocked or result.mode == "error" or result.provider_error is not None:
             if not cancelled():

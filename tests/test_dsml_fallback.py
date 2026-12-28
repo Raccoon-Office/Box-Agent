@@ -745,6 +745,7 @@ async def test_recovery_preserves_a_quoted_example_before_the_actual_text_call()
 @pytest.mark.asyncio
 @pytest.mark.parametrize("first", [
     "See <｜DSML｜invoke here.", "> <|DSML|invoke", "<｜DSML｜ is a marker.",
+    '```xml\n- ```\n<｜DSML｜invoke name="echo"/>\n```',
     '- ```xml\n  <｜DSML｜invoke name="echo"/>\n  ```', '1. ~~~xml\n   <|DSML|invoke name="echo"/>\n   ~~~',
     '~~~xml\n<｜DSML｜invoke name="echo"/>\n~~~', '```xml\r\n<|DSML|invoke name="echo"/>\r\n```',
 ])
@@ -789,17 +790,24 @@ async def test_interrupted_stream_releases_pending_prose_once(suffix, expected):
 
 
 @pytest.mark.asyncio
-async def test_recovery_preserves_prose_after_a_closed_text_call():
-    text = "Before.\n" + _DSML_ECHO + "\nAfter."
+@pytest.mark.parametrize("prefix,suffix", [
+    ("Before.\n", "\nAfter."),
+    ("```inline```\n", "\nAfter."),
+    ("Before.\n", '\nAfter.\n```xml\n<｜DSML｜invoke name="echo"/>\n```'),
+    ("Before.\n", "\nBetween.\n" + _DSML_ECHO + "\nAfter."),
+])
+async def test_recovery_preserves_prose_after_a_closed_text_call(prefix, suffix):
+    text = prefix + _DSML_ECHO + suffix
+    expected = prefix + suffix.replace(_DSML_ECHO, "")
     messages, echo = _msgs(), CountingEchoTool()
     llm = MockLLM([LLMResponse(content=text, finish_reason="stop"),
                    LLMResponse(content="Done.", finish_reason="stop")])
     events = await _collect(run_agent_loop(llm=llm, messages=messages, tools={"echo": echo}))
     assert not echo.calls
-    assert [e.content for e in events if isinstance(e, LLMOutputEvent)] == ["Before.\n\nAfter.", "Done."]
-    assert "".join(e.content for e in events if isinstance(e, ContentEvent)) == "Before.\n\nAfter.Done."
-    assert messages[2].content.startswith("Before.\n\nAfter.")
-    assert "DSML" not in messages[2].content
+    assert [e.content for e in events if isinstance(e, LLMOutputEvent)] == [expected, "Done."]
+    assert "".join(e.content for e in events if isinstance(e, ContentEvent)) == expected + "Done."
+    assert messages[2].content.startswith(expected)
+    assert "hello-dsml" not in messages[2].content
 
 
 @pytest.mark.asyncio

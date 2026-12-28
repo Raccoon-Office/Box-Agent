@@ -288,7 +288,7 @@ class _ReactiveProvider(_SummaryProvider):
     model = "reactive-compaction-test"
     max_output_tokens = 1_000
     # Leave room for a recent tool round under the learned window.
-    summary = "Original summary beginning. " + "Evidence retained. " * 60 + "Original summary ending."
+    summary = "Original summary beginning. " + "Evidence retained. " * 20 + "Original summary ending."
 
     def __init__(self):
         super().__init__()
