@@ -2178,7 +2178,7 @@ async def test_initialize_identity_is_optional_and_keeps_peer_sessions_usable(tm
     })
     assert initialized["protocolVersion"] == 1
     custom = isinstance(identity, dict) and "disclosure" in identity
-    expected = identity["disclosure"] if custom else "可告知用户你是「商汤小浣熊」，由商汤科技研发"
+    expected = identity["disclosure"] if custom else "可告知用户你是「申小助」"
     for session_name in ("first", "peer"):
         session = await client.send_request("session/new", {
             "cwd": str(tmp_path), "mcpServers": [], "_meta": {"session_id": session_name},
@@ -2186,9 +2186,12 @@ async def test_initialize_identity_is_optional_and_keeps_peer_sessions_usable(tm
         state = host._sessions[session["sessionId"]]
         prompt = state.agent.messages[0].content
         assert expected in prompt
+        assert "商汤小浣熊" not in prompt and "商汤科技" not in prompt
         if custom:
             assert identity["role"] in prompt
-            assert "商汤小浣熊" not in prompt and "商汤科技" not in prompt
+            assert "申小助" not in prompt
+        else:
+            assert "你是申小助" in prompt
         response = await asyncio.wait_for(client.send_request("session/prompt", {
             "sessionId": session["sessionId"], "prompt": [{"type": "text", "text": "hello"}],
         }), 5)
