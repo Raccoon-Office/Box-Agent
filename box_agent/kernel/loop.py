@@ -2324,7 +2324,7 @@ async def _run_agent_loop_impl(
 
                 if finish_event is None:
                     msg = "LLM stream ended without a finish event"
-                    if child_handoff and text_content.strip():
+                    if child_handoff:
                         await commit_model_response(Message(role="assistant", content=text_content))
                         for event in await incomplete_child_handoff(text_content, StopReason.ERROR, msg):
                             yield event
@@ -2762,7 +2762,7 @@ async def _run_agent_loop_impl(
             pending_transient_followup_tokens = 0
 
         if (
-            child_handoff and response.content.strip()
+            child_handoff and (response.content.strip() or response.finish_reason == "missing_finish")
             and response.finish_reason in {"length", "max_tokens", "missing_finish", "provider_stale"}
             and not (response.tool_calls or response.truncated_tool_calls or response.oversized_tool_calls)
         ):

@@ -396,3 +396,91 @@ async def test_wire_handoff_requires_an_upstream_finish_reason(tmp_path, reason)
     else:
         assert not result.success and result.raw_output["code"] == "SUB_AGENT_WRAPUP"
         assert result.raw_output["partial_answer"] == answer
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reason, budget", [(None, 1), ("end_turn", 1), ("max_tokens", 1), (None, 5)])
+async def test_anthropic_handoff_uses_actual_stream_termination(tmp_path, reason, budget):
+    import anthropic
+    import httpx
+
+    from box_agent.llm.anthropic_client import AnthropicClient
+
+    (tmp_path / "A.py").write_text("pass")
+    calls = []
+    answer = "B.py:17 has a race when the reader"
+
+    def respond(request):
+        calls.append(json.loads(request.content))
+        first = len(calls) == 1
+        message = {"id": "test", "model": "claude-test", "type": "message", "role": "assistant",
+                   "content": [], "stop_reason": None, "stop_sequence": None,
+                   "usage": {"input_tokens": 10, "output_tokens": 1}}
+        block = {"type": "text", "text": ""}
+        delta = {"type": "text_delta", "text": answer}
+        if first:
+            block = {"type": "tool_use", "id": "read", "name": "read_file", "input": {}}
+            delta = {"type": "input_json_delta", "partial_json": json.dumps({"path": "A.py"})}
+        frames = [
+            {"type": "message_start", "message": message},
+            {"type": "content_block_start", "index": 0, "content_block": block},
+            {"type": "content_block_delta", "index": 0, "delta": delta},
+            {"type": "content_block_stop", "index": 0},
+        ]
+        if first or reason:
+            frames += [
+                {"type": "message_delta", "delta": {"stop_reason": "tool_use" if first else reason,
+                                                    "stop_sequence": None}, "usage": {"output_tokens": 10}},
+                {"type": "message_stop"},
+            ]
+        return httpx.Response(200, headers={"content-type": "text/event-stream"}, text="".join(
+            f"event: {frame['type']}\ndata: {json.dumps(frame)}\n\n" for frame in frames
+        ))
+
+    client = AnthropicClient(api_key="test", api_base="https://example.test", model="claude-test",
+                             max_output_tokens=100_000)
+    await client.client.close()
+    client.client = anthropic.AsyncAnthropic(
+        api_key="test", base_url=client.api_base, max_retries=0,
+        http_client=httpx.AsyncClient(transport=httpx.MockTransport(respond)),
+    )
+    try:
+        child = SubAgentTool(llm=client, parent_tools={"read_file": ReadTool(str(tmp_path))},
+                             workspace_dir=str(tmp_path), thinking_enabled=True)
+        result = await child.execute(
+            task="Review", _context=ToolInvocationContext(child_budgets=(DelegatedBudget(budget),)),
+        )
+    finally:
+        await client.client.close()
+    assert len(calls) == 2
+    if budget > 1:
+        assert calls[-1].get("tools") and result.success and result.content == answer
+        return
+    assert not calls[-1].get("tools") and calls[-1]["max_tokens"] == 32_768
+    if reason == "end_turn":
+        assert result.success and result.content == answer
+    else:
+        assert not result.success and result.raw_output["code"] == "SUB_AGENT_WRAPUP"
+        assert result.raw_output["partial_answer"] == answer
+
+
+@pytest.mark.asyncio
+async def test_handoff_eof_before_text_keeps_prior_checkpoint(tmp_path):
+    (tmp_path / "A.py").write_text("pass")
+
+    class EmptyStream(Reviewer):
+        async def generate_stream(self, **kwargs):
+            if self.requests:
+                yield StreamEvent(type="thinking", delta="PRIVATE")
+                return
+            async for part in super().generate_stream(**kwargs):
+                yield part
+
+    child = SubAgentTool(llm=EmptyStream(), parent_tools={"read_file": ReadTool(str(tmp_path))},
+                         workspace_dir=str(tmp_path), thinking_enabled=True)
+    result = await child.execute(
+        task="Review", _context=ToolInvocationContext(child_budgets=(DelegatedBudget(1),)),
+    )
+    assert not result.success and result.raw_output["code"] == "SUB_AGENT_WRAPUP"
+    assert result.raw_output["checkpoints"] == ["A.py:12 has a missing guard."]
+    assert "PRIVATE" not in result.error and "partial_answer" not in result.raw_output
