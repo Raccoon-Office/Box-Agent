@@ -8,6 +8,7 @@ import re
 from typing import Any, Literal
 
 from ..base import ToolResult
+from ..jobs import BackgroundJobRegistry
 
 
 _SHELL_WAIT = re.compile(
@@ -78,11 +79,22 @@ class WaitGuidance:
         if current is not None:
             self.queries += 1
 
-    def take(self) -> str | None:
+    def take(self, registry: BackgroundJobRegistry | None = None) -> str | None:
         if self.notified or (self.sleeps < 2 and self.queries < 3):
             return None
         self.notified = True
         reason = "连续执行了纯等待" if self.sleeps >= 2 else "重复查询同一目标，结果没有变化"
+        if registry is not None and any(job.service for job in registry.active_jobs()):
+            return (
+                f"{reason}。请先做能独立推进的工作。普通后台任务完成后会自动通知。"
+                "服务就绪时不会发通知，本轮结束会关闭临时服务。若在等服务启动，用 job_output 查看日志，"
+                "必要时短暂等待一次（wait=true, timeout_ms=1000）。预览时读取端口并实际访问页面。"
+            )
+        if registry is None or not registry.has_blocking_turn_jobs():
+            return (
+                f"{reason}。请先做能独立推进的工作，无需反复轮询或 sleep。"
+                "普通后台任务完成后会自动通知。需要查看进度时可用 job_output。"
+            )
         return (
             f"{reason}。后台任务完成后会自动通知，无需反复轮询或 sleep。"
             "请先做能独立推进的工作；如果只剩等待后台任务完成，直接停止调用工具，本轮会保持打开并自动唤醒。"

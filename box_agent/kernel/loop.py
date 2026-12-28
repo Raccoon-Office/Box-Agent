@@ -1484,19 +1484,19 @@ async def _run_agent_loop_impl(
         return (
             job_registry is not None
             and not step_budget_exhausted
-            and job_registry.has_active_turn_jobs()
+            and job_registry.has_blocking_turn_jobs()
         )
 
     async def _park_for_background_jobs(park_step: int) -> AsyncIterator[AgentEvent]:
-        """Keep the turn open while turn-scoped background jobs run."""
+        """Wait for finite background work while services stay available."""
         assert job_registry is not None
         activity_interval = max(0.5, float(_runtime_defaults.tool_activity_interval_seconds))
         coalesce_seconds = 0.1
         last_activity = perf_counter()
         has_wait_cancel = run_control is not None and hasattr(run_control, "wait_cancelled")
-        while not cancelled() and job_registry.has_active_turn_jobs() and not _has_queued_injections():
+        while not cancelled() and job_registry.has_blocking_turn_jobs() and not _has_queued_injections():
             job_registry.change_event.clear()
-            if cancelled() or not job_registry.has_active_turn_jobs() or _has_queued_injections():
+            if cancelled() or not job_registry.has_blocking_turn_jobs() or _has_queued_injections():
                 break
             waitables: list[Any] = [job_registry.change_event.wait()]
             if isinstance(inject_queue, InjectionManager):
@@ -1516,7 +1516,7 @@ async def _run_agent_loop_impl(
                     isinstance(inject_queue, InjectionManager)
                     and inject_queue.user_steer_event.is_set()
                 )
-                if not is_user_steer and job_registry.has_active_turn_jobs():
+                if not is_user_steer and job_registry.has_blocking_turn_jobs():
                     steer_waitables: list[Any] = []
                     if isinstance(inject_queue, InjectionManager):
                         steer_waitables.append(inject_queue.user_steer_event.wait())
@@ -1526,7 +1526,7 @@ async def _run_agent_loop_impl(
                 break
             now = perf_counter()
             if now - last_activity >= activity_interval:
-                active = job_registry.active_turn_jobs()
+                active = job_registry.blocking_turn_jobs()
                 yield LLMActivityEvent(
                     step=park_step,
                     payload={

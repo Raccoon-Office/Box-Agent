@@ -10,7 +10,7 @@
 
 | 执行工具 | 本次输入变化 | 使用限制 |
 | --- | --- | --- |
-| `bash` | 保留必填的 `command` 和可选的 `run_in_background`、`lifetime`。 | 前台等待时长由配置决定。后台命令默认归当前轮次管理。脚本临时输出可写入 `$BOX_AGENT_SCRATCH_DIR`。 |
+| `bash` | 保留必填的 `command` 和可选的 `run_in_background`、`service`、`lifetime`。 | 前台等待时长由配置决定。后台命令默认归当前轮次管理。脚本临时输出可写入 `$BOX_AGENT_SCRATCH_DIR`。 |
 | `execute_code` | 新增 `run_in_background: boolean`。仍需 `code: string`，可选 `timeout`。 | 显式后台执行遵守 `timeout` 指定的执行秒数。前台允许转后台时，`timeout` 是前台等待时间。同一 Python 内核忙时返回 `KERNEL_BUSY`。等待任务完成后再使用该内核。 |
 | `sub_agent` | 只接受必填 `task: string` 和可选 `run_in_background: boolean`，默认前台。 | 继承主 Agent 的权限和执行上限。同一轮所有子任务默认共享 512 次工具执行额度。需要交互确认计费的工作放在前台。 |
 
@@ -62,11 +62,19 @@ Bash 已收集的输出随本次回执返回，之后只收集新增内容。沿
 调用 `job_kill` 后，如果执行者尚未退出，状态可能是 `stopping`。此时仍保留任务名额和写入权限。
 确认取消后才记录 `cancelled`，若任务已成功写完文件，最终状态仍可能是 `completed`。
 
-### 哪些服务可以跨轮运行
+### 后台任务与服务的区别
 
-一次用户请求到最终回复构成一个轮次，同一会话可有多个轮次。普通后台任务归本轮管理。临时预览检查完成后用 `job_kill` 停止服务，本轮才能结束。
+一次用户请求到最终回复构成一个轮次，同一会话可有多个轮次。Bash 通过 `service` 声明是否需要等待进程退出，通过 `lifetime` 指定何时清理。下面三种调用都使用 `run_in_background=true`。
 
-用户明确需要在回复后继续访问预览时，在主会话调用 `bash`，传入 `run_in_background=true` 和 `lifetime="runtime"`。用当前 shell 的托管 Python 启动服务，例如在 Bash 中执行 `"$BOX_AGENT_PYTHON" -u -m http.server 0 --bind 127.0.0.1 --directory preview`，在 PowerShell 中将命令开头换成 `& "$env:BOX_AGENT_PYTHON"`。只提供预览目录，从 `job_output` 读取实际端口，验证页面后告知用户地址和 `job_id`。
+| 用途 | 其他参数 | 是否等待退出 | 清理时机 |
+|---|---|---|---|
+| 计算、导出或测试 | 无 | 等待结果 | 正常完成或用户取消 |
+| 临时预览 | `service=true` | 不等待 | 验收后用 `job_kill` 停止，最迟在本轮结束或取消时清理 |
+| 用户要求持续访问 | `service=true, lifetime="runtime"` | 不等待 | 主动停止或运行时退出 |
+
+启动成功只表示进程已经创建。用 `job_output` 读取端口并实际访问页面，确认服务可用。普通任务与服务并存时只等待普通任务。省略 `service` 的旧版跨轮调用继续有效。
+
+用户明确需要在回复后继续访问预览时，在主会话调用 `bash`，传入 `run_in_background=true`、`service=true` 和 `lifetime="runtime"`。用当前 shell 的托管 Python 启动服务，例如在 Bash 中执行 `"$BOX_AGENT_PYTHON" -u -m http.server 0 --bind 127.0.0.1 --directory preview`，在 PowerShell 中将命令开头换成 `& "$env:BOX_AGENT_PYTHON"`。只提供预览目录，从 `job_output` 读取实际端口，验证页面后告知用户地址和 `job_id`。
 
 服务由运行时管理，无需 tmux，不阻塞本轮结束。同一会话后续可用 `job_list` 查询、`job_kill` 停止，运行时退出会清理服务。服务如果在两轮之间结束，下一轮不会补发完成通知，需要用 `job_output` 主动查询结果。默认 `lifetime="turn"`，不允许前台命令或仅供子任务使用的临时任务列表持有跨轮服务。
 

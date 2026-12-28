@@ -335,10 +335,11 @@ async def test_bash_foreground_timeout_promotes_to_background_job(tmp_path: Path
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("waiting", [
-    "Waiting for the background job to finish.", "", "Still waiting for the output " * 24,
-], ids=["text", "empty", "suspected-truncation"])
-async def test_turn_stays_open_for_turn_job_and_delivers_completion_notice(tmp_path: Path, waiting):
+@pytest.mark.parametrize("waiting, with_service", [
+    ("Waiting for the background job to finish.", False), ("", False),
+    ("Still waiting for the output " * 24, False), ("", True),
+], ids=["text", "empty", "suspected-truncation", "with-service"])
+async def test_turn_stays_open_for_turn_job_and_delivers_completion_notice(tmp_path: Path, waiting, with_service):
     registry = BackgroundJobRegistry(owner_id="sess-park")
     bash = BashTool(workspace_dir=str(tmp_path), process_owner_id="sess-park", job_registry=registry)
     tools: dict[str, Tool] = {
@@ -351,6 +352,8 @@ async def test_turn_stays_open_for_turn_job_and_delivers_completion_notice(tmp_p
 
     def llm_handler(step: int, messages: list[Message], _tools: list[Any]) -> LLMResponse:
         if step == 1:
+            if with_service:
+                registry.register_job(kind="bash", service=True, label="preview")
             return _reply(
                 content="Starting background check.",
                 tool_calls=[
@@ -378,6 +381,8 @@ async def test_turn_stays_open_for_turn_job_and_delivers_completion_notice(tmp_p
         ]
         assert notices, f"Expected background_job_update notice in messages: {messages}"
         assert "bg-finished-ok" in notices[-1]
+        assert registry.has_active_turn_jobs() == with_service
+        assert not registry.has_blocking_turn_jobs()
         return _reply(content="Background job finished with bg-finished-ok.")
 
     llm = _ScriptedLLM(llm_handler)
@@ -385,25 +390,145 @@ async def test_turn_stays_open_for_turn_job_and_delivers_completion_notice(tmp_p
         Message(role="system", content="System prompt"),
         Message(role="user", content="Run a background job and summarize the result."),
     ]
-    events = [
-        event
-        async for event in run_agent_loop(
-            _services=_services_for(llm, tools),
-            messages=messages,
-            workspace_dir=str(tmp_path),
-            inject_queue=inject_queue,
-            max_steps=6,
-            completion_checks_enabled=False,
-        )
-    ]
+    events = await asyncio.wait_for(_collect_events(run_agent_loop(
+        _services=_services_for(llm, tools), messages=messages, workspace_dir=str(tmp_path),
+        inject_queue=inject_queue, max_steps=6, completion_checks_enabled=False,
+    )), timeout=5)
 
     done = [e for e in events if isinstance(e, DoneEvent)][-1]
     assert done.stop_reason == StopReason.END_TURN
     assert "bg-finished-ok" in done.final_content
     assert len(llm.calls) == 3
+    assert not registry.has_active_turn_jobs()
     # Internal job notice must never leak into user-visible terminal receipts.
     inject_queue.end_run()
     assert inject_queue.terminal_receipts() == []
+
+
+@pytest.mark.parametrize("mode", ["turn", "runtime", "mixed", "worker"])
+async def test_wait_guidance_distinguishes_service_readiness_from_job_completion(tmp_path, mode):
+    registry = BackgroundJobRegistry()
+    tools = {"job_output": JobOutputTool(job_registry=registry)}
+
+    def respond(step, messages, _tools):
+        if step == 1:
+            registry.register_job(
+                kind="bash", label="target", job_id="target", service=mode != "worker",
+                lifetime="runtime" if mode == "runtime" else "turn",
+            )
+            if mode == "mixed":
+                registry.register_job(kind="bash", label="export")
+        if step <= 3:
+            return _reply(tool_calls=[ToolCall(
+                type="function", id=f"poll-{step}",
+                function=FunctionCall(name="job_output", arguments={"job_id": "target"}),
+            )])
+        for job in registry.blocking_turn_jobs():
+            registry.settle(job.job_id, status="completed", cause="producer")
+        return _reply(content="Done.")
+
+    llm = _ScriptedLLM(respond)
+    try:
+        events = await asyncio.wait_for(_collect_events(run_agent_loop(
+            _services=_services_for(llm, tools), messages=[Message(role="user", content="Check progress.")],
+            workspace_dir=str(tmp_path),
+        )), timeout=3)
+        assert events[-1].stop_reason == StopReason.END_TURN
+        notice = llm.calls[3][-1].content
+        assert "结果没有变化" in notice
+        if mode == "worker":
+            assert "自动唤醒" in notice
+        else:
+            assert "自动唤醒" not in notice and "停止调用工具" not in notice
+            assert "服务" in notice and "job_output" in notice and "端口" in notice
+            if mode == "mixed":
+                assert "普通后台任务完成后会自动通知" in notice
+    finally:
+        await registry.cancel_all(cause="shutdown")
+
+
+@pytest.mark.parametrize("explicit_stop", [False, True])
+async def test_preview_service_allows_empty_reply_recovery_and_cleanup(tmp_path, explicit_stop):
+    registry = BackgroundJobRegistry()
+    tools = {
+        "bash": BashTool(workspace_dir=str(tmp_path), job_registry=registry),
+        "job_output": JobOutputTool(job_registry=registry),
+        "job_kill": JobKillTool(job_registry=registry),
+    }
+    (tmp_path / "index.html").write_text("preview-ready")
+
+    async def respond(step, messages, _tools):
+        def call(name, **arguments):
+            return _reply(tool_calls=[ToolCall(
+                type="function", id=f"call-{step}", function=FunctionCall(name=name, arguments=arguments),
+            )])
+
+        if step == 1:
+            prefix = "& " if tools["bash"].shell_name == "PowerShell" else ""
+            return call("bash", command=f'{prefix}"{sys.executable}" -u -m http.server 0 --bind 127.0.0.1',
+                        run_in_background=True, service=True)
+        job, = registry.list_jobs()
+        if step == 2:
+            while job.is_active and not job.output.size:
+                await asyncio.sleep(0.01)
+            return call("job_output", job_id=job.job_id, wait=True, timeout_ms=50)
+        if step == 3:
+            assert "Serving HTTP" in messages[-1].content
+            return _reply()
+        if step == 4:
+            assert job.is_active and job.service and job.lifetime == "turn"
+            assert registry.has_active_turn_jobs() and not registry.has_blocking_turn_jobs()
+            assert job.summary()["service"] is True
+            assert messages[-1].source == "runtime"
+            assert "no visible final answer" in messages[-1].content
+            output = next(m.content for m in messages if m.name == "job_output")
+            port = int(output.split(" port ")[1].split()[0])
+            reader, writer = await asyncio.open_connection("127.0.0.1", port)
+            try:
+                writer.write(b"GET / HTTP/1.0\r\n\r\n")
+                await writer.drain()
+                assert b"preview-ready" in await reader.read()
+            finally:
+                writer.close()
+                await writer.wait_closed()
+            if explicit_stop:
+                return call("job_kill", job_id=job.job_id, reason="Preview verified")
+        else:
+            assert step == 5 and not job.is_active
+        return _reply(content="Preview verified.")
+
+    llm = _ScriptedLLM(respond)
+    try:
+        events = await asyncio.wait_for(_collect_events(run_agent_loop(
+            _services=_services_for(llm, tools), messages=[Message(role="user", content="Check the preview")],
+            workspace_dir=str(tmp_path), completion_checks_enabled=False,
+        )), timeout=5)
+        assert events[-1].stop_reason == StopReason.END_TURN
+        assert len(llm.calls) == (5 if explicit_stop else 4)
+        job, = registry.list_jobs()
+        assert not job.is_live and job.process.returncode is not None
+        assert job.cause == ("model_kill" if explicit_stop else "session_end")
+    finally:
+        await registry.cancel_all(cause="shutdown")
+
+
+async def test_service_early_exit_still_reports_failure(tmp_path):
+    registry = BackgroundJobRegistry()
+    queue = InjectionManager()
+    registry.bind_run(inject_queue=queue)
+    bash = BashTool(workspace_dir=str(tmp_path), job_registry=registry)
+    try:
+        result = await bash.execute(command="exit 7", run_in_background=True, service=True)
+        assert result.success and result.raw_output["service"] is True
+        job = registry.get(result.raw_output["job_id"])
+        await asyncio.wait_for(job._finished.wait(), 3)
+        assert job.status == "failed" and job.exit_code == 7
+        notice = queue.get_nowait()
+        assert notice.kind == InjectionKind.BACKGROUND_JOB
+        assert job.job_id in notice.content and "failed" in notice.content
+        assert queue.empty()
+    finally:
+        await registry.cancel_all(cause="shutdown")
 
 
 @pytest.mark.parametrize("mode", ["bash", "promoted", "python", "python-preview", "spilled"])
@@ -1343,9 +1468,8 @@ async def test_explicit_background_validates_arguments_synchronously(tmp_path: P
 
 
 @pytest.mark.asyncio
-async def test_ends_turn_tool_rejected_while_turn_background_job_active(tmp_path: Path):
-    """Turn-ending interactive tools are rejected while a turn-scoped background job is running."""
-
+@pytest.mark.parametrize("with_worker", [False, True])
+async def test_ends_turn_tool_waits_for_workers_but_not_services(tmp_path: Path, with_worker):
     class _AskUserTool(Tool):
         ends_turn_on_success = True
 
@@ -1381,6 +1505,8 @@ async def test_ends_turn_tool_rejected_while_turn_background_job_active(tmp_path
 
     def llm_handler(step: int, messages: list[Message], _tools: list[Any]) -> LLMResponse:
         if step == 1:
+            registry.register_job(kind="bash", label="preview", service=True)
+        if step == 1 and with_worker:
             return _reply(
                 content="",
                 tool_calls=[
@@ -1391,7 +1517,7 @@ async def test_ends_turn_tool_rejected_while_turn_background_job_active(tmp_path
                     )
                 ],
             )
-        if step == 2:
+        if step <= 2:
             return _reply(
                 content="",
                 tool_calls=[
@@ -1410,7 +1536,7 @@ async def test_ends_turn_tool_rejected_while_turn_background_job_active(tmp_path
         return _reply(content="All done.")
 
     llm = _ScriptedLLM(llm_handler)
-    events = await _collect_events(
+    events = await asyncio.wait_for(_collect_events(
         run_agent_loop(
             _services=_services_for(llm, tools),
             messages=[Message(role="system", content="System"), Message(role="user", content="Go")],
@@ -1418,10 +1544,16 @@ async def test_ends_turn_tool_rejected_while_turn_background_job_active(tmp_path
             max_steps=6,
             completion_checks_enabled=False,
         )
-    )
+    ), timeout=3)
     done = [e for e in events if isinstance(e, DoneEvent)][-1]
-    assert done.stop_reason == StopReason.END_TURN
-    assert rejected_ask and "Question not sent" in rejected_ask[0]
+    assert done.stop_reason == (StopReason.END_TURN if with_worker else StopReason.WAITING_FOR_USER)
+    assert not registry.has_active_turn_jobs()
+    if with_worker:
+        assert rejected_ask and "Question not sent" in rejected_ask[0]
+        assert len(llm.calls) == 4
+    else:
+        assert len(llm.calls) == 1
+        assert any(isinstance(e, ToolCallResult) and e.tool_name == "ask_user" and e.success for e in events)
 
 
 @pytest.mark.asyncio

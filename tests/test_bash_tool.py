@@ -1297,10 +1297,13 @@ async def test_multiple_background_commands():
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("extra", [{"timeout": 1}, {"lifetime": "runtime"}, {"temporary_files": ["qa.png"]}])
-async def test_bash_rejects_removed_options_before_launch(tmp_path, extra):
+@pytest.mark.parametrize("extra", [
+    {"timeout": 1}, {"lifetime": "runtime"}, {"temporary_files": ["qa.png"]},
+    {"service": True}, {"service": "false", "run_in_background": True},
+])
+async def test_bash_rejects_invalid_options_before_launch(tmp_path, extra):
     tool = BashTool(workspace_dir=str(tmp_path))
-    assert set(tool.parameters["properties"]) == {"command", "run_in_background", "lifetime"}
+    assert set(tool.parameters["properties"]) == {"command", "run_in_background", "service", "lifetime"}
     result = await tool.invoke({"command": "echo bad > unexpected", **extra})
     assert result.raw_output["code"] == "INVALID_TOOL_ARGUMENTS"
     assert not (tmp_path / "unexpected").exists() and not (tmp_path / "qa.png").exists()

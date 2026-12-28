@@ -76,6 +76,11 @@
         "description": "Return job_id immediately. Inspect with job_output or stop with job_kill.",
         "default": false
       },
+      "service": {
+        "type": "boolean",
+        "default": false,
+        "description": "Set true with run_in_background=true for servers (including temporary HTTP previews). Verify readiness without waiting for exit. The turn waits for ordinary jobs only."
+      },
       "lifetime": {
         "type": "string",
         "enum": [
@@ -83,7 +88,7 @@
           "runtime"
         ],
         "default": "turn",
-        "description": "The turn waits for background jobs by default. For a requested persistent service only, use runtime with run_in_background=true. Verify the URL and report it with the job_id. Stops on job_kill or runtime exit."
+        "description": "turn cleans up temporary services at turn end. Only for user-requested persistent services, use runtime with run_in_background=true. Verify and report URL and job_id. Stops on job_kill or runtime exit."
       }
     },
     "execute_code": {

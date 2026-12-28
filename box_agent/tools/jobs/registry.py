@@ -217,6 +217,7 @@ class BackgroundJob:
     awaited: bool = False
     cancel_reason: str | None = None
     externally_managed: bool = False
+    service: bool = False
     process: Any = field(default=None, repr=False)
     _finished: asyncio.Event = field(default_factory=asyncio.Event, repr=False)
     _waiters: int = field(default=0, repr=False)
@@ -304,6 +305,8 @@ class BackgroundJob:
             "status": self.status,
             "startedAt": self.started_at,
         }
+        if self.service:
+            payload["service"] = True
         if self.exit_code is not None:
             payload["exitCode"] = self.exit_code
         if self.finished_at is not None:
@@ -477,6 +480,13 @@ class BackgroundJobRegistry:
     def has_active_turn_jobs(self, owner_id: str | None = None) -> bool:
         return bool(self.active_turn_jobs(owner_id))
 
+    def blocking_turn_jobs(self, owner_id: str | None = None) -> list[BackgroundJob]:
+        """Services retain turn ownership for cleanup but need not exit before a reply."""
+        return [job for job in self.active_turn_jobs(owner_id) if not job.service]
+
+    def has_blocking_turn_jobs(self, owner_id: str | None = None) -> bool:
+        return bool(self.blocking_turn_jobs(owner_id))
+
     def has_capacity(self, owner_id: str | None = None) -> bool:
         try:
             self.check_capacity(owner_id)
@@ -551,6 +561,7 @@ class BackgroundJobRegistry:
         output_max_memory_bytes: int | None = None,
         enforce_limit: bool = True,
         externally_managed: bool = False,
+        service: bool = False,
     ) -> BackgroundJob:
         resolved_owner = self._effective_owner(owner_id)
         if enforce_limit:
@@ -571,6 +582,7 @@ class BackgroundJobRegistry:
             lifetime=lifetime,
             output=JobOutputBuffer(max_memory_bytes=output_max_memory_bytes),
             externally_managed=externally_managed,
+            service=service,
             process=process,
             _cancel_fn=cancel_fn,
             _result_hook=invocation_context.background_result_hook if invocation_context else None,
@@ -587,6 +599,7 @@ class BackgroundJobRegistry:
                 "kind": job.kind,
                 "label": job.label,
                 "lifetime": job.lifetime,
+                **({"service": True} if job.service else {}),
                 "owner": job.owner_id,
                 "entry": entry,
                 "origin": {
