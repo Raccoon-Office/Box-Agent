@@ -15,6 +15,7 @@ from .api import (
     RunStatus,
     RunDeliveryOptions,
 )
+from .api.delivery import allow_delta_batching
 from .run_events import RunDeliveryError, RunEventChannel
 from .run_result import RunResultCollector
 from .run_control import PermissionBroker, RunControl
@@ -194,7 +195,12 @@ class AgentRunHandle:
         loop = asyncio.get_running_loop()
         self._collector = RunResultCollector(self.run_id)
         self._result_future = loop.create_future()
-        self._runner_task = loop.create_task(self._run())
+        # A delivery limit chosen for individual deltas must remain valid.
+        token = allow_delta_batching.set(self._channel.options.max_bytes >= RunDeliveryOptions().max_bytes)
+        try:
+            self._runner_task = loop.create_task(self._run())
+        finally:
+            allow_delta_batching.reset(token)
 
     async def _run(self) -> None:
         try:

@@ -1,6 +1,11 @@
 """Host-neutral limits for one run's pending event delivery."""
 from dataclasses import dataclass
+from contextvars import ContextVar
 import math
+
+
+# Inherited only by the run's producer task, including nested async generators.
+allow_delta_batching = ContextVar("allow_delta_batching", default=True)
 
 
 @dataclass(frozen=True, slots=True)

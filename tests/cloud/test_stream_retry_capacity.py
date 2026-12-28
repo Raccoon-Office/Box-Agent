@@ -60,7 +60,7 @@ async def test_retry_keeps_its_slot_while_the_old_read_closes(
     enqueue()
     async with scheduler(db, monkeypatch, process, scope) as worker:
         try:
-            await until(reading.is_set)
+            await until(lambda: reading.is_set() and results == ["A"])
             enqueue(target=peer)
             worker.offer(peer.key)
             now = 11.0

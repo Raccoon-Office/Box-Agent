@@ -86,6 +86,7 @@ from ..tools.engine.call_contracts import (
     ToolExecutionOptions, ToolRunContext, ToolStepControl, ToolStepSummary,
 )
 from .stream_controller import (
+    DeltaBatch,
     StreamInterruptionRecovery,
     RepetitiveStreamRecovery,
     resolve_provider_stale_seconds as _kernel_resolve_provider_stale_seconds,
@@ -235,7 +236,7 @@ async def _stream_with_activity(
     wait_cancelled: Callable[[], Awaitable[None]] | None = None,
     retain_cleanup: Callable[[asyncio.Task], None] | None = None,
     _runtime_defaults: _LoopRuntimeDefaults = _DEFAULT_LOOP_RUNTIME_DEFAULTS,
-) -> AsyncIterator[StreamEvent]:
+) -> AsyncIterator[StreamEvent | DeltaBatch]:
     """Add bounded host heartbeats and stop a provider stream that is stale."""
     # Read the module default at call time (not def time) so monkeypatching
     # ``LLM_PROVIDER_STALE_SECONDS`` still takes effect and callers can pass an
@@ -244,6 +245,7 @@ async def _stream_with_activity(
         stale_seconds = _runtime_defaults.llm_provider_stale_seconds
     async with aclosing(_kernel_stream_with_activity(
         stream,
+        batch_deltas=True,
         stale_seconds=stale_seconds,
         activity_interval_seconds=_runtime_defaults.llm_activity_interval_seconds,
         wait_cancelled=wait_cancelled,
@@ -2024,45 +2026,52 @@ async def _run_agent_loop_impl(
                     async for chunk in chunks:
                         if cancelled():
                             break
-                        generated_output |= bool(
+                        generated_output |= isinstance(chunk, DeltaBatch) or bool(
                             chunk.delta or chunk.tool_calls or chunk.type == "finish"
                             or (chunk.activity or {}).get("phase") == "tool_arguments"
                         )
                         if chunk.type == "thinking":
-                            thinking_chunk_count += 1
-                            candidate = thinking_content + (chunk.delta or "")
-                            stream_repeat_pattern = (
-                                repeated_stream_pattern(candidate)
-                                if thinking_chunk_count >= STREAM_REPEAT_MIN_CHUNKS
-                                else None
-                            )
+                            parts = chunk.parts if isinstance(chunk, DeltaBatch) else (chunk.delta or "",)
+                            accepted = []
+                            for part in parts:
+                                thinking_chunk_count += 1
+                                candidate = thinking_content + part
+                                if thinking_chunk_count >= STREAM_REPEAT_MIN_CHUNKS:
+                                    stream_repeat_pattern = repeated_stream_pattern(candidate)
+                                    if stream_repeat_pattern is not None:
+                                        break
+                                thinking_content = candidate
+                                accepted.append(part)
+                            if accepted:
+                                if not thinking_header_yielded:
+                                    yield ThinkingEvent(content="", _streaming=True, _header=True)
+                                    thinking_header_yielded = True
+                                yield ThinkingEvent(content="".join(accepted), _streaming=True)
                             if stream_repeat_pattern is not None:
                                 break
-                            if not thinking_header_yielded:
-                                yield ThinkingEvent(content="", _streaming=True, _header=True)
-                                thinking_header_yielded = True
-                            thinking_content = candidate
-                            yield ThinkingEvent(content=chunk.delta or "", _streaming=True)
                         elif chunk.type == "text":
-                            text_chunk_count += 1
-                            visible_delta = signed_image_url_rewriter.feed(chunk.delta or "")
-                            candidate = text_content + visible_delta
-                            stream_repeat_pattern = (
-                                repeated_stream_pattern(candidate)
-                                if text_chunk_count >= STREAM_REPEAT_MIN_CHUNKS
-                                else None
-                            )
+                            parts = chunk.parts if isinstance(chunk, DeltaBatch) else (chunk.delta or "",)
+                            accepted = []
+                            for part in parts:
+                                text_chunk_count += 1
+                                visible_delta = signed_image_url_rewriter.feed(part)
+                                candidate = text_content + visible_delta
+                                if text_chunk_count >= STREAM_REPEAT_MIN_CHUNKS:
+                                    stream_repeat_pattern = repeated_stream_pattern(candidate)
+                                    if stream_repeat_pattern is not None:
+                                        break
+                                text_content = candidate
+                                # Hold only a possible ellipsis after tool use.
+                                if (visible_tool_call_total and len(candidate) <= 8
+                                        and candidate.strip() in {"", ".", "..", "...", "…", "……"}):
+                                    pending_prefix = candidate
+                                elif visible_delta:
+                                    accepted.append(pending_prefix + visible_delta)
+                                    pending_prefix = ""
+                            if accepted:
+                                yield ContentEvent(content="".join(accepted), _streaming=True)
                             if stream_repeat_pattern is not None:
                                 break
-                            text_content = candidate
-                            # Hold only a possible ellipsis after tool use. As soon as
-                            # real text arrives, stream the complete prefix once.
-                            if (visible_tool_call_total and len(candidate) <= 8
-                                    and candidate.strip() in {"", ".", "..", "...", "…", "……"}):
-                                pending_prefix = candidate
-                            elif visible_delta:
-                                yield ContentEvent(content=pending_prefix + visible_delta, _streaming=True)
-                                pending_prefix = ""
                         elif chunk.type == "activity" and chunk.activity:
                             yield LLMActivityEvent(step=step + 1, payload=dict(chunk.activity))
                         elif chunk.type == "finish":

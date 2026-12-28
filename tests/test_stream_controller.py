@@ -13,6 +13,154 @@ from box_agent.schema import StreamEvent
 
 
 @pytest.mark.asyncio
+async def test_one_reader_streams_a_bounded_prefix_and_stops_at_metadata():
+    readers = set()
+    emitted = []
+    ended = asyncio.Event()
+
+    async def provider():
+        try:
+            for i in range(100):
+                readers.add(asyncio.current_task())
+                emitted.append(i)
+                yield StreamEvent(type="text", delta=str(i))
+            yield StreamEvent(type="activity", activity={"phase": "tool_arguments"})
+            emitted.append(100)
+            yield StreamEvent(type="finish", finish_reason="stop")
+        finally:
+            ended.set()
+
+    async with aclosing(stream_controller.stream_with_activity(
+        provider(), stale_seconds=10, activity_interval_seconds=1,
+    )) as stream:
+        assert (await anext(stream)).delta == "0"
+        await asyncio.sleep(0)
+        assert 1 < len(emitted) <= 32
+        for i in range(1, 100):
+            assert (await anext(stream)).delta == str(i)
+        assert emitted[-1] == 99
+        assert (await anext(stream)).type == "activity"
+        assert (await anext(stream)).finish_reason == "stop"
+    assert len(readers) == 1 and ended.is_set()
+
+
+@pytest.mark.asyncio
+async def test_plain_delta_batches_preserve_fragment_order_and_control_boundaries():
+    metadata = StreamEvent(type="text", delta="special", provider_request_id="id")
+    activity = StreamEvent(type="activity", activity={"phase": "provider_stream"})
+    final = StreamEvent(type="finish", finish_reason="length")
+    original = [
+        *(StreamEvent(type="thinking", delta=str(i)) for i in range(48)),
+        *(StreamEvent(type="text", delta=str(i)) for i in range(48)),
+        metadata, activity, final,
+    ]
+
+    async def provider():
+        for chunk in original:
+            yield chunk
+
+    events = [event async for event in stream_controller.stream_with_activity(
+        provider(), stale_seconds=10, activity_interval_seconds=1, batch_deltas=True,
+    )]
+    assert events[0] is original[0]
+    assert events[-3:] == [metadata, activity, final]
+    batches = [e for e in events if isinstance(e, stream_controller.DeltaBatch)]
+    assert {e.type for e in batches} == {"text", "thinking"}
+    assert max(len(e.parts) for e in batches) <= 32
+    flattened = [(event.type, part) for event in events
+                 for part in (event.parts if isinstance(event, stream_controller.DeltaBatch) else (event.delta,))]
+    assert flattened == [(e.type, e.delta) for e in original]
+
+
+@pytest.mark.asyncio
+async def test_large_fragment_is_not_joined_to_adjacent_deltas():
+    large = "文" * 16385
+
+    async def provider():
+        for text in [*"12345678", "part", large, "tail"]:
+            yield StreamEvent(type="text", delta=text)
+
+    events = [event async for event in stream_controller.stream_with_activity(
+        provider(), stale_seconds=10, activity_interval_seconds=1, batch_deltas=True,
+    )]
+    assert [e.delta for e in events[-3:]] == ["part", large, "tail"]
+
+
+@pytest.mark.asyncio
+async def test_simultaneous_handles_respect_individual_delivery_budgets():
+    from types import SimpleNamespace
+
+    from box_agent.agent_run import AgentRunHandle
+    from box_agent.api import RunDeliveryOptions
+    from box_agent.events import DoneEvent, StopReason, ThinkingEvent
+
+    async def provider():
+        for _ in range(24):
+            yield StreamEvent(type="thinking", delta="x" * 64)
+
+    async def run():
+        async for event in stream_controller.stream_with_activity(
+            provider(), stale_seconds=10, activity_interval_seconds=1, batch_deltas=True,
+        ):
+            text = "".join(event.parts) if isinstance(event, stream_controller.DeltaBatch) else event.delta
+            yield ThinkingEvent(content=text, _streaming=True)
+        yield DoneEvent(stop_reason=StopReason.END_TURN, final_content="")
+
+    async def collect(options):
+        handle = AgentRunHandle.for_run(
+            state=SimpleNamespace(), run_id="r", events_factory=run, delivery_options=options,
+        )
+        return [e.payload.content async for e in handle.events() if isinstance(e.payload, ThinkingEvent)]
+
+    small, normal = await asyncio.gather(collect(RunDeliveryOptions(max_bytes=512)), collect(None))
+    assert small == ["x" * 64] * 24
+    assert "".join(normal) == "".join(small)
+    assert len(normal) < len(small)
+
+
+@pytest.mark.asyncio
+async def test_batch_flushes_before_provider_heartbeat_and_propagates_late_error():
+    release = asyncio.Event()
+
+    async def provider():
+        for i in range(8):
+            yield StreamEvent(type="text", delta=str(i))
+        await asyncio.sleep(.001)
+        yield StreamEvent(type="text", delta="tail")
+        await release.wait()
+        yield StreamEvent(type="text", delta="more")
+        raise ValueError("provider error")
+
+    async with aclosing(stream_controller.stream_with_activity(
+        provider(), stale_seconds=5, activity_interval_seconds=2, batch_deltas=True,
+    )) as stream:
+        assert [(await anext(stream)).delta for _ in range(8)] == list("01234567")
+        assert (await asyncio.wait_for(anext(stream), 1)).delta == "tail"
+        release.set()
+        assert (await anext(stream)).delta == "more"
+        with pytest.raises(ValueError, match="provider error"):
+            await anext(stream)
+
+
+@pytest.mark.asyncio
+async def test_close_cancels_prefetch_blocked_by_a_full_buffer():
+    closed = asyncio.Event()
+
+    async def provider():
+        try:
+            while True:
+                yield StreamEvent(type="text", delta="x" * 8192)
+        finally:
+            closed.set()
+
+    async with aclosing(stream_controller.stream_with_activity(
+        provider(), stale_seconds=10, activity_interval_seconds=1, batch_deltas=True,
+    )) as stream:
+        assert len((await anext(stream)).delta) == 8192
+    assert closed.is_set()
+
+
+@pytest.mark.asyncio
 async def test_slow_consumer_does_not_spend_next_provider_read_deadline(monkeypatch):
     now = 0.0
     monkeypatch.setattr(stream_controller, "perf_counter", lambda: now)

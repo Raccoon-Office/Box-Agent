@@ -172,7 +172,7 @@ async def test_acp_cancel_chunk_race_waits_for_http_cleanup(
         async def complete_read_and_cancel(tasks, **kwargs):
             is_stream_wait = any(
                 "RunControl.wait_cancelled" in getattr(task.get_coro(), "__qualname__", "")
-                for task in tasks
+                for task in tasks if isinstance(task, asyncio.Task)
             )
             if not is_stream_wait:
                 return await real_wait(tasks, **kwargs)

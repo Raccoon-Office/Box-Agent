@@ -1267,6 +1267,17 @@ async def test_repetitive_stream_is_aborted_before_it_floods_history():
 
 
 @pytest.mark.asyncio
+async def test_repetition_inside_a_delta_batch_is_detected_before_unrelated_suffix():
+    prefix = [f"part{i} " for i in range(10)]
+    repeated = "`</think>`\n\n"
+    llm = ChunkedStreamLLM(prefix + [repeated] * 8 + ["should not reach the user"])
+    events = await collect(run_agent_loop(llm=llm, messages=_msgs(), tools={}, max_steps=5))
+    visible = "".join(e.content for e in events if isinstance(e, ContentEvent))
+    assert visible == ("".join(prefix) + repeated * 7) * 2
+    assert any(isinstance(e, ErrorEvent) and "repetitive output" in e.message for e in events)
+
+
+@pytest.mark.asyncio
 async def test_written_plan_does_not_require_a_second_model_call_or_a_plan_tool():
     from box_agent.kernel.loop import _latest_user_text
 
