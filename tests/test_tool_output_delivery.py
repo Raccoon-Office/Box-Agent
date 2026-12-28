@@ -455,10 +455,41 @@ async def test_progress_counts_silent_job_success_once(tmp_path, delivery, statu
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("size, expected", [(4, 0), (4096, 1)])
-async def test_progress_counts_only_unread_output_after_job_notice(tmp_path, size, expected):
+@pytest.mark.parametrize("order, status, expected", [
+    ("kill-read", "completed", 1),
+    ("read-kill", "completed", 1),
+    ("kill-kill", "completed", 1),
+    ("kill-read", "failed", 0),
+    ("kill-kill", "cancelled", 0),
+    ("kill-kill", "running", 1),
+])
+async def test_progress_counts_silent_completion_once_across_job_controls(tmp_path, order, status, expected):
     from box_agent.injections import InjectionManager
-    from box_agent.tools.jobs import BackgroundJobRegistry, JobOutputTool
+    from box_agent.tools.jobs import BackgroundJobRegistry, JobKillTool, JobOutputTool
+
+    jobs, queue = BackgroundJobRegistry(), InjectionManager()
+    jobs.bind_run(inject_queue=queue)
+    job = jobs.register_job(kind="bash", label="check")
+    if status != "running":
+        jobs.settle(job.job_id, status=status, cause="producer", exit_code=0 if status == "completed" else 1)
+    progress = TodoProgress(open_items=(("1", "in_progress"),))
+    tools = {"kill": JobKillTool(job_registry=jobs), "read": JobOutputTool(job_registry=jobs)}
+    for action in order.split("-"):
+        tool = tools[action]
+        result = await tool.execute(job_id=job.job_id)
+        event = process_tool_result(replace(_pipeline(tmp_path, result), tool_name=tool.name)).events[0]
+        assert event.success and event.raw_output["job"]["status"] == ("cancelled" if status == "running" else status)
+        assert queue.empty()
+        progress.observe(event)
+        assert progress.operations == expected and progress.reminder() is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("size, expected", [(4, 0), (4096, 1)])
+@pytest.mark.parametrize("kill_first", [False, True])
+async def test_progress_counts_only_unread_output_after_job_notice(tmp_path, size, expected, kill_first):
+    from box_agent.injections import InjectionManager
+    from box_agent.tools.jobs import BackgroundJobRegistry, JobKillTool, JobOutputTool
 
     jobs, queue = BackgroundJobRegistry(), InjectionManager()
     jobs.bind_run(inject_queue=queue)
@@ -469,10 +500,10 @@ async def test_progress_counts_only_unread_output_after_job_notice(tmp_path, siz
     jobs.mark_notice_committed(job.job_id)
     reader = JobOutputTool(job_registry=jobs)
     progress = TodoProgress(open_items=(("1", "in_progress"),))
-    for _ in range(2):
-        result = await reader.execute(job_id=job.job_id)
-        assert result.content.startswith(final.content)
-        progress.observe(process_tool_result(replace(_pipeline(tmp_path, result), tool_name=reader.name)).events[0])
+    for tool in (JobKillTool(job_registry=jobs) if kill_first else reader, reader):
+        result = await tool.execute(job_id=job.job_id)
+        assert final.content in result.content
+        progress.observe(process_tool_result(replace(_pipeline(tmp_path, result), tool_name=tool.name)).events[0])
         assert progress.operations == expected
 
 
