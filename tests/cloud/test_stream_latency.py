@@ -4,9 +4,113 @@ from types import SimpleNamespace
 
 import pytest
 
+from box_agent.agent_run import AgentRunHandle
 from box_agent.cloud.__main__ import Settings
-from box_agent.events import ContentEvent
+from box_agent.cloud.live import current
+from box_agent.events import ContentEvent, DoneEvent, StopReason, ThinkingEvent, ToolCallResult, ToolCallStart
+from test_runtime import Model, host
 from test_worker import Gate, setup
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("padding,expected", [("", 64), ("大" * 12000, 2)], ids=["count", "bytes"])
+async def test_ready_events_keep_order_and_yield_between_bounded_batches(db, batch, padding, expected):
+    payloads = [ContentEvent("a"), ContentEvent(padding or "b"), ThinkingEvent(padding),
+                *[ContentEvent("c") for _ in range(100)], ToolCallStart("id", "read", {}),
+                ToolCallResult("id", "read", True, "ok"), ContentEvent("d"),
+                DoneEvent(stop_reason=StopReason.END_TURN, final_content="d")]
+
+    async def stream():
+        for payload in payloads:
+            yield payload
+
+    handle = AgentRunHandle.for_run(state=SimpleNamespace(), run_id="r", events_factory=stream)
+    await handle.result(consume_events=False)
+    observed, checkpoints, sent = [], [], []
+
+    def observe(event):
+        if not observed:
+            asyncio.get_running_loop().call_soon(lambda: checkpoints.append(len(observed)))
+        observed.append(event)
+        return {}
+
+    async def send(kind, data):
+        sent.append((kind, data.get("delta", "")))
+
+    token = current.set(SimpleNamespace(display=SimpleNamespace(observe=observe), send=send))
+    try:
+        await host(db, Model())._stream(batch, handle, None, {})
+    finally:
+        current.reset(token)
+        await handle.aclose()
+    assert observed == payloads
+    assert checkpoints == [expected]
+    assert sent[0] == ("text", "a")
+    assert "".join(text for _, text in sent[:-3]) == "a" + (padding or "b") + "c" * 100
+    assert sent[-3:] == [("tool.start", ""), ("tool.end", ""), ("text", "d")]
+
+
+@pytest.mark.asyncio
+async def test_cancellation_interrupts_a_backlog_without_visible_output(db, batch):
+    async def stream():
+        for _ in range(200):
+            yield ThinkingEvent("pending")
+        yield DoneEvent(stop_reason=StopReason.END_TURN, final_content="")
+
+    handle = AgentRunHandle.for_run(state=SimpleNamespace(), run_id="r", events_factory=stream)
+    await handle.result(consume_events=False)
+    observed = []
+
+    def observe(event):
+        if not observed:
+            asyncio.get_running_loop().call_soon(consumer.cancel)
+        observed.append(event)
+
+    token = current.set(SimpleNamespace(display=SimpleNamespace(observe=observe)))
+    try:
+        consumer = asyncio.create_task(host(db, Model())._stream(batch, handle, None, {}))
+        with pytest.raises(asyncio.CancelledError):
+            await consumer
+        assert len(observed) == 64
+    finally:
+        current.reset(token)
+        await handle.aclose()
+
+
+@pytest.mark.asyncio
+async def test_stalled_channel_flushes_then_cancels_pending_read(db, batch):
+    flushed = asyncio.Event()
+    closed = asyncio.Event()
+    sent = []
+
+    async def stream():
+        try:
+            yield ContentEvent("a")
+            yield ContentEvent("b")
+            await asyncio.Event().wait()
+        finally:
+            closed.set()
+
+    async def send(kind, data):
+        sent.append(data["delta"])
+        if len(sent) == 2:
+            flushed.set()
+
+    handle = AgentRunHandle.for_run(state=SimpleNamespace(), run_id="r", events_factory=stream)
+    token = current.set(SimpleNamespace(display=SimpleNamespace(observe=lambda _: {}), send=send))
+    consumer = asyncio.create_task(host(db, Model())._stream(batch, handle, None, {}))
+    try:
+        await asyncio.wait_for(flushed.wait(), 2)
+        assert sent == ["a", "b"] and not closed.is_set()
+        consumer.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await consumer
+        assert closed.is_set()
+    finally:
+        current.reset(token)
+        consumer.cancel()
+        await asyncio.gather(consumer, return_exceptions=True)
+        await handle.aclose()
 
 
 @pytest.mark.asyncio

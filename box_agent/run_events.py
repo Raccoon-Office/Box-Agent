@@ -42,6 +42,22 @@ class RunEventChannel:
     def pending_bytes(self) -> int:
         return self._pending_bytes
 
+    def ready_count(self, *, max_events: int, max_bytes: int) -> int:
+        """Size of the ready FIFO prefix, without releasing producer capacity."""
+        if max_events < 1 or max_bytes < 1:
+            raise ValueError("batch limits must be positive")
+        count = 0
+        for _, size in self._queue:
+            # An event admitted by the channel is indivisible, even if it
+            # exceeds the consumer's scheduling budget on its own.
+            if count and size > max_bytes:
+                break
+            count += 1
+            max_bytes -= size
+            if count == max_events or max_bytes <= 0:
+                break
+        return count
+
     def _check_open(self) -> None:
         if self._closed:
             raise RunDeliveryError("run event channel is closed")

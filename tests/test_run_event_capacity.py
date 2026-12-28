@@ -13,6 +13,28 @@ from box_agent.run_events import (
 
 
 @pytest.mark.asyncio
+async def test_ready_prefix_respects_envelope_bytes_without_releasing_capacity():
+    channel = RunEventChannel(RunDeliveryOptions(max_events=3))
+    assert channel.ready_count(max_events=3, max_bytes=1024) == 0
+    for _ in range(3):
+        await channel.publish("r", ContentEvent("中文"))
+    size = channel.pending_bytes // 3
+    blocked = asyncio.create_task(channel.publish("r", ContentEvent("next")))
+    await asyncio.sleep(0)
+    assert channel.ready_count(max_events=2, max_bytes=size * 3) == 2
+    assert channel.ready_count(max_events=3, max_bytes=size * 2) == 2
+    assert channel.ready_count(max_events=3, max_bytes=size * 2 - 1) == 1
+    assert channel.ready_count(max_events=3, max_bytes=1) == 1
+    assert channel.pending_bytes == 3 * size and not blocked.done()
+    assert [(await channel.get()).sequence for _ in range(2)] == [1, 2]
+    await asyncio.wait_for(blocked, 1)
+    channel.close()
+    assert channel.ready_count(max_events=10, max_bytes=4096) == 2
+    assert [(await channel.get()).sequence for _ in range(2)] == [3, 4]
+    assert await channel.get() is channel.END
+
+
+@pytest.mark.asyncio
 async def test_count_backpressure_waits_until_low_watermark():
     channel = RunEventChannel(RunDeliveryOptions(max_events=4))
     for _ in range(4):

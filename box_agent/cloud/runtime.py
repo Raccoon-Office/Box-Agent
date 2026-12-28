@@ -498,9 +498,23 @@ class AgentRuntime:
                 buffered_bytes = 0
 
         events = aiter(handle.events())
+        ready_count = getattr(handle, "ready_event_count", None)
+        remaining = 0
+        draining = False
         while True:
+            # A single reader owns this prefix. Keep callbacks and capacity
+            # release in events() order, yielding between bounded batches.
+            if not remaining and ready_count is not None:
+                remaining = ready_count(max_events=64, max_bytes=64 * 1024)
+                if remaining and draining:
+                    await asyncio.sleep(0)
+                draining = bool(remaining)
+            if chunks and time.monotonic() - last >= .08:
+                await flush()
             try:
-                if not chunks:
+                if remaining or not chunks:
+                    if remaining:
+                        remaining -= 1
                     envelope = await anext(events)
                 else:
                     # A stalled generation must not hold the last deltas. Keep

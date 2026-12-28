@@ -266,6 +266,10 @@ class AgentRunHandle:
                 self._result_future.set_result(self._collector.result)
             self._channel.close()
 
+    def ready_event_count(self, *, max_events: int, max_bytes: int) -> int:
+        """How many events the sole events() consumer can read without waiting."""
+        return self._channel.ready_count(max_events=max_events, max_bytes=max_bytes)
+
     async def events(self) -> AsyncIterator[EventEnvelope]:
         """Yield ordered event envelopes for this run."""
 
