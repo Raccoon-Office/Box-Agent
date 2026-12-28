@@ -105,7 +105,10 @@ async def _discover_files(operation, *args, fallback=None, **kwargs):
 
 
 def _needs_workspace_diff(call: ToolCallRecord) -> bool:
-    return bool(call.server_name) or call.name not in _RESULT_ONLY_TOOLS
+    # A host extension can reuse a built-in name without its result contract.
+    return bool(call.server_name) or call.name not in _RESULT_ONLY_TOOLS or not (
+        type(call.target).__module__.startswith("box_agent.tools.")
+    )
 
 
 class DefaultToolEngine:

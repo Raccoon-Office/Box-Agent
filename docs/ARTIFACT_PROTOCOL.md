@@ -113,9 +113,12 @@ unrelated publication/intermediate history. Internal-path
 classification is relative to the workspace: a workspace itself beneath the
 user's `.box-agent` profile still contains ordinary deliverables.
 
-Tools with explicit results check the target, its ancestors and the workspace
-metadata store for intermediate files. Script and extension discovery also
-searches nested stores and legacy markers for moved or copied assets.
+Ordinary reads and missing references skip directory traversal. Explicitly
+published files use their own publication decision. An existing unmarked candidate
+can be a copy of a private asset, so discovery enumerates metadata names in
+the workspace, including nested stores and legacy markers. This lookup does
+not collect signatures or stat unrelated business files. If it cannot complete
+within its budget, keep the tool result and omit the unverified file card.
 Legacy adjacent sidecars and `.artifact-delivery.json` scopes remain readable.
 Existing markers are not rewritten or deleted; later metadata updates use the
 internal store. This storage change

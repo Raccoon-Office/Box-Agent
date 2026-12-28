@@ -117,3 +117,84 @@ def test_receipts_reject_replaced_files_and_paths_outside_workspace(tmp_path):
         {"path": name, "after_sha256": digest} for name in ("report.txt", "../other.txt")
     ]}
     assert artifact_results._receipt_signatures(str(root), raw) == {}
+
+
+@pytest.mark.parametrize("marker", ["legacy", "nested"])
+@pytest.mark.parametrize("same_directory", [False, True])
+@pytest.mark.asyncio
+async def test_copied_intermediates_keep_provenance_across_stores(tmp_path, scans, marker, same_directory):
+    source = tmp_path / "render"
+    source.mkdir()
+    original = source / "working.png"
+    original.write_bytes(b"private")
+    if marker == "nested":
+        write_metadata(original, {"type": "intermediate_asset"}, source)
+    else:
+        (source / ".working.png.artifact.json").write_text('{"type":"intermediate_asset"}')
+    copy = (source if same_directory else tmp_path) / "copy.png"
+    copy.write_bytes(original.read_bytes())
+    (tmp_path / "report.png").write_bytes(b"visible")
+    (tmp_path / "notes.txt").write_text(f"[{copy.relative_to(tmp_path).as_posix()}] [report.png]")
+    _, files = await run(tmp_path, [ReadTool(str(tmp_path))], call("read_file", 0, path="notes.txt"))
+    assert files == [("read_file-0", "report.png", "supporting")]
+    assert scans == []
+
+
+@pytest.mark.asyncio
+async def test_extension_reusing_builtin_name_still_reports_plain_path(tmp_path, scans):
+    async def produce(version):
+        (tmp_path / "custom.txt").write_text("new")
+        return ToolResult(success=True, content="wrote custom.txt")
+
+    _, files = await run(tmp_path, [ScriptTool("write_file", tmp_path, handler=produce)],
+                         call("write_file", 0, version=1))
+    assert files == [("write_file-0", "custom.txt", "supporting")]
+    assert sum(not metadata for _, metadata in scans) == 2
+
+
+@pytest.mark.asyncio
+async def test_ordinary_read_and_missing_references_never_walk(tmp_path, monkeypatch):
+    (tmp_path / "notes.txt").write_text("[missing.png]")
+
+    def unexpected(*args, **kwargs):
+        pytest.fail("ordinary reads must not enumerate workspace directories")
+
+    monkeypatch.setattr(artifact_results.os, "walk", unexpected)
+    _, files = await run(tmp_path, [ReadTool(str(tmp_path)), TodoReadTool(TodoStore())],
+                         call("todo_read", 0), call("read_file", 1, path="notes.txt"))
+    assert files == []
+
+
+@pytest.mark.asyncio
+async def test_metadata_check_never_stats_unrelated_business_files(tmp_path, monkeypatch, scans):
+    from pathlib import Path
+
+    unrelated = tmp_path / "unrelated" / "large.txt"
+    unrelated.parent.mkdir()
+    unrelated.write_text("other data")
+    (tmp_path / "chart.png").write_bytes(b"chart")
+    (tmp_path / "notes.txt").write_text("[chart.png]")
+    original = Path.stat
+
+    def checked(path, *args, **kwargs):
+        if path == unrelated:
+            pytest.fail("metadata lookup must not stat business files")
+        return original(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "stat", checked)
+    _, files = await run(tmp_path, [ReadTool(str(tmp_path))], call("read_file", 0, path="notes.txt"))
+    assert files == [("read_file-0", "chart.png", "supporting")]
+    assert scans == []
+
+
+@pytest.mark.asyncio
+async def test_incomplete_metadata_lookup_does_not_expose_copy_or_lose_result(tmp_path, monkeypatch, scans):
+    for name in ("one.png", "two.png"):
+        write_metadata(tmp_path / name, {"type": "intermediate_asset"}, tmp_path)
+    (tmp_path / "copy.png").write_bytes(b"unknown")
+    (tmp_path / "notes.txt").write_text("[copy.png]")
+    monkeypatch.setenv("BOX_AGENT_ARTIFACT_SCAN_MAX_FILES", "1")
+    results, files = await run(tmp_path, [ReadTool(str(tmp_path))], call("read_file", 0, path="notes.txt"))
+    assert "[copy.png]" in results[0].content
+    assert files == []
+    assert scans == []
