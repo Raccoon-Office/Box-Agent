@@ -175,8 +175,8 @@ class JobOutputTool(_BaseJobTool):
                 "timed_out": read_result.timed_out,
             },
         )
-        # The displayed placeholder can itself be genuine process output.
-        result._empty_job_poll = not read_result.output
+        # The first successful completion can be meaningful even without stdout.
+        result._empty_job_poll = not read_result.job.record_output_delivery(read_result.output)
         return result
 
 
@@ -284,4 +284,8 @@ class JobKillTool(_BaseJobTool):
         else:
             summary = f"Job {job.job_id} had already finished."
         body = f"{summary}\n{remaining}".strip() if remaining else summary
-        return self._format_result(job, body, extra_raw={"was_active": was_active})
+        result = self._format_result(job, body, extra_raw={"was_active": was_active})
+        # Stopping a live job is an action. For an already finished job this is just a read.
+        has_update = job.record_output_delivery(remaining)
+        result._empty_job_poll = not was_active and not has_update
+        return result

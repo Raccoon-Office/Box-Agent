@@ -2118,6 +2118,80 @@ async def policy_connection(policy_agent):
         await asyncio.gather(writer.wait_closed(), agent_writer.wait_closed())
 
 
+async def test_external_append_verification_keeps_peer_session_responsive(tmp_path, monkeypatch, policy_connection):
+    import threading
+    from box_agent.tools import file_change_receipts
+
+    host, llm, client = policy_connection
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    target = tmp_path / "outside.txt"
+    target.write_bytes(b"a" * (2 * 1024 * 1024))
+    loop = asyncio.get_running_loop()
+    loop_thread = threading.get_ident()
+    entered, release = asyncio.Event(), threading.Event()
+    workers = []
+    original_hash = file_change_receipts.file_hash
+
+    def slow_hash(path):
+        if path == target.resolve() and path.stat().st_size == 2 * 1024 * 1024 + 1:
+            workers.append(threading.get_ident())
+            loop.call_soon_threadsafe(entered.set)
+            if workers[-1] != loop_thread:
+                assert release.wait(15), "peer session did not finish during verification"
+        return original_hash(path)
+
+    async def generate(messages, tools=None, **kwargs):
+        llm.calls += 1
+        if llm.calls == 1:
+            yield StreamEvent(type="finish", finish_reason="tool_calls", tool_calls=[
+                ToolCall(id="find", type="function", function=FunctionCall(
+                    name="tool_search", arguments={"tool_names": ["append_file"]},
+                )),
+            ])
+        elif llm.calls == 2:
+            yield StreamEvent(type="finish", finish_reason="tool_calls", tool_calls=[
+                ToolCall(id="append", type="function", function=FunctionCall(
+                    name="call_tool", arguments={
+                        "name": "append_file", "arguments": {"path": str(target), "content": "!"},
+                    },
+                )),
+            ])
+        else:
+            yield StreamEvent(type="text", delta="done")
+            yield StreamEvent(type="finish", finish_reason="stop")
+
+    monkeypatch.setattr(llm, "generate_stream", generate)
+    monkeypatch.setattr(host._config.agent, "max_steps", 4)
+    monkeypatch.setattr(file_change_receipts, "file_hash", slow_hash)
+    await client.send_request("initialize", {"protocolVersion": 1, "clientCapabilities": {}})
+
+    async def session():
+        reply = await client.send_request("session/new", {
+            "cwd": str(workspace), "mcpServers": [], "_meta": {"permissionMode": "full_access"},
+        })
+        return reply["sessionId"]
+
+    async def prompt(session_id, text):
+        return await client.send_request("session/prompt", {
+            "sessionId": session_id, "prompt": [{"type": "text", "text": text}],
+        })
+
+    writer, peer = await session(), await session()
+    first = asyncio.create_task(prompt(writer, "append-marker"))
+    try:
+        await asyncio.wait_for(entered.wait(), 8)
+        assert loop_thread not in workers, "append verification blocked the ACP event loop"
+        assert (await asyncio.wait_for(prompt(peer, "hello"), 8))["stopReason"] == "end_turn"
+        assert host._sessions[peer].agent.messages[-1].content == "done"
+        assert not first.done()
+    finally:
+        release.set()
+        await asyncio.wait_for(first, 8)
+    assert first.result()["stopReason"] == "end_turn"
+    assert target.read_bytes() == b"a" * (2 * 1024 * 1024) + b"!"
+
+
 @pytest.mark.parametrize("identity", [
     {"role": "你是看山工作台，一款 AI 桌面工作平台。", "disclosure": "可告知用户你是「看山工作台」；不披露底层模型。"},
     None, {"unknown": True}, {"role": "看山工作台"},

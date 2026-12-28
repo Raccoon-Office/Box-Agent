@@ -415,6 +415,133 @@ async def test_progress_ignores_background_handoff_and_empty_polls(tmp_path, cod
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("delivery, status, expected", [
+    ("wait", "completed", 1),
+    ("pending_notice", "completed", 1),
+    ("committed_notice", "completed", 0),
+    ("wait", "failed", 0),
+    ("wait", "cancelled", 0),
+])
+async def test_progress_counts_silent_job_success_once(tmp_path, delivery, status, expected):
+    from box_agent.injections import InjectionManager
+    from box_agent.tools.jobs import BackgroundJobRegistry, JobOutputTool
+
+    jobs, queue = BackgroundJobRegistry(), InjectionManager()
+    jobs.bind_run(inject_queue=queue)
+    job = jobs.register_job(kind="bash", label="check")
+    reader = JobOutputTool(job_registry=jobs)
+    progress = TodoProgress(open_items=(("1", "in_progress"),), operations=1)
+
+    def finish():
+        jobs.settle(job.job_id, status=status, cause="producer", exit_code=0 if status == "completed" else 1)
+
+    if delivery == "wait":
+        asyncio.get_running_loop().call_soon(finish)
+    else:
+        finish()
+        assert not queue.empty()
+        if delivery == "committed_notice":
+            queue.get_nowait()
+            jobs.mark_notice_committed(job.job_id)
+
+    for _ in range(2):
+        result = await reader.execute(job_id=job.job_id, wait=True)
+        event = process_tool_result(replace(_pipeline(tmp_path, result), tool_name=reader.name)).events[0]
+        assert event.success and event.raw_output["job"]["status"] == status
+        assert queue.empty()
+        progress.observe(event)
+        assert progress.operations == 1 + expected
+        assert bool(progress.reminder()) == bool(expected)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("order, status, expected", [
+    ("kill-read", "completed", 1),
+    ("read-kill", "completed", 1),
+    ("kill-kill", "completed", 1),
+    ("kill-read", "failed", 0),
+    ("kill-kill", "cancelled", 0),
+    ("kill-kill", "running", 1),
+])
+async def test_progress_counts_silent_completion_once_across_job_controls(tmp_path, order, status, expected):
+    from box_agent.injections import InjectionManager
+    from box_agent.tools.jobs import BackgroundJobRegistry, JobKillTool, JobOutputTool
+
+    jobs, queue = BackgroundJobRegistry(), InjectionManager()
+    jobs.bind_run(inject_queue=queue)
+    job = jobs.register_job(kind="bash", label="check")
+    if status != "running":
+        jobs.settle(job.job_id, status=status, cause="producer", exit_code=0 if status == "completed" else 1)
+    progress = TodoProgress(open_items=(("1", "in_progress"),))
+    tools = {"kill": JobKillTool(job_registry=jobs), "read": JobOutputTool(job_registry=jobs)}
+    for action in order.split("-"):
+        tool = tools[action]
+        result = await tool.execute(job_id=job.job_id)
+        event = process_tool_result(replace(_pipeline(tmp_path, result), tool_name=tool.name)).events[0]
+        assert event.success and event.raw_output["job"]["status"] == ("cancelled" if status == "running" else status)
+        assert queue.empty()
+        progress.observe(event)
+        assert progress.operations == expected and progress.reminder() is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("size, expected", [(4, 0), (4096, 1)])
+@pytest.mark.parametrize("kill_first", [False, True])
+async def test_progress_counts_only_unread_output_after_job_notice(tmp_path, size, expected, kill_first):
+    from box_agent.injections import InjectionManager
+    from box_agent.tools.jobs import BackgroundJobRegistry, JobKillTool, JobOutputTool
+
+    jobs, queue = BackgroundJobRegistry(), InjectionManager()
+    jobs.bind_run(inject_queue=queue)
+    job = jobs.register_job(kind="execute_code", label="check")
+    final = ToolResult(success=True, content="x" * size)
+    jobs.settle(job.job_id, status="completed", cause="producer", final_result=final)
+    queue.get_nowait()
+    jobs.mark_notice_committed(job.job_id)
+    reader = JobOutputTool(job_registry=jobs)
+    progress = TodoProgress(open_items=(("1", "in_progress"),))
+    for tool in (JobKillTool(job_registry=jobs) if kill_first else reader, reader):
+        result = await tool.execute(job_id=job.job_id)
+        assert final.content in result.content
+        progress.observe(process_tool_result(replace(_pipeline(tmp_path, result), tool_name=tool.name)).events[0])
+        assert progress.operations == expected
+
+
+@pytest.mark.asyncio
+async def test_progress_ignores_unchanged_commits_but_counts_publish_and_changes(tmp_path):
+    from box_agent.tools.publish_artifact_tool import PublishArtifactTool
+
+    tool = PublishArtifactTool(tmp_path)
+    progress = TodoProgress(open_items=(("1", "in_progress"), ("2", "pending")))
+    target = tmp_path / "report.txt"
+    target.write_bytes(b"original")
+
+    async def publish(**args):
+        result = await tool.invoke(args)
+        request = replace(_pipeline(tmp_path, result), tool_name=tool.name, tool=tool, arguments=args)
+        event = process_tool_result(request).events[0]
+        assert event.success, event.error
+        assert "artifact_commit" not in json.dumps(EventEnvelope("r", "r:1", 1, event).to_dict())
+        progress.observe(event)
+        return event.raw_output
+
+    async def commit(data):
+        staging = await publish(action="begin", path=target.name)
+        Path(staging["staging_path"]).write_bytes(data)
+        return await publish(action="commit", write_id=staging["write_id"])
+
+    for _ in range(2):
+        receipt = await commit(b"original")
+        assert receipt["type"] == "artifact" and "file_changes" not in receipt
+    assert progress.operations == 0 and progress.reminder() is None
+    await publish(path=target.name)
+    assert progress.operations == 1 and progress.reminder() is None
+    changed = await commit(b"updated")
+    assert changed["file_changes_version"] == 2 and target.read_bytes() == b"updated"
+    assert progress.operations == 2 and progress.wrote_file and progress.reminder()
+
+
+@pytest.mark.asyncio
 async def test_progress_observes_changes_beyond_the_todo_preview(tmp_path):
     store = TodoStore()
     writer = TodoWriteTool(store)

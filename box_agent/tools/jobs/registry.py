@@ -229,6 +229,7 @@ class BackgroundJob:
     _cancel_cause: JobCause | None = field(default=None, repr=False)
     _discard_on_cancel: bool = field(default=False, repr=False)
     _run_token: object | None = field(default=None, repr=False)
+    _completion_delivered: bool = field(default=False, init=False, repr=False, compare=False)
 
     @property
     def unread_bytes(self) -> int:
@@ -259,6 +260,16 @@ class BackgroundJob:
 
     def take_new_lines(self) -> list[str]:
         return self.output.take_lines()
+
+    def record_output_delivery(self, output: str) -> bool:
+        """Return whether a job control delivered new output or the first successful completion."""
+        if self.is_active:
+            return bool(output)
+        if self._completion_delivered:
+            # Streams are consumed incrementally, but stored final results can be replayed.
+            return bool(output) and self.final_result is None
+        self._completion_delivered = True
+        return self.status == "completed" or bool(output)
 
     async def wait(
         self, timeout: float, *, deliver_output: bool, steer: asyncio.Event | None = None,
@@ -850,6 +861,8 @@ class BackgroundJobRegistry:
         job = self._jobs.get(job_id)
         if job is not None:
             job.notice_pending = False
+            # A preview still leaves the full stored result for a later read.
+            job._completion_delivered = not job._unread_result_bytes
             if job._notice_output is not None:
                 job._notice_output.close()
                 job._notice_output = None
