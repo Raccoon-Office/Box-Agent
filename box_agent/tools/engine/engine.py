@@ -350,7 +350,7 @@ class DefaultToolEngine:
         if budget.pending_deliverable_guidance:
             guidance.extend(budget.pending_deliverable_guidance)
             budget.pending_deliverable_guidance.clear()
-        if notice := self._wait_guidance.take():
+        if notice := self._wait_guidance.take(self._job_registry):
             guidance.append(notice)
         return guidance
 

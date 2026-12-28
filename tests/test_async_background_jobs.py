@@ -405,6 +405,48 @@ async def test_turn_stays_open_for_turn_job_and_delivers_completion_notice(tmp_p
     assert inject_queue.terminal_receipts() == []
 
 
+@pytest.mark.parametrize("mode", ["turn", "runtime", "mixed", "worker"])
+async def test_wait_guidance_distinguishes_service_readiness_from_job_completion(tmp_path, mode):
+    registry = BackgroundJobRegistry()
+    tools = {"job_output": JobOutputTool(job_registry=registry)}
+
+    def respond(step, messages, _tools):
+        if step == 1:
+            registry.register_job(
+                kind="bash", label="target", job_id="target", service=mode != "worker",
+                lifetime="runtime" if mode == "runtime" else "turn",
+            )
+            if mode == "mixed":
+                registry.register_job(kind="bash", label="export")
+        if step <= 3:
+            return _reply(tool_calls=[ToolCall(
+                type="function", id=f"poll-{step}",
+                function=FunctionCall(name="job_output", arguments={"job_id": "target"}),
+            )])
+        for job in registry.blocking_turn_jobs():
+            registry.settle(job.job_id, status="completed", cause="producer")
+        return _reply(content="Done.")
+
+    llm = _ScriptedLLM(respond)
+    try:
+        events = await asyncio.wait_for(_collect_events(run_agent_loop(
+            _services=_services_for(llm, tools), messages=[Message(role="user", content="Check progress.")],
+            workspace_dir=str(tmp_path),
+        )), timeout=3)
+        assert events[-1].stop_reason == StopReason.END_TURN
+        notice = llm.calls[3][-1].content
+        assert "结果没有变化" in notice
+        if mode == "worker":
+            assert "自动唤醒" in notice
+        else:
+            assert "自动唤醒" not in notice and "停止调用工具" not in notice
+            assert "服务" in notice and "job_output" in notice and "端口" in notice
+            if mode == "mixed":
+                assert "普通后台任务完成后会自动通知" in notice
+    finally:
+        await registry.cancel_all(cause="shutdown")
+
+
 @pytest.mark.parametrize("explicit_stop", [False, True])
 async def test_preview_service_allows_empty_reply_recovery_and_cleanup(tmp_path, explicit_stop):
     registry = BackgroundJobRegistry()
