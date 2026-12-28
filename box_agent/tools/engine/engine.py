@@ -830,11 +830,14 @@ class DefaultToolEngine:
             and (result.raw_output or {}).get("code") not in {"INVALID_TOOL_SCHEMA", "INVALID_TOOL_ARGUMENTS"}
         )
         deferred = (result.raw_output or {}).get("code") in {"BACKGROUND_JOB_STARTED", "BACKGROUND_JOB_PROMOTED"}
-        # Invalid receipt arguments never reach execute(), but still consume
-        # a correction. Keep the original execution result for hooks and logs.
+        # Delegated reads can fail validation before on_invoke. Count retries
+        # without marking a rejected read as executed or charging its parent.
         if (call.executed and not deferred) or (
-            call.invoked and isinstance(call.target, ReportExecutionResultTool)
-            and (result.raw_output or {}).get("code") == "INVALID_TOOL_ARGUMENTS"
+            (result.raw_output or {}).get("code") == "INVALID_TOOL_ARGUMENTS"
+            and (
+                (call.allowed and call.name == "read_file" and isinstance(call.target, ReadTool))
+                or (call.invoked and isinstance(call.target, ReportExecutionResultTool))
+            )
         ):
             result = self._budget.record_outcome(call, result)
         if control.result_transform is not None:

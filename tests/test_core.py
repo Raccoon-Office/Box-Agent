@@ -3279,6 +3279,49 @@ async def test_empty_step_summary_is_not_saved_and_closes_its_step(content, thin
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("delegated", [False, True])
+@pytest.mark.parametrize("invalid", [{"limit300": 400}, {"limit": 0}])
+async def test_read_file_rejects_bad_arguments_and_accepts_corrected_page(tmp_path, delegated, invalid):
+    from box_agent.tools.delegated_budget import DelegatedBudget, bind_budgets
+
+    (tmp_path / "input.txt").write_text("first\nsecond\nthird\n")
+    tool = ReadTool(workspace_dir=str(tmp_path), allow_full_access=False)
+
+    def read(index, fields):
+        return LLMResponse(content="", finish_reason="tool", tool_calls=[
+            ToolCall(id=f"r{index}", type="function", function=FunctionCall(
+                name="read_file", arguments={"path": "input.txt", **fields},
+            )),
+        ])
+
+    llm = CapturingStreamLLM([
+        *(read(i, invalid) for i in range(4)),
+        read(4, {f"limit{i}": 0 for i in range(400)}),
+        read(5, {"offset": 2, "limit": 1}),
+        LLMResponse(content="done", finish_reason="stop"),
+    ])
+    budget = DelegatedBudget(10)
+    with bind_budgets((budget,) if delegated else ()):
+        events = await collect(run_agent_loop(
+            llm=llm, messages=_msgs(), tools={tool.name: tool}, workspace_dir=str(tmp_path),
+        ))
+    results = [e for e in events if isinstance(e, ToolCallResult)]
+    replies = {m.tool_call_id: m.content for m in llm.message_calls[-1] if m.role == "tool"}
+    for i in (0, 1, 2, 4):
+        assert "INVALID_TOOL_ARGUMENTS" in replies[f"r{i}"]
+        assert "Traceback" not in replies[f"r{i}"]
+    if "limit300" in invalid:
+        assert "limit300" in replies["r0"] and '"limit": 400' in replies["r0"]
+    else:
+        assert "undeclared" not in replies["r0"]
+    assert "REPEATED_TOOL_FAILURE" in replies["r3"]
+    assert '"limit": 400' in replies["r4"] and "limit399" not in replies["r4"]
+    assert results[5].success and "second" in replies["r5"] and "third" not in replies["r5"]
+    assert budget.used == int(delegated)
+    assert events[-1].stop_reason == StopReason.END_TURN
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("parallel", [False, True])
 async def test_repeated_failure_only_skips_the_unchanged_operation(tmp_path, parallel):
     class CountingRead(ReadTool):

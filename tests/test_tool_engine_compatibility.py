@@ -603,6 +603,7 @@ def _assert_schema_contract(tools, profile):
                 "description": "Replace every non-overlapping occurrence.",
             }
         if tool.name == "read_file":
+            entry["schema"]["input_schema"]["additionalProperties"] = False
             anchor = "Read a text file with line numbers and bounded pagination. "
             assert entry["schema"]["description"].count(anchor) == 1
             entry["schema"]["description"] = entry["schema"]["description"].replace(
