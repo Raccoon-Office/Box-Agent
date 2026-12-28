@@ -17,10 +17,23 @@ def _prompt() -> str:
 
 def test_system_prompt_guides_observable_background_work():
     prompt = render_system_prompt_template(_prompt())
+    assert "同批的 `bash` 和 `execute_code` 默认仍按顺序执行" in prompt
+    assert "run_in_background=true" in prompt
+    assert "复用同一 Python 内核" in prompt
     assert "可观察进度的后台执行" in prompt
     assert "先推进独立工作" in prompt
     assert "任务完成后本轮自动继续" in prompt
     assert "避免轮询或固定 sleep" in prompt
+
+
+def test_background_guidance_respects_available_executors():
+    placeholder = "{BACKGROUND_EXECUTION}"
+    assert resolve_capability_placeholders(placeholder, {"read_file"}) == ""
+    python = resolve_capability_placeholders(placeholder, {"execute_code"})
+    assert "`execute_code`" in python and "bash" not in python
+    assert "第二项立即开始" not in python
+    shell = resolve_capability_placeholders(placeholder, {"bash"})
+    assert "第二项立即开始" in shell and "execute_code" not in shell
 
 
 def test_system_prompt_keeps_the_stable_template_compact():

@@ -339,7 +339,7 @@ def test_raw_json_is_complete_and_small_status_fields_keep_their_types(tmp_path)
     assert result.raw_output == raw  # Internal tool data is never mutated.
 
 
-async def test_todo_conflict_reaches_model_with_ids_and_direct_retry_guidance(tmp_path):
+async def test_parallel_todos_reach_model_and_event_with_both_active_ids(tmp_path):
     tool = TodoWriteTool(TodoStore())
     await tool.execute(action="create", todos=[
         {"task": "Prepare", "status": "in_progress"},
@@ -351,12 +351,11 @@ async def test_todo_conflict_reaches_model_with_ids_and_direct_retry_guidance(tm
     ])
     request = replace(_pipeline(tmp_path, result), tool_name=tool.name, tool=tool)
     outcome = process_tool_result(request)
-    assert not outcome.events[0].success
-    assert "MULTIPLE_IN_PROGRESS" in outcome.events[0].error
-    assert outcome.model_content == (
-        "Tasks #1 and #3 would both be in_progress. Keep at most one. "
-        "No changes applied. Update them together."
-    )
+    event = outcome.events[0]
+    assert event.success and event.raw_output["summary"]["in_progress"] == 2
+    assert outcome.model_content == result.model_context
+    rows = [json.loads(line) for line in outcome.model_content.splitlines()[1:]]
+    assert [row["id"] for row in rows if row["status"] == "in_progress"] == ["1", "3"]
 
 
 @pytest.mark.parametrize("read_back", [False, True])
@@ -364,7 +363,7 @@ async def test_todo_owns_its_large_snapshot_preview_and_keeps_active_work(tmp_pa
     store = TodoStore()
     tool = TodoWriteTool(store)
     result = await tool.execute(action="create", todos=[
-        {"task": f"{index} " + "中文" * 2000, "status": "in_progress" if index == 49 else "pending"}
+        {"task": f"{index} " + "中文" * 2000, "status": "in_progress" if index >= 48 else "pending"}
         for index in range(50)
     ])
     if read_back:
@@ -376,9 +375,9 @@ async def test_todo_owns_its_large_snapshot_preview_and_keeps_active_work(tmp_pa
     projected = outcome.events[0].raw_output
     assert projected["summary"] == raw["summary"]
     assert isinstance(projected["items"], list) and 0 < len(projected["items"]) <= 64
-    assert projected["items"][0]["id"] == raw["items"][49]["id"]
-    assert projected["items"][0]["status"] == "in_progress"
-    assert len(projected["items"][0]["task"]) <= 500
+    assert projected["summary"]["in_progress"] == 2
+    assert [row["id"] for row in projected["items"][:2]] == [row["id"] for row in raw["items"][-2:]]
+    assert all(row["status"] == "in_progress" and len(row["task"]) <= 500 for row in projected["items"][:2])
     assert projected["omitted_items"] == 50 - len(projected["items"])
     assert len(json.dumps(projected, ensure_ascii=False).encode()) <= MAX_RAW_OUTPUT_BYTES
     assert json.loads(Path(projected["_persisted_output"]["path"]).read_text(encoding="utf-8")) == raw

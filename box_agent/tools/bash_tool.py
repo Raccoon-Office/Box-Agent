@@ -1400,6 +1400,7 @@ class BashTool(JobAwareTool):
         listing = "Get-ChildItem -Name" if powershell else "find . -mindepth 1 -maxdepth 1 -print"
         python = managed_python_shell_command(self.shell_name)
         description = f"""Execute {shell} commands for builds, tests, git, scripts and processes. Commands still running after {self.default_timeout_seconds}s move to a background job. The shell's exit code determines the result. Output is collected for up to 500ms after shell exit. Use wait explicitly to wait for child processes.
+For independent slow commands (e.g. separate test suites with isolated outputs), use separate calls in one response. Set run_in_background=true on the first and start the next immediately. Foreground calls and commands joined with && run serially. Wait for each result before using its output.
 Call directly once the command and target are clear, including an explicit request to continue. The runtime handles permission and dangerous-command confirmation.
 Use only application-managed Python, Node and Git. Follow local_environment shell changes. If missing, prepare the managed Python through local_environment or request the needed capability with local_environment(action="ensure"); join an active installation. Do not use or install alternate runtimes. Example: {python} -u -m http.server 0 --bind 127.0.0.1.
 If the user forbids installation, avoid provisioning, including automatic downloads by npx/uvx. Read-only version/import/location probes remain allowed. Use existing capabilities or report the blocker.

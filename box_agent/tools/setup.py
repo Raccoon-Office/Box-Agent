@@ -213,9 +213,9 @@ def build_file_delivery_prompt(tools: Collection[str] | None = None) -> str:
     image = tools is None or "generate_image" in tools
     background_shell = tools is None or {"bash", "job_output", "job_kill"} <= set(tools)
     preview_guidance = (
-        "\n- **本地 HTML 预览**：不要用浏览器打开 `file://`。按 bash 工具说明用托管 Python 后台运行 "
+        "\n- **本地 HTML 预览**：不要用浏览器打开 `file://`。用 bash 设置 `run_in_background=true`，用托管 Python 运行 "
         "`-u -m http.server 0 --bind 127.0.0.1 --directory 预览目录`，用 `job_output` 读端口。"
-        "临时检查后用 `job_kill` 停止。仅当用户需跨轮访问时指定 `run_in_background=true` 和 `lifetime=runtime`，"
+        "临时检查后用 `job_kill` 停止。仅当用户需跨轮访问时加上 `lifetime=runtime`，"
         "验证后告知地址和 job_id，运行时退出自动停止。"
     )
     prompt = (

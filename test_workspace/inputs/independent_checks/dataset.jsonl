@@ -1,0 +1,1 @@
+{"id":"A01-release-checks","query":"请用附件 release_check.py 分别跑一遍 catalog 和 billing 两项发布检查。脚本接受一个检查名作为参数，每项大约 18 秒。保留脚本生成的回执，不修改脚本。根据两份实际回执直接回复各项状态、回执编号和是否可以发布。只有两项都通过才可以发布。","input_files":["release_check.py"],"session_meta":{"deep_think":true},"prompt_meta":{"auto_approve_plan":true}}

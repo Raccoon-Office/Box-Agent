@@ -1962,8 +1962,9 @@ def test_meta_string_list_deduplicates_and_limits_values():
 
 
 class TodoLLM:
-    def __init__(self):
+    def __init__(self, second_status="pending"):
         self.calls = 0
+        self.second_status = second_status
 
     async def generate_stream(self, messages, tools, **_):
         if "todo_write" not in {tool.name for tool in tools}:
@@ -1995,7 +1996,7 @@ class TodoLLM:
                                     },
                                     {
                                         "task": "Verify host snapshot",
-                                        "status": "pending",
+                                        "status": self.second_status,
                                     },
                                 ],
                             },
@@ -9626,14 +9627,15 @@ async def test_acp_host_env_context_feeds_bash_and_execute_code_runtime_env(
 
 
 @pytest.mark.asyncio
-async def test_acp_emits_todo_snapshot_raw_output(tmp_path):
+@pytest.mark.parametrize(("second_status", "active"), [("pending", 1), ("in_progress", 2)])
+async def test_acp_emits_todo_snapshot_raw_output(tmp_path, second_status, active):
     config = Config(
         llm=LLMConfig(api_key="test-key"),
         agent=AgentConfig(tool_interface_version=1, max_steps=4, workspace_dir=str(tmp_path)),
         tools=ToolsConfig(enable_sub_agent=False),
     )
     conn = DummyConn()
-    agent = BoxACPAgent(conn, config, TodoLLM(), [], "system")
+    agent = BoxACPAgent(conn, config, TodoLLM(second_status), [], "system")
 
     session = await agent.new_session(**acp_params(SimpleNamespace(cwd=None, field_meta={"session_mode": "general"})))
     response = await agent.prompt(
@@ -9651,8 +9653,9 @@ async def test_acp_emits_todo_snapshot_raw_output(tmp_path):
         snapshot["action"] == "create"
         and [item["task"] for item in snapshot["items"]]
         == ["Plan host integration", "Verify host snapshot"]
+        and [item["status"] for item in snapshot["items"]] == ["in_progress", second_status]
         and snapshot["summary"]
-        == {"total": 2, "completed": 0, "in_progress": 1, "pending": 1, "blocked": 0, "cancelled": 0}
+        == {"total": 2, "completed": 0, "in_progress": active, "pending": 2 - active, "blocked": 0, "cancelled": 0}
         for snapshot in todo_snapshots
     )
     assert any(

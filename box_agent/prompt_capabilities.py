@@ -288,6 +288,19 @@ def _render_file_operations(tools: Collection[str] | None) -> str:
     return "\n".join(parts) + _render_docx_reading(tools) + _render_tabular_processing(tools) + email_rule
 
 
+def _render_background_execution(tools: Collection[str] | None) -> str:
+    commands = [f"`{name}`" for name in ("bash", "execute_code") if _has(tools, name)]
+    if not commands and not _has(tools, "sub_agent"):
+        return ""
+    order = f"同批的 {' 和 '.join(commands)} 默认仍按顺序执行。" if commands else ""
+    example = "例如两项互不影响的耗时检查，分别调用，第一项放后台，第二项立即开始。" if _has(tools, "bash") else ""
+    return (
+        f"- {order}有独立工作时，耗时操作优先采用可观察进度的后台执行方式，"
+        f"设置 `run_in_background=true` 后先推进独立工作。{example}"
+        "短操作或下一步只能等结果时用前台。只剩等待时停止调用工具，任务完成后本轮自动继续，避免轮询或固定 sleep。"
+    )
+
+
 def _render_analysis_execution(tools: Collection[str] | None) -> str:
     if _has(tools, "execute_code"):
         return _ANALYSIS_EXECUTION_FULL
@@ -310,6 +323,7 @@ def resolve_capability_placeholders(text: str, tools: Collection[str] | None, *,
             "需要用户选择或新增敏感事项授权时，直接询问并等待回复；已授权操作继续执行，不重复确认，不得绕过拒绝。")
             + (_RUNTIME_APPROVAL_GUIDANCE if _has(tools, "bash") or _has(tools, "generate_image") else ""),
         "{FILE_OPERATIONS}": _render_file_operations(tools),
+        "{BACKGROUND_EXECUTION}": _render_background_execution(tools),
         "{CODE_DIRECTORY_INSPECTION}": (_CODE_DIRECTORY_FULL if _has(tools, "bash") else
             "当前会话没有 shell 执行能力；目录和版本状态仅依据已有上下文及已注册读取工具确认，无法检查时明确说明。"),
         "{LARGE_FILE_WRITING}": (_LARGE_FILE_WRITING_FULL if _has(tools, "write_file") else

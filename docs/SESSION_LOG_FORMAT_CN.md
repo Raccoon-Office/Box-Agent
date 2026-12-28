@@ -965,7 +965,7 @@ selected 的每项按存在性选择 imageId/contentRef/sha256/media_type/width/
 
 - goal 快照：objective/status/createdAt/updatedAt/evidence/progress/blockedReason/completedBy。replay 只恢复 dict 或 null；后续 GoalState 还会归一化，不应把日志读取器当作目标状态业务校验器。
 - plan.status：draft/active/revised/complete；steps 每项 id/title/details，verification/risks/assumptions 为字符串数组；created_at/updated_at 为ISO字符串。
-- todo.status：pending/in_progress/completed；priority：high/medium/low；id 是正整数的规范字符串，task 非空，created_at 必填。正常未完成列表要求恰好一个 in_progress；旧状态另有迁移逻辑。
+- todo.status 支持 pending、in_progress、completed、blocked 和 cancelled。后两种状态需要提供 reason。允许零项、一项或多项同时处于 in_progress，恢复时保留各项状态。priority 支持 high、medium 和 low，id 是正整数的规范字符串，task 非空，created_at 必填。
 - skill/change 保存读取来源及已交付范围。旧记录可能只有 name/sha256/loadOrder，恢复兼容路径不得把缺失的可选新字段视为日志损坏。
 
 | 来源 | turn/end.reason.kind |

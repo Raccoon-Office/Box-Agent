@@ -108,11 +108,6 @@ def _restored_items(items: list[dict]) -> dict[str, dict]:
     for row in restored.values():
         if row.get("source") not in ("user", "required", "optional"):
             row.pop("source", None)
-    # Older snapshots could have multiple active rows. Retain their original
-    # order and the first active row, leaving any additional ones pending.
-    active = [row for row in restored.values() if row["status"] == "in_progress"]
-    for row in active[1:]:
-        row["status"] = "pending"
     return restored
 
 
@@ -154,12 +149,8 @@ def _todo_snapshot_preview(snapshot: dict[str, Any]) -> dict[str, Any]:
     return preview
 
 
-class _MultipleInProgress(ValueError):
-    """The proposed batch would leave more than one active task."""
-
-
 class TodoStore:
-    """Store the model's task states, with at most one active task."""
+    """Store the model's task states."""
 
     def __init__(self, persist_path: Path | None = None):
         self._items: dict[str, dict] = {}
@@ -188,12 +179,6 @@ class TodoStore:
 
     def _commit(self, items: list[dict]) -> None:
         _validate_todo_records(items)
-        active = [f"#{row['id']}" for row in items if row["status"] == "in_progress"]
-        if len(active) > 1:
-            raise _MultipleInProgress(
-                f"Tasks {active[0]} and {active[1]} would both be in_progress."
-                if len(active) == 2 else f"Tasks {', '.join(active)} would be in_progress."
-            )
         # Publish the validated snapshot only after the persistence callback returns.
         self._save(items)
         if self._change_sink is not None:
@@ -329,7 +314,7 @@ class TodoWriteTool(Tool):
             "Create and update a user-visible task list for multi-step work.\n\n"
             "Use 'create' to append tasks and 'update' to modify existing tasks by ID. "
             "Mark a task in_progress before starting it and completed once verified. "
-            "Keep at most one task in_progress. You can complete the current task and start the next in one update. "
+            "Tasks running concurrently can all be in_progress. Update related tasks together. "
             "Provide a reason for blocked or cancelled tasks. "
             "Only call this tool when the list changes."
         )
@@ -374,10 +359,6 @@ class TodoWriteTool(Tool):
     async def execute(self, action: str, todos: list[dict]) -> ToolResult:
         try:
             items = await run_session_write(self._session_log, self._store.apply_batch, action, todos)
-        except _MultipleInProgress as exc:
-            retry = "Update them together." if action == "update" else "Retry create with the other tasks pending."
-            message = f"{exc} Keep at most one. No changes applied. {retry}"
-            return ToolResult(success=False, error=f"MULTIPLE_IN_PROGRESS: {message}", model_context=message)
         except ValueError as exc:
             return ToolResult(success=False, error=f"{exc} No changes applied. Check todo_read.")
         snapshot = {**_todo_snapshot(items), "action": action}
