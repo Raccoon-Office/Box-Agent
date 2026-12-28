@@ -45,6 +45,8 @@ Manual routing keeps the parent model. Automatic routing selects from the host's
 
 When a child exhausts its total tool quota, shared delegation quota or explicit step budget, its handoff request omits tools and requests thinking off. Clients supporting per-request output limits receive a cap of 32,768 tokens or their lower configured limit. In the reserved batch window, a child with prior tool activity can attempt one short summary within the existing deadline. An individual tool limit does not restrict other tools.
 
+If a child finishes with another text-only tool invocation after a correction, the parent receives an incomplete handoff with the available text. Arguments printed in the reply are never executed.
+
 If a handoff hits the output limit or the stream ends early, the parent receives the available public text as incomplete work. For answers over 2,000 characters, use tool result storage or background paging to read the full text. A hard timeout can preserve only a bounded excerpt.
 
 A handoff may include up to five public notes supplied by the child (`checkpoints`) and an incomplete answer excerpt (`partial_answer`). Verify both before use. Neither indicates success. If the child provided no public findings, only files or a failure reason may be available.

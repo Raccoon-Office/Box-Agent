@@ -3327,7 +3327,7 @@ async def _run_agent_loop_impl(
                         "structured tool interface. Never repeat completed or uncertain writes. "
                         "If unable to proceed, explain what remains undone.",
                     )
-                else:
+                elif not nested:
                     if hook_mgr.hooks:
                         await hook_mgr.fire_error(message=_TEXTUAL_CALL_NOTICE, is_fatal=False, exception=None)
                     yield ErrorEvent(
@@ -3525,6 +3525,14 @@ async def _run_agent_loop_impl(
             stop_reason = StopReason.MAX_STEPS if step_budget_exhausted else StopReason.END_TURN
             if hook_mgr.hooks:
                 await hook_mgr.fire_step_end(step=step + 1, elapsed_seconds=elapsed, total_elapsed_seconds=total)
+            # Only classify a failed text-call recovery once the child actually
+            # finishes. Queued input and completion repairs above can still recover.
+            if nested and cleaned_content is not None:
+                yield StepEnd(step=step + 1, elapsed_seconds=elapsed, total_elapsed_seconds=total)
+                for event in await incomplete_child_handoff(response.content, StopReason.ERROR, _TEXTUAL_CALL_NOTICE):
+                    yield event
+                return
+            if hook_mgr.hooks:
                 await hook_mgr.fire_done(stop_reason=stop_reason, final_content=response.content)
             # Extract memory at agent loop end (background)
             if memory_extractor:

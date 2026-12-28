@@ -657,6 +657,42 @@ async def test_text_call_regenerates_only_through_structured_tools(delimiter, pr
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("corrected", [False, True])
+async def test_delegated_text_call_requires_structured_recovery(tmp_path, corrected):
+    from box_agent.tools.file.read_tool import ReadTool
+    from box_agent.tools.sub_agent_tool import SubAgentTool
+
+    (tmp_path / "input.txt").write_text("verified evidence")
+    markup = _DSML_ECHO.replace("echo", "read_file").replace('name="text"', 'name="path"')
+    malformed = LLMResponse(content=markup, finish_reason="stop")
+    responses = [malformed]
+    if corrected:
+        responses.extend([
+            LLMResponse(content="", finish_reason="tool_calls", tool_calls=[
+                ToolCall(id="read", type="function",
+                         function=FunctionCall(name="read_file", arguments={"path": "input.txt"})),
+            ]),
+            LLMResponse(content="Verified.", finish_reason="stop"),
+        ])
+    else:
+        responses.append(LLMResponse(content="One item pending.\n" + markup, finish_reason="stop"))
+    llm = MockLLM(responses)
+    child = SubAgentTool(llm=llm, parent_tools={"read_file": ReadTool(str(tmp_path))},
+                         workspace_dir=str(tmp_path), thinking_enabled=True)
+    result = await child.execute(task="Review input.txt")
+    assert llm._idx == len(responses)
+    assert result.raw_output["tool_calls"] == int(corrected)
+    if corrected:
+        assert result.success and result.content == "Verified."
+    else:
+        assert not result.success
+        assert result.raw_output["error_code"] == "INCOMPLETE_CHILD_HANDOFF"
+        assert result.raw_output["stop_reason"] != "end_turn"
+        assert "One item pending." in result.raw_output["partial_answer"]
+        assert "没有执行" in result.error and "hello-dsml" not in result.error
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("steps,tool_limit,expected", [(1, None, 1), (4, 0, 1), (4, None, 2)])
 async def test_repeated_malformed_text_calls_are_unverified_and_never_run(steps, tool_limit, expected):
     errors = []
