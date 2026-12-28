@@ -18,11 +18,27 @@ from ...artifacts import (
     make_artifact as _make_artifact,
 )
 from ...events import ArtifactEvent
-from ...artifact_metadata import is_metadata_record, iter_metadata_records
+from ...artifact_metadata import is_metadata_record, iter_metadata_records, retention_directory
 from ...artifact_publication import (
     STAGING_DIRECTORY, intermediate_fingerprints, is_intermediate, is_publication_sidecar,
-    is_publication_metadata,
 )
+from ..file_change_receipts import file_hash
+from ..local_tool_exposure import PLANNING_TOOL_NAMES
+
+# Only audited local tools can skip change discovery. Scripts, MCP and
+# unknown extensions may still return a bare path with no write receipt.
+_RECEIPT_TOOLS = frozenset({"apply_patch", "extract_email_attachment"})
+_RESULT_ONLY_TOOLS = PLANNING_TOOL_NAMES | _RECEIPT_TOOLS | {
+    "read_file", "read_email", "search_files", "glob", "grep", "query_jsonl",
+    "validate_table", "verify_excel", "inspect_images", "read_image_attachment", "read_video",
+    "get_skill", "list_skills", "search_skillhub", "tool_search", "web_search",
+    "memory_read", "memory_search", "memory_managed_read", "memory_experience_search",
+    "report_execution_result", "request_user_input", "request_user_decision",
+    "search_connectors", "suggest_connectors", "sandbox_status",
+    "job_list", "job_output", "job_kill", "sub_agent",
+    "write_file", "staged_file_write", "edit_file", "append_file",
+    "generate_image", "publish_artifact",
+}
 
 _log = logging.getLogger("box_agent.core")
 
@@ -68,9 +84,7 @@ def _detect_artifacts(
     except OSError:
         return []
 
-    fingerprints = _publication_fingerprints(workspace_dir)
-    if fingerprints is None:
-        return []
+    fingerprints = None
     artifacts: list[ArtifactEvent] = []
     seen_paths: set[Path] = set()
     for match in references:
@@ -85,6 +99,10 @@ def _detect_artifacts(
             candidate.relative_to(out)
             if candidate in seen_paths or not candidate.is_file():
                 continue
+            if fingerprints is None:
+                fingerprints = _publication_fingerprints(workspace_dir, tool_name)
+                if fingerprints is None:
+                    return []
             if is_intermediate(candidate, fingerprints, workspace_dir):
                 continue
             artifact = _make_artifact(tool_call_id, candidate, ws)
@@ -189,6 +207,7 @@ def _snapshot_workspace(workspace_dir: str, *, include_publication_metadata: boo
         raise error
 
     try:
+        reserved = retention_directory().parent
         for current_root, dirnames, filenames in os.walk(
             out, topdown=True, onerror=raise_scan_error,
         ):
@@ -196,6 +215,11 @@ def _snapshot_workspace(workspace_dir: str, *, include_publication_metadata: boo
                 _warn_scan_limit(out, f"{timeout_seconds:g}s timeout")
                 return None
             current = Path(current_root)
+            # Reserved stores are excluded by directory, not by resolving
+            # the global profile again for each ordinary workspace file.
+            if not include_publication_metadata and current.is_relative_to(reserved):
+                dirnames.clear()
+                continue
             if include_publication_metadata and ".box-agent" in dirnames:
                 # Read the validated store explicitly: os.walk must not follow
                 # links, but the configured global profile may be relocated.
@@ -219,10 +243,9 @@ def _snapshot_workspace(workspace_dir: str, *, include_publication_metadata: boo
                     _warn_scan_limit(out, f"{timeout_seconds:g}s timeout")
                     return None
                 entry = current / filename
-                is_metadata = is_publication_sidecar(entry) or is_metadata_record(entry)
-                if is_publication_metadata(entry, workspace_dir) and not include_publication_metadata:
+                if entry.name.startswith(".") and not (include_publication_metadata and is_publication_sidecar(entry)):
                     continue
-                if (entry.name.startswith(".") and not (include_publication_metadata and is_metadata)) or entry.suffix == ".tmp":
+                if entry.suffix == ".tmp":
                     continue
                 if not entry.is_file():
                     continue
@@ -237,9 +260,22 @@ def _snapshot_workspace(workspace_dir: str, *, include_publication_metadata: boo
     return files
 
 
-def _publication_fingerprints(workspace_dir: str) -> dict[int, set[str]] | None:
+def _publication_fingerprints(workspace_dir: str, tool_name: str = "") -> dict[int, set[str]] | None:
     """Return None when publication provenance cannot be read safely."""
     try:
+        if tool_name in _RESULT_ONLY_TOOLS:
+            # Direct markers and ancestor scopes are checked by is_intermediate.
+            # Index copies from the workspace store without walking user files.
+            limit = int(_positive_env_number(_ARTIFACT_SCAN_MAX_FILES_ENV, _DEFAULT_ARTIFACT_SCAN_MAX_FILES))
+            timeout = float(_positive_env_number(_ARTIFACT_SCAN_TIMEOUT_ENV, _DEFAULT_ARTIFACT_SCAN_TIMEOUT_SECONDS))
+            deadline = perf_counter() + timeout
+            records = []
+            for record in iter_metadata_records(workspace_dir):
+                if len(records) >= limit or perf_counter() >= deadline:
+                    _warn_scan_limit(Path(workspace_dir), "publication metadata limit")
+                    return {}  # Keep explicit paths and their own markers, as on a capped walk.
+                records.append(record)
+            return intermediate_fingerprints(records, workspace_dir)
         files = _snapshot_workspace(workspace_dir, include_publication_metadata=True)
         return intermediate_fingerprints(
             (path for path in (files or ()) if is_publication_sidecar(path) or is_metadata_record(path)), workspace_dir
@@ -299,6 +335,32 @@ def _detect_new_files(
     return artifacts
 
 
+def _receipt_signatures(workspace_dir: str, raw: dict) -> dict[Path, tuple[int, int]]:
+    """Corroborate bare paths with committed bytes, never with arbitrary output text."""
+    root = Path(workspace_dir).resolve()
+    signatures = {}
+    if raw.get("file_changes_version") != 2 or not isinstance(raw.get("file_changes"), list):
+        return signatures
+    for change in raw["file_changes"]:
+        name = change.get("path") if isinstance(change, dict) else None
+        if not isinstance(name, str) or not name:
+            continue
+        path = root / name
+        try:
+            if not path.is_relative_to(root) or path.resolve() != path:
+                continue
+            if _IGNORE_DIRS.intersection(path.relative_to(root).parts[:-1]) or not path.is_file():
+                continue
+            digest = change.get("after_sha256")
+            if not digest or file_hash(path) != digest:
+                continue
+            info = path.stat()
+            signatures[path] = (info.st_size, info.st_mtime_ns)
+        except (OSError, RuntimeError, ValueError):
+            continue
+    return signatures
+
+
 def _detect_changed_files(
     tool_call_id: str,
     pre_files: dict[Path, tuple[int, int]] | None,
@@ -307,6 +369,7 @@ def _detect_changed_files(
     workspace_dir: str,
     *,
     content: str = "",
+    tool_name: str = "",
     changed_paths: set[Path] | None = None,
 ) -> list[ArtifactEvent]:
     """Report changed files only when this tool returned their exact paths.
@@ -326,9 +389,7 @@ def _detect_changed_files(
         return []
 
     ws = Path(workspace_dir).resolve()
-    fingerprints = _publication_fingerprints(workspace_dir)
-    if fingerprints is None:
-        return []
+    fingerprints = None
     artifacts: list[ArtifactEvent] = []
     for file_path in sorted(changed_files):
         try:
@@ -351,6 +412,10 @@ def _detect_changed_files(
             or file_path.suffix == ".tmp"
         ):
             continue
+        if fingerprints is None:
+            fingerprints = _publication_fingerprints(workspace_dir, tool_name)
+            if fingerprints is None:
+                return []
         if is_intermediate(file_path, fingerprints, workspace_dir):
             continue
         # Display deduplication must not hide this call's corroborated output
@@ -415,7 +480,7 @@ def _detect_regex_artifacts(
                     artifact for artifact in regex_artifacts if artifact.abs_path != raw_path
                 ]
                 return regex_artifacts, already
-            fingerprints = _publication_fingerprints(workspace_dir)
+            fingerprints = _publication_fingerprints(workspace_dir, tool_name)
             if fingerprints is None:
                 return [], already
             if is_intermediate(Path(raw_path), fingerprints, workspace_dir):
@@ -464,7 +529,7 @@ def _detect_tool_artifacts(
         tool_call_id, tool_name, content, raw_output, workspace_dir
     )
     diff_artifacts = _detect_changed_files(
-        tool_call_id, pre_files, post_files, already, workspace_dir, content=content
+        tool_call_id, pre_files, post_files, already, workspace_dir, content=content, tool_name=tool_name
     )
     return [*regex_artifacts, *diff_artifacts]
 
@@ -535,7 +600,7 @@ def _detect_artifacts_in_chunks(
             }
             found.extend(_detect_changed_files(
                 tool_call_id, pre_files, matching,
-                emitted | {artifact.abs_path for artifact in found}, workspace_dir, content=window,
+                emitted | {artifact.abs_path for artifact in found}, workspace_dir, content=window, tool_name=tool_name,
                 changed_paths=changed_paths,
             ))
         for artifact in found:
