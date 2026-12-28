@@ -63,6 +63,7 @@ class Shortcut(NamedTuple):
     first: str | None
     targets: tuple[type[Tool], ...]
     result: str = "text"
+    with_meta: bool = False
 
 
 # Special calling conventions belong to these exact implementations. New tools
@@ -70,13 +71,13 @@ class Shortcut(NamedTuple):
 DEFAULT_SHORTCUT = Shortcut(None, ())
 
 SHORTCUTS = {
-    "read_file": Shortcut("path", (ReadTool,)),
+    "read_file": Shortcut("path", (ReadTool,), with_meta=True),
     "write_file": Shortcut("path", (WriteTool,)),
     "edit_file": Shortcut("path", (EditTool,)),
     "append_file": Shortcut("path", (AppendTool,)),
     "apply_patch": Shortcut("patch", (ApplyPatchTool,)),
     "query_jsonl": Shortcut("path", (JsonlQueryTool,), "json"),
-    "glob": Shortcut("pattern", (GlobTool,), "paths"),
+    "glob": Shortcut("pattern", (GlobTool,), "paths", with_meta=True),
     "grep": Shortcut("pattern", (GrepTool,)),
     "search_files": Shortcut("pattern", (SearchFilesTool,)),
     "read_email": Shortcut("path", (ReadEmailTool,), "json"),

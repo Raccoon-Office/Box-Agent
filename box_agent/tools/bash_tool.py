@@ -1438,14 +1438,16 @@ class BashTool(JobAwareTool):
         python = managed_python_shell_command(self.shell_name)
         grouping = "Group calls in the same script" if script else "Use separate calls in one response"
         direct = "" if script else "Call directly once the command and target are clear, including an explicit request to continue. "
-        deadline = " if the script is still running" if script else ""
-        description = f"""Execute {shell} commands for builds, tests, git, scripts and processes. Commands still running after {self.default_timeout_seconds}s move to a background job{deadline}. The shell's exit code determines the result. Output is collected for up to 500ms after shell exit. Use wait explicitly to wait for child processes.
+        deadline = ("Foreground commands share the script deadline." if script else
+                    f"Commands still running after {self.default_timeout_seconds}s move to a background job.")
+        directory = "" if script else f" List one level with {listing}."
+        description = f"""Execute {shell} commands for builds, tests, git, scripts and processes. {deadline} The shell's exit code determines the result. Output is collected for up to 500ms after shell exit. Use wait explicitly to wait for child processes.
 Run independent slow commands concurrently by default, even without an explicit speed request. {grouping}, e.g. {{"run_in_background":true,"command":"..."}} for each. Collect all results before combining them.
 {direct}The runtime handles permission and dangerous-command confirmation.
 Use "{scratch}" when available for candidate downloads, probe scripts, verification files and disposable previews. Run required deletions separately from checks and builds.
 Use only application-managed Python, Node and Git. Follow local_environment shell changes. If missing, prepare the managed Python through local_environment or request the needed capability with local_environment(action="ensure"); join an active installation. Do not use or install alternate runtimes. Preview example (run_in_background=true, service=true): {python} -u -m http.server 0 --bind 127.0.0.1.
 If the user forbids installation, avoid provisioning, including automatic downloads by npx/uvx. Read-only version/import/location probes remain allowed. Use existing capabilities or report the blocker.
-Read text with read_file; use glob/grep when available or search_files for routine searches. Use bash rg only for specialized operations such as exact counts. List one level with {listing}.
+Read text with read_file; use glob/grep when available or search_files for routine searches. Use bash rg only for specialized operations such as exact counts.{directory}
 Do not commit, push, amend, rebase, stash, reset, clean, overwrite uncommitted work, force, skip hooks or change git config without explicit request."""
         if not self.is_windows and platform.system() == "Darwin":
             description += """

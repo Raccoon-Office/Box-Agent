@@ -33,6 +33,10 @@ MAX_OUTPUT_BYTES = 32 * 1024
 _NOTICE_BYTES = 256
 _HEAD_BYTES = (MAX_OUTPUT_BYTES - _NOTICE_BYTES) * 2 // 5
 _TAIL_BYTES = MAX_OUTPUT_BYTES - _HEAD_BYTES
+_TIMEOUT_HELP = (
+    "All steps share run_code's timeout (default 60s, capped at 120s). "
+    "Tool waits cannot extend the script deadline. Split longer work."
+)
 
 
 @dataclass(frozen=True)
@@ -196,42 +200,32 @@ def _python_examples(text: str, boolean_args: set[str]) -> str:
 def _script_schema(name: str, schema: dict[str, Any], description: str) -> tuple[dict[str, Any], str]:
     """Project only differences from direct invocation onto a request-local copy."""
     props = dict(schema.get("properties", {}))
-    if name == "read_file":
-        description = ("Read plain text. Binary and structured documents are rejected. "
-                       "Omit offset, limit and byte_offset for the default 256 KiB window. "
-                       "Use offset/limit for line paging or byte_offset (even 0) for byte paging.")
+    spec = SHORTCUTS.get(name, DEFAULT_SHORTCUT)
+    if spec.with_meta and spec.result == "text":
         for key, hint in (("offset", "Starting line, 1-based."), ("limit", "Maximum line count."),
                           ("refresh", "Controls direct model context, not the returned page.")):
             if key in props:
                 props[key] = {**props[key], "description": hint}
                 if key != "refresh":
                     props[key].pop("default", None)
-    elif name == "write_file":
-        # The script receives a text receipt, not the host's raw next_chunk_index field.
-        description = description.replace(
-            "the next_chunk_index returned by that successful result", "the next chunk_index in the text receipt"
-        )
-    elif name == "query_jsonl" and "where" in props:
-        # This example is a Python dict, unlike the JSON record examples.
-        where = props["where"]
-        hint = re.sub(
-            r"('/[^']*':\s*)(true|false)\b",
-            lambda m: m[1] + m[2].capitalize(),
-            where.get("description", ""),
-        )
-        props["where"] = {**where, "description": hint}
-    if name in {"read_file", "glob"}:
+    if spec.with_meta:
         props["with_meta"] = {"type": "boolean", "default": False, "description": "True returns the metadata dict."}
 
     boolean_args = {key for key, prop in props.items() if isinstance(prop, dict) and prop.get("type") == "boolean"}
     if boolean_args:
         description = _python_examples(description, boolean_args)
-        for key, prop in props.items():
-            if isinstance(prop, dict) and (hint := prop.get("description")):
-                hint = _python_examples(hint, boolean_args)
-                if key in boolean_args:
-                    hint = hint.replace("use true ", "use True ").replace("use false ", "use False ")
-                props[key] = {**prop, "description": hint}
+    for key, prop in props.items():
+        if not isinstance(prop, dict) or not (hint := prop.get("description")):
+            continue
+        if boolean_args:
+            hint = _python_examples(hint, boolean_args)
+            if key in boolean_args:
+                hint = hint.replace("use true ", "use True ").replace("use false ", "use False ")
+        # Python dict examples use single-quoted keys. Preserve JSON records verbatim.
+        if prop.get("type") == "object" and prop.get("additionalProperties"):
+            hint = re.sub(r"([,{]\s*'[^'\n]+':\s*)(true|false)\b",
+                          lambda m: m[1] + m[2].capitalize(), hint)
+        props[key] = {**prop, "description": hint}
     return {**schema, "properties": props}, description
 
 
@@ -301,7 +295,7 @@ def _signature(
     if name not in {"write_file", "bash"}:
         optional = optional[:3]
     keywords.extend(f"{key}=?" for key in optional)
-    if name in {"read_file", "glob"}:
+    if spec.with_meta:
         keywords.append("with_meta=False")
     if keywords:
         args.extend(["*", *keywords])
@@ -311,10 +305,8 @@ def _signature(
     }[spec.result]
     if name not in SHORTCUTS:
         result = "JSON or str"
-    if name == "read_file":
-        result = "str or dict (with_meta=True)"
-    elif name == "glob":
-        result = "list[str] or dict (with_meta=True)"
+    if spec.with_meta:
+        result += " or dict (with_meta=True)"
     elif name == "inspect_images":
         result = "dict (image metadata) or str"
     return f"await tools.{name}({', '.join(args)}) -> {result}"
@@ -390,10 +382,9 @@ def _hidden_program_description(names: tuple[str, ...], *, call_example: str | N
     serial = [name for name in names if name in {"bash", "inspect_images", "read_video"} or name in FILE_BODY_FIELDS]
     if serial:
         lines.append("Serial calls: " + ", ".join(serial) + ".")
-    lines.append("All steps share run_code's timeout (default 60s, capped at 120s). Split longer work.")
+    lines.append(_TIMEOUT_HELP)
     if "bash" in names:
-        lines.append("Foreground calls cannot extend the script deadline. "
-                     "Use tools.bash(..., run_in_background=True) for long commands.")
+        lines.append("Use tools.bash(..., run_in_background=True) for long commands.")
     return "\n".join(lines)
 
 
@@ -449,6 +440,7 @@ def describe_run_code(prepared: PreparedTools) -> PreparedTools:
     lines = [] if full_hiding else [
         _python_call_example(names),
         "All tools.* calls are async. Always await them. Use print() for output.",
+        _TIMEOUT_HELP,
         "For independent searches, page fetches or file reads, import asyncio and use "
         "await asyncio.gather(...) instead of awaiting each item in a loop. "
         "Do not pass return_exceptions. Catch errors inside each coroutine.",
@@ -1056,7 +1048,7 @@ class RunCodeTool(EventEmittingTool):
                 name = state.function_name.removeprefix("tools.")
                 try:
                     tool, args, label = _request(name, state.args, state.kwargs, prepared)
-                    with_meta = name in {"read_file", "glob"} and args.pop("with_meta", False)
+                    with_meta = SHORTCUTS.get(name, DEFAULT_SHORTCUT).with_meta and args.pop("with_meta", False)
                     if not isinstance(with_meta, bool):
                         raise ValueError(f"{name} with_meta must be a boolean")
                 except (TypeError, ValueError) as exc:

@@ -342,6 +342,13 @@ class ReadTool(Tool):
     def name(self) -> str:
         return "read_file"
 
+    _FORMAT_GUIDANCE = (
+        "For CSV/TSV calculations take a small header/sample page (limit=10), then use code for "
+        "full-file processing and validation. Full-text or semantic review needs all relevant records. "
+        "Filter/project JSONL with query_jsonl. Decode .eml with read_email. "
+        "Binary and structured documents are rejected. For Word .docx, use python-docx "
+    )
+
     @property
     def description(self) -> str:
         return (
@@ -349,11 +356,19 @@ class ReadTool(Tool):
             "Page with offset/limit. Numbered lines normalize endings and report the EOF newline. "
             "For original endings or long lines use byte_offset=0, then next_byte_offset until null. "
             "Oversized pages start byte mode at the requested line. "
-            "For CSV/TSV calculations take a small header/sample page (limit=10), then use code for "
-            "full-file processing and validation. Full-text or semantic review needs all relevant records. "
-            "Filter/project JSONL with query_jsonl. Decode .eml with read_email. "
-            "Binary and structured documents are rejected. For Word .docx, use python-docx "
+            f"{self._FORMAT_GUIDANCE}"
             "(from docx import Document) directly for paragraphs and tables, preferably in execute_code."
+        )
+
+    @property
+    def script_description(self) -> str | None:
+        # Other file tools inherit the reader for path checks but have their own contracts.
+        if type(self) is not ReadTool:
+            return None
+        return (
+            "Read plain text without line numbers. Omit offset, limit and byte_offset for the default 256 KiB window. "
+            "Use offset/limit for line paging or byte_offset (even 0) for byte paging. "
+            f"{self._FORMAT_GUIDANCE}outside the Monty sandbox."
         )
 
     @property

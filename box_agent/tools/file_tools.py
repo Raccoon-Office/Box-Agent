@@ -857,12 +857,21 @@ class WriteTool(FileChangeReceiptMixin, Tool):
 
     @property
     def description(self) -> str:
+        return self._description(script=False)
+
+    @property
+    def script_description(self) -> str:
+        return self._description(script=True)
+
+    def _description(self, *, script: bool) -> str:
+        receipt = ("next chunk_index in the text receipt" if script else
+                   "next_chunk_index returned by that successful result")
         return (
             "Atomically write UTF-8 text to a file, replacing any existing file. "
             "Small files need only path and content. For a large file, send ordered "
             "chunks to the same path. Start a new transaction with chunk_index=0 and "
-            "final=false; after an accepted chunk, continue from the next_chunk_index "
-            "returned by that successful result. Set final=true on the last chunk. "
+            f"final=false; after an accepted chunk, continue from the {receipt}. "
+            "Set final=true on the last chunk. "
             "The target remains unchanged until the final chunk commits. Transactions "
             f"support at most {MAX_WRITE_FILE_CHUNKS:,} chunks and "
             f"{MAX_WRITE_FILE_BYTES:,} total UTF-8 bytes."

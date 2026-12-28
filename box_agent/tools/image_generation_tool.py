@@ -532,6 +532,14 @@ class GenerateImageTool(Tool):
 
     @property
     def description(self) -> str:
+        return self._description(script=False)
+
+    @property
+    def script_description(self) -> str:
+        return self._description(script=True)
+
+    def _description(self, *, script: bool) -> str:
+        action = "proceed" if script else "call this tool directly"
         return (
             "Generate or edit bitmap images with the configured default service; save inside "
             "the session cwd and return a local path for HTML/PPTX or standalone delivery. "
@@ -541,8 +549,8 @@ class GenerateImageTool(Tool):
             "prefer this tool over HTML/CSS, SVG, PIL, or screenshot generation unless the user asks "
             "for one of those formats. Use for PPT image_plan items marked generate. "
             "New images use text-to-image; edits use image-to-image with reference_images. "
-            "For a clear request, including an explicit request to continue, call this tool "
-            "directly; runtime handles billing confirmation. Do not ask again. If unavailable, "
+            f"For a clear request, including an explicit request to continue, {action}; "
+            "runtime handles billing confirmation. Do not ask again. If unavailable, "
             "or the user forbids fallback and generation fails, report blocked; never claim "
             "a missing image exists."
         )

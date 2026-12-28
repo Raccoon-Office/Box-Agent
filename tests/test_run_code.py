@@ -91,6 +91,37 @@ async def run(tmp_path, code, *, tools=None, specs=(), model_replies=None, emitt
     return results[0]
 
 
+def test_script_guidance_preserves_native_contracts_and_file_tool_inheritance(tmp_path):
+    from box_agent.tools.image_generation_tool import GenerateImageTool
+
+    root = str(tmp_path)
+    reader, writer = ReadTool(root), WriteTool(root)
+    bash = BashTool(root, default_timeout_seconds=300)
+    image = GenerateImageTool(workspace_dir=root, api_key="", endpoint="https://example.invalid")
+    specialized = [JsonlQueryTool(root), ReadEmailTool(root), ValidateTableTool(root)]
+    tools = [RunCodeTool(), reader, writer, bash, image, JobOutputTool(), *specialized]
+    native = {t.name: t.to_schema() for t in tools}
+    prepared = DefaultToolEngine(tools={t.name: t for t in tools}).prepare_tools()
+    views = {d.name: d for d in prepared.definitions}
+    for tool in tools[1:]:
+        assert views[tool.name].to_schema() == native[tool.name]
+    for tool in specialized:
+        assert views[tool.name].script_description is None
+    assert "LINE_NUMBER|" in reader.description and "LINE_NUMBER|" not in reader.script_description
+    for hint in ("limit=10", "query_jsonl", "read_email", "python-docx"):
+        assert hint in reader.description and hint in reader.script_description
+    assert "next_chunk_index" in writer.description and "next_chunk_index" not in writer.script_description
+    assert "next chunk_index in the text receipt" in writer.script_description
+    assert "300s" in bash.description and "300s" not in bash.script_description
+    assert "find . -mindepth" not in bash.script_description
+    assert "call this tool directly" in image.description and "call this tool directly" not in image.script_description
+    assert "runtime handles billing confirmation" in image.script_description
+    help_text = views["run_code"].parameters["properties"]["code"]["description"]
+    assert "Tool waits cannot extend the script deadline" in help_text
+    assert "default 60s" in help_text and "capped at 120s" in help_text
+    assert "next chunk_index in the text receipt" not in help_text
+
+
 def test_registration_is_opt_in_and_requires_a_worker(tmp_path, monkeypatch):
     def names(enabled):
         config = Config(llm={"model": "fixture"}, agent={}, tools={
@@ -3069,6 +3100,25 @@ async def test_hidden_routes_do_not_override_hook_denials(tmp_path, write_tools,
     assert not (tmp_path / "file").exists()
 
 
+def test_hidden_script_help_uses_tool_guidance_and_does_not_extend_waits(tmp_path):
+    from box_agent.tools.image_generation_tool import GenerateImageTool
+
+    root = str(tmp_path)
+    tools = [RunCodeTool(exposure_mode="hide_all_eligible"), BashTool(root, default_timeout_seconds=300),
+             ReadTool(root), WriteTool(root), JobOutputTool(), JsonlQueryTool(root),
+             GenerateImageTool(workspace_dir=root, api_key="", endpoint="https://example.invalid")]
+    view, = DefaultToolEngine(tools={t.name: t for t in tools}).prepare_tools().definitions
+    code = view.to_schema()["input_schema"]["properties"]["code"]["description"]
+    assert code == view.to_openai_schema()["function"]["parameters"]["properties"]["code"]["description"]
+    assert "Tool waits cannot extend the script deadline" in view.description
+    assert "300000" in code and "timeout_ms" in code
+    for hint in ("limit=10", "python-docx", "Decode .eml", "next chunk_index in the text receipt",
+                 "runtime handles billing confirmation", "Stream and inspect a JSONL/NDJSON file"):
+        assert hint in code
+    for conflict in ("300s", "find . -mindepth", "call this tool directly", "next_chunk_index", "LINE_NUMBER|"):
+        assert conflict not in code
+
+
 def test_expanded_script_signatures_follow_guest_restrictions(tmp_path):
     tools = [RunCodeTool(exposure_mode="hide_all_eligible"), ReadTool(str(tmp_path), False),
              ImageInspectionTool(None, str(tmp_path)), ValidateTableTool(str(tmp_path), False)]
@@ -3158,6 +3208,13 @@ def test_monty_boolean_examples_follow_schema_without_rewriting_data():
     text = """Use enabled=false, label=true. Keep 'enabled=false' and {"enabled": false}."""
     _, help_text = run_code._script_schema("example", schema, text)
     assert help_text == """Use enabled=False, label=true. Keep 'enabled=false' and {"enabled": false}."""
+    hint = """Use {'/enabled': false}. Keep {"/enabled": false}."""
+    schema = {"properties": {"filters": {
+        "type": "object", "additionalProperties": {"type": "boolean"}, "description": hint,
+    }}}
+    rendered, _ = run_code._script_schema("example", schema, "")
+    assert rendered["properties"]["filters"]["description"] == """Use {'/enabled': False}. Keep {"/enabled": false}."""
+    assert schema["properties"]["filters"]["description"] == hint
 
 
 @pytest.mark.parametrize("mode", ["hide_readonly", "hide_all_eligible"])
