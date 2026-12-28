@@ -204,7 +204,7 @@ Render final results separately from `sub_agent_progress` events.
 
 - `rawOutput.type === "sub_agent_delegation"` includes the strategy, resolved tools, routing, usage and call counts.
 - `rawOutput.code === "INVALID_TOOL_ARGUMENTS"` reports invalid request fields.
-- `rawOutput.type === "sub_agent_handoff"` includes the child ID and saved files when the parallel batch hands work back.
+- `rawOutput.type === "sub_agent_handoff"` includes the child ID and saved files. Optional `checkpoints` and `partial_answer` contain incomplete, child-reported progress for verification. Budget exhaustion can also produce a handoff.
 - A background launch returns a job ID. Completion is delivered through the background job mechanism.
 
 See [Sub-agent Delegation](../SUB_AGENT_DELEGATION.md) for the complete contract.

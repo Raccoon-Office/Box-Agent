@@ -141,6 +141,13 @@ MAX_REACTIVE_COMPACTION_ATTEMPTS: Final[int] = 2
 _PROVIDER_STALE_SECONDS_ENV: Final[str] = "BOX_AGENT_PROVIDER_STALE_SECONDS"
 
 
+_CHILD_HANDOFF_TOKENS: Final[int] = 4096
+_CHILD_HANDOFF_GUIDANCE = (
+    "No more tools are available for this delegation. Give the parent a short handoff now. "
+    "Include verified findings and their sources, saved files, and any gaps. Do not repeat work."
+)
+
+
 class _ProviderFailure(Exception):
     def __init__(self, event: ErrorEvent):
         super().__init__(event.message)
@@ -253,7 +260,7 @@ async def _stream_with_activity(
         async for event in events:
             yield event
 from ..schema import LLMResponse, Message, StreamEvent
-from ..tools.base import current_tool_cancel_checker, current_tool_run_control
+from ..tools.base import current_parallel_tool_window, current_tool_cancel_checker, current_tool_run_control
 from ..tools.argument_limits import RECOMMENDED_GENERATED_BODY_CHARS
 from ..tools.browser_intent import BrowserToolIntentPolicy, current_browser_intent
 from ..tool_result_storage import ToolResultStorage
@@ -1734,6 +1741,22 @@ async def _run_agent_loop_impl(
             yield await cancellation_done_event()
             return
 
+        # Recheck actual reservations after StepStart. One tool's limit or a
+        # low-budget reminder must not restrict the child's working requests.
+        child_handoff = False
+        child_blocked_reason = _CHILD_HANDOFF_GUIDANCE
+        if nested:
+            remaining = getattr(tool_engine, "remaining_tool_calls", None)
+            window = current_parallel_tool_window()
+            child_handoff = (
+                step_budget_exhausted or (remaining is not None and remaining <= 0)
+                or (window is not None and window.wrapping_up())
+            )
+            if remaining is not None and remaining <= 0:
+                child_blocked_reason = "DELEGATED_BUDGET_EXHAUSTED: " + _CHILD_HANDOFF_GUIDANCE
+            if child_handoff:
+                yield MessageInjection(InjectionKind.BUDGET, _CHILD_HANDOFF_GUIDANCE).apply(messages)
+
         # Commit the canonical live surface after step hooks and runtime
         # injections, including wrap-up nudges. Persist before either request
         # projection or compaction, even for callers without an Agent wrapper.
@@ -2008,6 +2031,10 @@ async def _run_agent_loop_impl(
             configured_max_output = getattr(llm, "max_output_tokens", None)
             request_max_output = configured_max_output if type(configured_max_output) is int else None
             output_override = requested_output_boost
+            if child_handoff:
+                tool_list = []
+                if request_output_override:
+                    output_override = min(request_max_output or _CHILD_HANDOFF_TOKENS, _CHILD_HANDOFF_TOKENS)
             declared_window = model_context_window(llm)
             windows = [value for value in (declared_window, reactive_window) if value is not None]
             window = min(windows, default=None) if request_output_override else None
@@ -2142,7 +2169,7 @@ async def _run_agent_loop_impl(
                 stream_kwargs = {
                     "messages": provider_request_messages,
                     "tools": tool_list,
-                    "thinking_enabled": thinking_enabled and not retry_without_thinking,
+                    "thinking_enabled": thinking_enabled and not retry_without_thinking and not child_handoff,
                     "session_id": session_id,
                     "turn_id": turn_id,
                     "title": title,
@@ -2959,6 +2986,7 @@ async def _run_agent_loop_impl(
 
             if (
                 not visible_text
+                and (not child_handoff or truncated_tool_call_retries == 0)
                 and truncated_tool_call_retries < max_truncated_tool_call_retries
             ):
                 truncated_tool_call_retries += 1
@@ -2970,13 +2998,13 @@ async def _run_agent_loop_impl(
                     call_kind == "subagent_step" and response.thinking and not stream_dropped
                     and not invalid_tool_ids and not has_tool_attempt
                 )
-                if retry_without_thinking:
+                if retry_without_thinking and not child_handoff:
                     yield MessageInjection(
                         InjectionKind.TASK_CONTINUATION,
                         "Your previous output limit was exhausted before any answer or action. "
                         "Take one concrete tool action now or give a concise result using available evidence.",
                     ).apply(messages)
-                if not stream_dropped and hasattr(llm, "set_ephemeral_max_output_tokens"):
+                if not child_handoff and not stream_dropped and hasattr(llm, "set_ephemeral_max_output_tokens"):
                     if accepts_request_output_tokens(llm, allow_kwargs=False):
                         pending_output_boost = boosted
                     else:
@@ -2988,7 +3016,7 @@ async def _run_agent_loop_impl(
                     max_truncated_tool_call_retries,
                     stream_dropped,
                     has_broken_tool_call,
-                    None if stream_dropped else boosted,
+                    None if stream_dropped or child_handoff else boosted,
                     response.usage.completion_tokens if response.usage else None,
                     provider_request_id,
                 )
@@ -3015,7 +3043,7 @@ async def _run_agent_loop_impl(
             if usage is not None:
                 diag_parts.append(f"completion_tokens={usage.completion_tokens}")
                 diag_parts.append(f"total_tokens={usage.total_tokens}")
-            requested_max = getattr(llm, "max_output_tokens", None)
+            requested_max = request_max_output if child_handoff else getattr(llm, "max_output_tokens", None)
             if requested_max is not None:
                 diag_parts.append(f"requested_max_tokens={requested_max}")
             if provider_request_id:
@@ -3081,7 +3109,7 @@ async def _run_agent_loop_impl(
             len(receipt_calls) == 1
             and receipt_calls[0].function.name == EXECUTION_RESULT_TOOL_NAME
             and EXECUTION_RESULT_TOOL_NAME in tools
-            and not step_budget_exhausted
+            and not step_budget_exhausted and not child_handoff
             and not plan_approval_gate_enabled
         ):
             if not await run_checkpoint():
@@ -3264,7 +3292,10 @@ async def _run_agent_loop_impl(
                     elapsed_seconds=elapsed,
                     total_elapsed_seconds=total,
                 )
-                yield ErrorEvent(message=_EMPTY_FINAL_ANSWER_ERROR, is_fatal=True)
+                yield ErrorEvent(
+                    message=_EMPTY_FINAL_ANSWER_ERROR, is_fatal=True,
+                    error_code="EMPTY_CHILD_HANDOFF" if child_handoff else None,
+                )
                 yield DoneEvent(
                     stop_reason=StopReason.ERROR,
                     final_content=_EMPTY_FINAL_ANSWER_ERROR,
@@ -3364,11 +3395,11 @@ async def _run_agent_loop_impl(
         # per-call preparation, scheduling, permission continuation and results.
         control = ToolStepControl(
             step=step + 1,
-            allowed_names=frozenset() if step_budget_exhausted or plan_approval_gate_enabled else None,
+            allowed_names=frozenset() if child_handoff or step_budget_exhausted or plan_approval_gate_enabled else None,
             blocked_reason=(
                 near_limit_wrapup_text(step, max_steps)
                 if max_steps is not None and step_budget_exhausted
-                else _PLAN_APPROVAL_SKIP_MESSAGE
+                else child_blocked_reason if child_handoff else _PLAN_APPROVAL_SKIP_MESSAGE
             ),
             pending_followup_tokens=pending_transient_followup_tokens,
         )
@@ -3506,6 +3537,8 @@ async def _run_agent_loop_impl(
     proposal = await _build_proposal_event_with_plan()
     if proposal is not None:
         yield proposal
+    if nested:
+        yield ErrorEvent(message=msg, is_fatal=True)
     yield DoneEvent(stop_reason=StopReason.MAX_STEPS, final_content=msg)
 
 
