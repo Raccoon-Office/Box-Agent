@@ -86,6 +86,44 @@ box-agent --task "分析 sales.csv — 按收入展示前 10 名产品的柱状�
 
 工具使用已准备好的运行环境，缺包时不会自动安装或重跑代码。中断后请先核对文件变更。若内核已退出，需要重新构建内存中的变量。独立运行的准备方式见[开发指南](docs/DEVELOPMENT_GUIDE_CN.md#execute_code)。
 
+### 用 `run_code` 批量调用工具（可选）
+
+使用 Python 3.11 或更高版本，将默认关闭的 `tools.enable_run_code` 设为 `true`，
+用 `uv run --extra run-code python -m box_agent.cli` 启动。
+在 Monty 沙箱中，所有工具调用都要用 `await`。独立的读取可以用 `asyncio.gather`
+并发执行。下面的示例输出两个文件各自第一页的字符数。
+
+```python
+import asyncio
+pages = await asyncio.gather(tools.read_file("a.txt"), tools.read_file("b.txt"))
+print([len(page) for page in pages])
+```
+
+需要分页信息时传入 `with_meta=True`。调用 MCP 工具前，先在脚本外用 `tool_search`
+获取引用，再在脚本内用 `await tools.call(ref, args)` 调用。子调用沿用主循环的权限、
+审批、Hook 和预算。批准后继续执行等待中的调用，拒绝后脚本停止。
+
+当本轮提供 `write_file`、`edit_file`、`append_file`、`apply_patch` 和 Bash 工具时，
+脚本会串行执行这些调用。后续失败不会回滚已完成的写入，重试前先看回执。
+`await tools.bash(command)` 返回 `stdout`、`stderr` 和 `exit_code`，退出码非零时也会返回。
+若 Hook 改写了结果，脚本只收到过滤后的文本。前台命令随脚本停止。
+显式传入 `run_in_background=True` 时，可用返回的 `bash_id` 调用 `bash_output` 和 `bash_kill`。
+
+通过 `tools.run_code_exposure_mode` 选择实验组。未配置时沿用 `tools.enable_run_code`，显式设置模式后以模式为准。
+
+| 模式 | 外层工具 |
+| --- | --- |
+| `off` | 保留原有工具，关闭 `run_code`。 |
+| `coexist` | 开启 `run_code`，保留全部外层工具。 |
+| `hide_readonly` | 将本轮可用的 `web_search`、`web_extract`、`read_file`、`search_files`、`glob`、`grep` 转到脚本内调用。 |
+| `hide_all_eligible` | 所有可用快捷工具和已发现的 MCP 引用均在脚本内调用。发现、交互和其他只能直调的工具保留在外层。 |
+
+隐藏模式下，`run_code` 说明开头会列出本轮转入脚本的工具。
+`tools.run_code_direct_call_policy` 默认值 `strict` 会拒绝误直调并提示脚本写法。
+选用 `remind` 时，按原流程执行并提醒模型，在响应轨迹记录 `direct_call_fallback`。
+两种策略均沿用原权限。缺少 Monty 时不会隐藏工具。
+`todo_write`、`memory_write` 和三个 Obsidian 笔记工具复用当前会话的后端，串行执行。
+
 ### 多 LLM 提供商
 
 一份配置，任意切换：

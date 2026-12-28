@@ -272,6 +272,8 @@ def goal_autopilot_prompt(goal: GoalState, continuation: int, max_continuations:
 class _GoalReadTool(Tool):
     """Read the current durable session goal."""
 
+    parallel_safe = True
+
     def __init__(self, agent: "Agent"):
         self._agent = agent
 

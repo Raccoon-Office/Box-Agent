@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
-from dataclasses import dataclass
+import json
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass, field
 from time import perf_counter
 from typing import Any, Literal
 
@@ -30,6 +31,7 @@ from ..background_delegation import batch_checks_enabled
 from ..browser_intent import commit_browser_target
 from ..browser_result_adapter import _playwright_model_content, _trace_safe_tool_raw_output
 from ..file_result_adapter import (
+    _ContextResourceHistoryDecision,
     _context_resource_history_decision,
     _record_context_resource_history,
     _repeatable_framework_error,
@@ -46,6 +48,56 @@ from ..web_search_runtime import (
     _normalize_web_search_refs,
 )
 from .execution import _permission_event_kwargs
+
+
+def save_child_web_result(
+    storage: ToolResultStorage, session_id: str, source: dict[str, str], content: str,
+    *, web_search_payload: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Archive only the post-hook, citation-bound guest view, never raw MCP payloads."""
+    entry: dict[str, Any] = dict(source)
+    try:
+        payload = {"content": content}
+        if source["tool"] == "web_search":
+            try:
+                payload = json.loads(content)
+            except json.JSONDecodeError:
+                pass  # A text-only provider or a result hook can return plain text.
+            # Reuse the prepared references. A provider's own refs may still use
+            # provider keys, and oversized event payloads may have been omitted.
+            refs = (web_search_payload or {}).get("refs")
+            if refs is None or (isinstance(payload, dict) and "refs" in payload):
+                refs = _normalize_web_search_refs(payload)
+            entry["refs"] = [
+                {key: ref[key] for key in ("reference_tag", "title", "url")} for ref in refs
+            ]
+        path = storage.save_full_result(
+            json.dumps(payload, ensure_ascii=False), source["child_call_id"],
+            session_id=session_id, label=source["tool"],
+        )
+        if path is not None:
+            entry["path"] = str(path)
+    except Exception:
+        # Storage plugins are best effort. A failed archive must not trigger a tool retry.
+        pass
+    return entry
+
+
+def _child_web_receipt(data: ToolResultPipelineInput) -> str:
+    entries = data.child_web_results
+    saved = sum("path" in entry for entry in entries)
+    if saved:
+        try:
+            path = data.result_storage.save_full_result(
+                json.dumps(entries, ensure_ascii=False, indent=2), data.tool_call_id,
+                session_id=data.session_id, label="web-index",
+            )
+        except Exception:
+            path = None
+        if path is not None:
+            partial = f" ({len(entries) - saved} results not saved)" if saved < len(entries) else ""
+            return f"Web results index (read_file for paths and reference_tag){partial}: {path}"
+    return "Web results index not saved."
 
 
 @dataclass(frozen=True, slots=True)
@@ -76,8 +128,12 @@ class ToolResultPipelineInput:
     parallel: bool = False
     commit_result: Callable[[Message, ToolCallResult, int], None] | None = None
     hook_text_modified: bool = False
+    child_web_results: Sequence[dict[str, Any]] = ()
+    direct_call_fallback: str | None = None
     executed: bool = False
     correction_observer: Callable[[str, ToolResult, str | None, str, dict, bool], CorrectionNotice | None] | None = None
+    parent_tool_call_id: str | None = None
+    child_images: Sequence[tuple[str, list[dict[str, Any]]]] = field(default=(), repr=False)
 
 
 @dataclass(frozen=True, slots=True)
@@ -85,7 +141,7 @@ class ToolResultPipelineOutcome:
     """Events and explicit counter deltas produced for one completed tool call."""
 
     events: tuple[AgentEvent, ...]
-    tool_message: Message
+    tool_message: Message | None
     model_content: str
     visible_content: str
     visible_error: str | None
@@ -137,45 +193,25 @@ def _large_fresh_result(request: ToolResultPipelineInput, text: str) -> bool:
     return estimate_text_tokens(text) > max(2000, remaining)
 
 
-def process_tool_result(
-    pipeline_input: ToolResultPipelineInput,
-) -> ToolResultPipelineOutcome:
-    """Commit one stored tool reply before exposing its result-derived events."""
+@dataclass(frozen=True, slots=True)
+class PreparedResult:
+    content: str
+    model_content: str
+    modified: bool
+    bounded_checks: bool
+    resource_decision: _ContextResourceHistoryDecision | None
+    web_search_payload: dict[str, Any] | None
+    new_count: int
+    duplicate_count: int
+    labels: tuple[str, ...]
+    inspected: bool
 
-    result = pipeline_input.result
-    visible_content = pipeline_input.visible_content
-    visible_error = pipeline_input.visible_error
-    # The structured hook bus records an explicit choice even when a handler
-    # deliberately keeps one of the two fields unchanged. Legacy hooks do not.
-    hook_text_source: Literal["explicit", "legacy"] | None = None
-    if pipeline_input.hook_text_modified:
-        hook_text_source = "explicit"
-    elif visible_content != result.content or visible_error != result.error:
-        hook_text_source = "legacy"
+
+def _model_projection(
+    pipeline_input: ToolResultPipelineInput, visible_content: str, hook_text_source: Literal["explicit", "legacy"] | None,
+) -> tuple[_ContextResourceHistoryDecision, str, bool]:
+    result, visible_error = pipeline_input.result, pipeline_input.visible_error
     hook_text_modified = hook_text_source is not None
-    correction_notice: CorrectionNotice | None = None
-    new_count = 0
-    duplicate_count = 0
-    new_labels: list[str] = []
-    inspected = False
-
-    if result.success and pipeline_input.tool_name == "web_search":
-        (
-            visible_content,
-            new_count,
-            duplicate_count,
-            new_labels,
-            inspected,
-        ) = _dedupe_web_search_content(
-            visible_content,
-            (
-                pipeline_input.web_search_seen_result_keys
-                if pipeline_input.web_search_seen_result_keys is not None
-                else set()
-            ),
-            pipeline_input.arguments,
-        )
-
     resource_decision = _context_resource_history_decision(
         tool_name=pipeline_input.tool_name,
         arguments=pipeline_input.arguments,
@@ -216,11 +252,78 @@ def process_tool_result(
     bounded_checks = (result.success and not hook_text_modified
                       and batch_checks_enabled() and isinstance(model_content, str)
                       and len(model_content) >= 3200)
+    return resource_decision, model_content, bounded_checks
+
+
+def prepare_tool_result(pipeline_input: ToolResultPipelineInput) -> PreparedResult:
+    """Normalize the hook-approved view once, before either delivery truncates it."""
+    result = pipeline_input.result
+    visible_content = pipeline_input.visible_content
+    visible_error = pipeline_input.visible_error
+    # The structured hook bus records an explicit choice even when a handler
+    # deliberately keeps one of the two fields unchanged. Legacy hooks do not.
+    hook_text_source: Literal["explicit", "legacy"] | None = None
+    if pipeline_input.hook_text_modified:
+        hook_text_source = "explicit"
+    elif visible_content != result.content or visible_error != result.error:
+        hook_text_source = "legacy"
+    hook_text_modified = hook_text_source is not None
+    new_count = 0
+    duplicate_count = 0
+    new_labels: list[str] = []
+    inspected = False
+
+    if result.success and pipeline_input.tool_name == "web_search":
+        (
+            visible_content,
+            new_count,
+            duplicate_count,
+            new_labels,
+            inspected,
+        ) = _dedupe_web_search_content(
+            visible_content,
+            (
+                pipeline_input.web_search_seen_result_keys
+                if pipeline_input.web_search_seen_result_keys is not None
+                else set()
+            ),
+            pipeline_input.arguments,
+        )
+
+    # Only the model has a history projection. Keep the pre-citation size
+    # check and any existing model-only summary exactly as for direct calls.
+    resource_decision = None
+    model_content = visible_content
+    bounded_checks = False
+    if pipeline_input.parent_tool_call_id is None:
+        resource_decision, model_content, bounded_checks = _model_projection(
+            pipeline_input, visible_content, hook_text_source,
+        )
     web_search_payload = None
     if result.success and pipeline_input.tool_name == "web_search":
         visible_content, model_content = _bind_web_search_citations(
             visible_content, model_content,
         )
+        if pipeline_input.user_visible or pipeline_input.parent_tool_call_id is not None:
+            web_search_payload = _web_search_payload_for_delivery(visible_content)
+    return PreparedResult(
+        content=visible_content, model_content=model_content, modified=hook_text_modified,
+        bounded_checks=bounded_checks, resource_decision=resource_decision, web_search_payload=web_search_payload,
+        new_count=new_count, duplicate_count=duplicate_count, labels=tuple(new_labels), inspected=inspected,
+    )
+
+
+def process_tool_result(
+    pipeline_input: ToolResultPipelineInput,
+) -> ToolResultPipelineOutcome:
+    """Commit one stored tool reply before exposing its result-derived events."""
+
+    prepared = prepare_tool_result(pipeline_input)
+    result = pipeline_input.result
+    visible_content, visible_error = prepared.content, pipeline_input.visible_error
+    model_content = prepared.model_content
+    hook_text_modified, bounded_checks = prepared.modified, prepared.bounded_checks
+    if result.success and pipeline_input.tool_name == "web_search":
         if model_content == visible_content:
             # Client refs and the stored raw payload stay complete.
             model_content = _compact_web_search_model_content(
@@ -233,9 +336,6 @@ def process_tool_result(
                     session_id=pipeline_input.session_id, label="full",
                 ),
             )
-        # Delivery can replace the JSON or append a file receipt to it.
-        if pipeline_input.user_visible:
-            web_search_payload = _web_search_payload_for_delivery(visible_content)
         _log_web_search_model_results(
             pipeline_input.arguments,
             visible_content,
@@ -301,6 +401,13 @@ def process_tool_result(
     if pipeline_input.tool_name == "execute_code" and not hook_text_modified:
         result.model_context = tool_message.content
         result._model_context_stream = None
+    if pipeline_input.child_web_results and not hook_text_modified:
+        # Attach to the bounded model copy only. Large stdout can itself become a file.
+        receipt = _child_web_receipt(pipeline_input)
+        tool_message = tool_message.model_copy(update={"content": f"{tool_message.content}\n{receipt}"})
+    if pipeline_input.direct_call_fallback and not hook_text_modified:
+        reminder = f"<system-reminder>Next time use run_code with {pipeline_input.direct_call_fallback}.</system-reminder>"
+        tool_message = tool_message.model_copy(update={"content": f"{tool_message.content}\n{reminder}"})
     event_metadata = dict(
         tool_call_id=pipeline_input.tool_call_id,
         tool_name=pipeline_input.tool_name,
@@ -366,13 +473,25 @@ def process_tool_result(
         if not raw_path_only:
             updates["tool_result_budget_exempt"] = True
         tool_message = tool_message.model_copy(update=updates)
+    # These groups already passed each child's eligibility and result hooks.
+    # A later script error cannot undo those calls. Parent filters still apply.
+    images = result.image_content if result.success else None
+    source = result.image_source
+    if pipeline_input.child_images and not hook_text_modified and pipeline_input.executed:
+        groups = pipeline_input.child_images
+        mixed = len({origin for origin, _ in groups}) > 1
+        source = "mixed" if mixed else groups[0][0]
+        images = [
+            {**block, "_image_source": origin} if mixed else block
+            for origin, blocks in groups for block in blocks
+        ]
     result_event = ToolCallResult(
         **event_metadata,
         content=visible_content,
         error=visible_error,
         raw_output=delivery.raw_output,
-        image_content=result.image_content if result.success else None,
-        image_source=result.image_source,
+        image_content=images,
+        image_source=source,
         image_context_eligible=result.image_context_eligible,
     )
     if pipeline_input.commit_result is None:
@@ -380,6 +499,20 @@ def process_tool_result(
     else:
         pipeline_input.commit_result(tool_message, result_event, pipeline_input.step)
     commit_browser_target(tool_message, result_event.success)
+    return finish_tool_result(
+        pipeline_input, prepared, tool_message=tool_message, model_content=model_content, event=result_event,
+    )
+
+
+def finish_tool_result(
+    pipeline_input: ToolResultPipelineInput, prepared: PreparedResult, *,
+    tool_message: Message | None = None, model_content: str = "", event: ToolCallResult | None = None,
+) -> ToolResultPipelineOutcome:
+    """Observe the delivered view once. Only a committed model message owns history."""
+    result = pipeline_input.result
+    visible_content = event.content if event else result.content
+    visible_error = event.error if event else result.error
+    correction_notice = None
     if pipeline_input.correction_observer is not None:
         try:
             correction_notice = pipeline_input.correction_observer(
@@ -388,32 +521,39 @@ def process_tool_result(
             )
         except Exception:
             pass  # Memory observation must not change the executed tool's outcome.
-    _record_context_resource_history(
-        tool_call_id=pipeline_input.tool_call_id,
-        arguments=pipeline_input.arguments,
-        decision=resource_decision,
-        result=result,
-        visible_content=visible_content,
-        model_content=model_content,
-        ledger=pipeline_input.resource_ledger,
-    )
+    if tool_message is not None:
+        assert prepared.resource_decision is not None
+        _record_context_resource_history(
+            tool_call_id=pipeline_input.tool_call_id,
+            arguments=pipeline_input.arguments,
+            decision=prepared.resource_decision,
+            result=result,
+            visible_content=visible_content,
+            model_content=model_content,
+            ledger=pipeline_input.resource_ledger,
+        )
 
     trace_data: dict[str, Any] = {
-        "tool_name": event_metadata["tool_name"],
-        "tool_id": event_metadata["tool_id"],
-        "server_name": event_metadata["server_name"],
+        "tool_name": event.tool_name if event else pipeline_input.tool_name,
+        "tool_id": event.tool_id if event else pipeline_input.tool_id,
+        "server_name": event.server_name if event else pipeline_input.server_name,
         "success": result.success,
         "content": visible_content,
         "error": visible_error,
-        "raw_output": delivery.raw_output,
+        "raw_output": event.raw_output if event else None,
         "model_content": model_content,
-        "policy_decision": event_metadata["policy_decision"],
+        "policy_decision": event.policy_decision if event else pipeline_input.policy_decision,
         "user_visible": pipeline_input.user_visible,
     }
+    if pipeline_input.parent_tool_call_id is not None:
+        trace_data.update(parent_tool_call_id=pipeline_input.parent_tool_call_id,
+                          executed=pipeline_input.executed)
+    if pipeline_input.direct_call_fallback:
+        trace_data["direct_call_fallback"] = True
     if type(getattr(result, "exit_code", None)) is int:
         trace_data["exit_code"] = result.exit_code
-    if pipeline_input.parallel:
-        trace_data["parallel"] = True
+    if pipeline_input.parallel or pipeline_input.parent_tool_call_id is not None:
+        trace_data["parallel"] = pipeline_input.parallel
     trace_data["duration_ms"] = (
         max(0, int((perf_counter() - pipeline_input.started_at) * 1000))
         if pipeline_input.started_at is not None
@@ -427,16 +567,18 @@ def process_tool_result(
         data=trace_data,
     )
 
-    events: list[AgentEvent] = [result_event]
-    if web_search_payload is not None:
+    # ACP replaces sources by toolCallId. A child has no public tool card.
+    events: list[AgentEvent] = [event] if event is not None else []
+    if event is not None and prepared.web_search_payload is not None:
         events.append(
             WebSearchEvent(
                 tool_call_id=pipeline_input.tool_call_id,
-                payload=web_search_payload,
+                payload=prepared.web_search_payload,
             )
         )
     if (
-        not result.success
+        event is not None
+        and not result.success
         and result.permission_request
         and pipeline_input.emit_legacy_permission_request
     ):
@@ -453,9 +595,9 @@ def process_tool_result(
         model_content=model_content,
         visible_content=visible_content,
         visible_error=visible_error,
-        web_search_new_results=new_count,
-        web_search_duplicate_results=duplicate_count,
-        web_search_labels=tuple(new_labels),
-        web_search_inspected=inspected,
+        web_search_new_results=prepared.new_count,
+        web_search_duplicate_results=prepared.duplicate_count,
+        web_search_labels=prepared.labels,
+        web_search_inspected=prepared.inspected,
         correction_notice=correction_notice,
     )

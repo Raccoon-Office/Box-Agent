@@ -115,15 +115,21 @@ class PreparedTools:
     routed_definitions: Mapping[str, ToolDefinitionView] = field(default_factory=dict, repr=False)
     route_refs: Mapping[str, str] = field(default_factory=dict, repr=False)
     route_visible: Callable[[str], bool] | None = field(default=None, repr=False)
+    # Script-only definitions remain part of the checked invocation snapshot,
+    # but never appear in the provider's definitions or its token estimate.
+    script_definitions: tuple[ToolDefinitionView, ...] = ()
+    script_routes: Mapping[str, str] = field(default_factory=dict)
+    allow_direct_fallback: bool = False
     _definitions_by_name: Mapping[str, ToolDefinitionView] = field(init=False, repr=False)
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "definitions", tuple(self.definitions))
-        for name in ("targets", "call_names", "mcp_generations", "routed_targets", "routed_definitions", "route_refs"):
+        for name in ("targets", "call_names", "mcp_generations", "routed_targets", "routed_definitions",
+                     "route_refs", "script_routes"):
             object.__setattr__(self, name, MappingProxyType(dict(getattr(self, name))))
         object.__setattr__(
             self, "_definitions_by_name",
-            MappingProxyType({definition.name: definition for definition in self.definitions}),
+            MappingProxyType({d.name: d for d in (*self.script_definitions, *self.definitions)}),
         )
 
     @property

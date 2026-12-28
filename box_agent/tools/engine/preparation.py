@@ -107,8 +107,13 @@ def prepare_tools(
             call_names={name: tool.name for name, tool in build_tool_name_index(targets.values()).items()},
             mcp_generations=generations, routed_targets=routed_targets,
             routed_definitions=routed_definitions, route_refs=route_refs,
-            route_visible=lambda name: (tool_exposure._stable_visibility is None
-                                        or tool_exposure._stable_visibility(routed_targets[name])),
+            route_visible=lambda name: (
+                tool_exposure._stable_visibility is None
+                or (
+                    (target := routed_targets.get(name) or targets.get(name)) is not None
+                    and tool_exposure._stable_visibility(target)
+                )
+            ),
             _tool_exposure=tool_exposure,
             _registered_names=frozenset(tool_exposure._stable_candidates),
         )

@@ -339,6 +339,32 @@ class _WriteScopedTool(Tool):
         return self._tool.name
 
     @property
+    def allow_in_run_code(self) -> bool:
+        return self._tool.allow_in_run_code
+
+    @property
+    def parallel_safe(self) -> bool:
+        return self._tool.parallel_safe
+
+    @property
+    def may_require_user_input(self) -> bool:
+        return self._tool.may_require_user_input
+
+    def invocation_may_require_user_input(self, arguments: dict[str, Any]) -> bool:
+        return self._tool.invocation_may_require_user_input(arguments)
+
+    @property
+    def ends_turn_on_success(self) -> bool:
+        return self._tool.ends_turn_on_success
+
+    def ends_turn_after_success(self, result: ToolResult) -> bool:
+        return self._tool.ends_turn_after_success(result)
+
+    @property
+    def transient_followup_allowed(self) -> bool:
+        return self._tool.transient_followup_allowed
+
+    @property
     def aliases(self) -> tuple[str, ...]:
         return self._tool.aliases
 

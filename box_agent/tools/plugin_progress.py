@@ -90,6 +90,7 @@ def resolve_reporter(name: str, tools: Mapping[str, Tool]) -> ProgressReporter |
 class ProgressReporter(Tool):
     """No generic RPC, response, file access, task text or inherited MCP authority."""
 
+    allow_in_run_code = False
     description = (
         "Send one short, non-sensitive progress note to the assigned local panel. "
         "Do not include secrets, raw inputs or private reasoning. Return findings to the parent."

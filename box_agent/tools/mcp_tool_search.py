@@ -211,8 +211,27 @@ def _visible_server_instruction_keys(messages: Iterable[Message]) -> set[tuple[s
     return visible
 
 
-def _tool_call_description(tool_ref: str | None, parameters: dict, *, tool: Tool) -> dict:
+def _script_invocation(tool: Tool, mode: str | None, *, routed: bool) -> dict:
+    if mode not in {"hide_all_eligible", "hide_readonly"}:
+        return {}
+    from .engine.nested import script_route
+
+    route = script_route(tool, mode, routed=routed)
+    if not route:
+        return {}
+    return {
+        "callable_function": "run_code",
+        "invocation": f"Next step: only inside run_code use {route}. Follow the Python signature "
+                      "in run_code. Do not call the tool directly or via outer call_tool.",
+    }
+
+
+def _tool_call_description(tool_ref: str | None, parameters: dict, *, tool: Tool, mode: str | None = None) -> dict:
     """Pair a capability schema with its actual provider-facing entry point."""
+    if instruction := _script_invocation(tool, mode, routed=True):
+        if tool_ref is None:
+            return {"input_schema": parameters, **instruction}
+        return {"tool_ref": tool_ref, "input_schema": parameters, **instruction}
     if tool_ref is None:
         return {"input_schema": parameters}
     example = getattr(tool, "call_example_arguments", None)
@@ -603,6 +622,8 @@ class ToolSearchTool(Tool):
         result = await self.execute(
             **arguments, _issued=issued,
             managed_browser_click_requested=bool(context and context.managed_browser_click_requested),
+            script_exposure_mode=context.script_exposure_mode if context else None,
+            script_definitions=context.script_definitions if context else (),
         )
         if issued and context and context.parent_tool_call_id:
             self._stable_manager._issued_search_calls[context.parent_tool_call_id] = issued
@@ -675,6 +696,8 @@ class ToolSearchTool(Tool):
         *,
         managed_browser_click_requested: bool = False,
         _issued: dict[str, str] | None = None,
+        script_exposure_mode: str | None = None,
+        script_definitions: tuple[ToolDefinitionView, ...] = (),
     ) -> ToolResult:
         named = self._stable_manager is not None and self._stable_manager.by_name
         normalized_server_name = (
@@ -741,6 +764,16 @@ class ToolSearchTool(Tool):
             )
 
         local_tools = self._searchable_locals()
+        # Exact lookups of already offered methods should point back to the
+        # script, without activating another target or issuing a second ref.
+        offered_methods = {}
+        if normalized_tool_names and not normalized_server_name and not normalized_connector:
+            if self._stable_manager is not None and script_exposure_mode is None:
+                script_definitions = self._stable_manager.script_definitions()
+            offered_methods = {
+                _normalize(key): view for view in script_definitions
+                for key in (view.name, *view.aliases)
+            }
         local_index = {
             _normalize(name): tool
             for name, tool in build_tool_name_index(local_tools.values()).items()
@@ -818,11 +851,20 @@ class ToolSearchTool(Tool):
         missing: list[str] = []
         pending: list[str] = []
         hits: list[MCPToolEntry] = []
+        script_hits = {}
         if connector_direct or server_direct:
             hits = list(mcp_entries)
         elif normalized_tool_names:
             seen_ids = set()
             for requested_name in normalized_tool_names:
+                view = offered_methods.get(_normalize(requested_name))
+                if view is not None:
+                    script_hits[view.name] = {
+                        "name": view.name, "already_active": True, "callable_function": "run_code",
+                        "invocation": f"Only inside run_code: await tools.{view.name}(...). "
+                                      "See its Python signature in the code parameter.",
+                    }
+                    continue
                 local = local_index.get(_normalize(requested_name))
                 matches = (
                     [local_entries[local.name]]
@@ -850,7 +892,7 @@ class ToolSearchTool(Tool):
         if normalized_queries and not normalized_tool_names:
             hits = hits[:max(1, top_k)]
         query_matched_count = sum(not entry.tool_id.startswith("local:") for entry in hits)
-        local_matched_count = len(hits) - query_matched_count
+        local_matched_count = len(hits) - query_matched_count + len(script_hits)
         protected_names = self._protected_names(local_tools)
         hit_ids = {entry.tool_id for entry in hits}
         companion_entries = []
@@ -886,11 +928,11 @@ class ToolSearchTool(Tool):
                         hit_ids.add(companion.tool_id)
                         hits.append(companion)
                         companion_entries.append(companion)
-        activated_results = []
+        activated_results = list(script_hits.values())
         summaries = []
         activated_mcp_tools = []
         conflicts = []
-        local_activated_count = 0
+        local_activated_count = len(script_hits)
         omitted_count = 0
         oversized_count = 0
         entry_chars = 0
@@ -931,7 +973,9 @@ class ToolSearchTool(Tool):
                         "already_active": already_active}
             if self._stable_manager is not None:
                 placeholder = None if self._stable_manager.by_name else "tool:v1:" + "x" * 32
-                preview = {**item, **_tool_call_description(placeholder, entry.tool.parameters, tool=entry.tool)}
+                preview = {**item, **self._stable_manager.call_description(
+                    placeholder, entry.tool.to_schema()["input_schema"], entry.tool,
+                )}
                 size = len(json.dumps(preview, ensure_ascii=False)) + 2
                 if size > _DISCOVERY_ENTRY_BUDGET_CHARS:
                     oversized_count += 1
@@ -948,6 +992,8 @@ class ToolSearchTool(Tool):
                 self._stable_manager._pending_search_descriptors.setdefault(ref, set()).add(canonical)
                 if self._stable_manager.by_name and _issued is not None:
                     _issued[canonical] = ref
+            elif instruction := _script_invocation(entry.tool, script_exposure_mode, routed=False):
+                item.update(instruction)
             if local:
                 self._activated_local[entry.model_name] = entry.tool
                 local_activated_count += 1
@@ -964,6 +1010,13 @@ class ToolSearchTool(Tool):
             "missing": missing,
             "notice": "No matching tools found.",
         }
+        has_script_hits = any(item.get("callable_function") == "run_code" for item in activated_results)
+        if has_script_hits:
+            payload["notice"] = (
+                "Next step: follow each hit's invocation. Script-only tools require run_code."
+                if self._stable_manager is not None else
+                "Next step: use the listed run_code methods for script-only hits. Call other hits directly."
+            )
         if self._stable_manager is not None:
             payload["omitted_for_size_count"] = omitted_count
             payload["oversized_schema_count"] = oversized_count
@@ -989,7 +1042,7 @@ class ToolSearchTool(Tool):
                     "Some complete tool schemas were omitted due to the size limit. "
                     "Search exact tool_names or use a smaller top_k; an individually oversized schema cannot be delivered."
                 )
-            elif activated_results:
+            elif activated_results and not has_script_hits:
                 payload["notice"] = (
                     discovery_guidance(2).strip() if self._stable_manager is not None else
                     f"Activated {len(activated_results)} returned or required companion "
@@ -1251,6 +1304,34 @@ class MCPToolExposureManager:
                 and tool.name not in (self._stable_direct or {})
                 and (self._stable_visibility is None or self._stable_visibility(tool)))
 
+    def _script_mode(self) -> str | None:
+        runner = self._live_candidates().get("run_code")
+        mode = None
+        if runner is not None:
+            from .run_code import RunCodeTool
+            if type(runner) is RunCodeTool and self.is_model_tool_allowed(runner):
+                mode = runner.exposure_mode
+        return mode
+
+    def script_definitions(self) -> tuple[ToolDefinitionView, ...]:
+        """Support exact lookup outside an engine invocation, e.g. agent-side discovery."""
+        mode = self._script_mode()
+        if mode not in {"hide_all_eligible", "hide_readonly"}:
+            return ()
+        from .engine.nested import script_route
+
+        return tuple(
+            view for name, (tool, view) in (self._stable_direct or {}).items()
+            if self.is_current_target(name, tool) and self.is_model_tool_allowed(tool)
+            and (self._stable_visibility is None or self._stable_visibility(tool))
+            and script_route(tool, mode, routed=False)
+        )
+
+    def call_description(self, ref: str | None, parameters: dict, tool: Tool) -> dict:
+        # Budget previews, search results and bootstrap descriptors must agree
+        # before the exact issued payload is recorded for acknowledgment.
+        return _tool_call_description(ref, parameters, tool=tool, mode=self._script_mode())
+
     def _describe(self, tool: Tool, generation: int | None) -> tuple[str, dict]:
         from .engine.contracts import ToolDefinitionView
         definition = ToolDefinitionView.from_tool(tool)
@@ -1261,7 +1342,7 @@ class MCPToolExposureManager:
         else:
             ref = str(len(self._stable_refs)) if self.by_name else "tool:v1:" + secrets.token_urlsafe(24)
             self._stable_refs[ref] = (tool, definition, generation)
-        return ref, _tool_call_description(None if self.by_name else ref, definition.parameters, tool=tool)
+        return ref, self.call_description(None if self.by_name else ref, definition.to_schema()["input_schema"], tool)
 
     @staticmethod
     def _canonical_descriptor(item: dict) -> str:
@@ -1440,7 +1521,7 @@ class MCPToolExposureManager:
                 return True
             placeholder = None if self.by_name else "tool:v1:" + "x" * 32
             preview = {"name": name, "description": description,
-                       **_tool_call_description(placeholder, tool.parameters, tool=tool)}
+                       **self.call_description(placeholder, tool.to_schema()["input_schema"], tool)}
             if len(json.dumps(preview, ensure_ascii=False)) > _DISCOVERY_ENTRY_BUDGET_CHARS:
                 queue(json.dumps({
                     "name": name[:256],

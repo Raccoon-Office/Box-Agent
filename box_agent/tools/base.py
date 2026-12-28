@@ -8,7 +8,7 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal
 
 from pydantic import BaseModel, Field, PrivateAttr
 
@@ -27,6 +27,7 @@ if TYPE_CHECKING:
     from .completion_checks import CompletionCheck, CompletionContext
     from .engine.budget import ToolBudgetState
     from .engine.call_contracts import ToolExecutionOptions
+    from .engine.contracts import ToolDefinitionView
     from .execution_result_tool import ExecutionReview
 
 
@@ -61,6 +62,13 @@ class ToolResult(BaseModel):
     # diagnostic. Include all relevant output and errors in this replacement.
     # Python and failed replies pass through the shared single-result and batch budgets.
     model_context: str | None = None
+    # Internal only. A text replacement invalidates both the original data and
+    # the right to resume a program with the original error.
+    program_data: Any | None = Field(default=None, exclude=True, repr=False)
+    # Successful durable state changes, including non-file writes. Private receipt
+    # for the host if a later operation in the same program fails.
+    state_changed: bool = Field(default=False, exclude=True, repr=False)
+    error_kind: Literal["business"] | None = Field(default=None, exclude=True, repr=False)
     # Complete persistable text when ``content`` is intentionally bounded by
     # the tool. The shared result-storage seam consumes it before the
     # object leaves the execution loop; excluding it avoids duplicating a large
@@ -238,12 +246,20 @@ class ToolInvocationContext:
     background_result_hook: Callable[[ToolResult], Awaitable[ToolResult]] | None = None
     background_finished: Callable[[ToolResult, Iterator[str] | None], Awaitable[None]] | None = None
     reserved_kernel_id: str | None = None
+    # Bound to a single model step by the engine, never passed to the guest.
+    invoke_child_tool: Callable[[str, dict[str, Any]], Awaitable[ToolResult]] | None = None
+    # Read-only projection for discovery. No executable targets cross this boundary.
+    script_exposure_mode: str | None = None
+    script_definitions: tuple[ToolDefinitionView, ...] = ()
 
 
 class Tool:
     """Base class for all tools."""
 
     aliases: tuple[str, ...] = ()
+    # Ordinary registered tools can also be called from a program. Host-only
+    # controls and tools needing their own user-facing event can opt out.
+    allow_in_run_code: bool = True
     parallel_safe: bool = False
     supports_parallel_handoff: bool = False
     background_capable: bool = False

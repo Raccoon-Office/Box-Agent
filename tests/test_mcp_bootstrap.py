@@ -10,6 +10,7 @@ from box_agent.tools.mcp_bootstrap import (
     HOSTED_SEARCH_SERVER_NAME,
     MANAGED_MCP_SCHEMA_KEY,
     bootstrap_managed_mcp_config,
+    is_managed_web_extract_command,
 )
 
 
@@ -49,6 +50,21 @@ def test_bootstrap_adds_hosted_search_and_runtime_server(tmp_path: Path) -> None
     assert extract["command"] == str(runtime / "bin" / "box-agent-acp")
     assert extract["args"] == ["--web-extract-mcp"]
     assert extract["disabled"] is False
+
+
+def test_web_extract_classification_requires_the_managed_entry_and_profile(tmp_path, monkeypatch):
+    runtime = _runtime(tmp_path)
+    monkeypatch.setenv("BOX_AGENT_RUNTIME_ROOT", str(runtime))
+    monkeypatch.setenv("BOX_AGENT_HOME", str(tmp_path / "profile"))
+    config = tmp_path / "mcp.json"
+    bootstrap_managed_mcp_config(config)
+    entry = json.loads(config.read_text(encoding="utf-8"))["mcpServers"]["box-agent-web-extract"]
+    command, args, env = entry["command"], entry["args"], entry["env"]
+    assert is_managed_web_extract_command(command, args, env)
+    assert not is_managed_web_extract_command(command, [*args, "--other"], env)
+    assert not is_managed_web_extract_command(str(tmp_path / "other"), args, env)
+    assert not is_managed_web_extract_command(command, args, {**env, "CUSTOM": "true"})
+    assert not is_managed_web_extract_command(command, args, {"BOX_AGENT_HOME": str(tmp_path)})
 
 
 def test_bootstrap_migrates_legacy_disabled_defaults_once(tmp_path: Path) -> None:

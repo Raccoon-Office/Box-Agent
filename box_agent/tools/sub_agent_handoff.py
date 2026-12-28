@@ -9,6 +9,7 @@ from typing import Any
 
 from ..events import ArtifactEvent, ContentEvent, LLMOutputEvent, ToolCallResult
 from .base import ToolResult
+from .file_change_receipts import committed_file_changes
 
 _PARTIAL_ANSWER_CHARS = 2_000
 
@@ -64,15 +65,9 @@ class SubAgentHandoff:
         if isinstance(event, ArtifactEvent):
             self._note_file(event.rel_path, event.sha256)
             return
-        if not event.success or not isinstance(event.raw_output, dict):
-            return
-        if event.tool_name in {"write_file", "append_file", "edit_file", "apply_patch"} and event.raw_output.get("file_changes_version") == 2:
-            changes = event.raw_output.get("file_changes")
-            if not isinstance(changes, list):
-                return
-            for change in changes:
-                if isinstance(change, dict) and change.get("after_sha256"):
-                    self._note_file(change.get("path"), change["after_sha256"])
+        for change in committed_file_changes(event.raw_output):
+            if change.get("after_sha256"):
+                self._note_file(change["path"], change["after_sha256"])
 
     def result(self, code: str, message: str, *, child_id: str, answer: str = "") -> ToolResult:
         partial = answer[:_PARTIAL_ANSWER_CHARS] or self.partial_answer

@@ -2971,6 +2971,8 @@ class InstallPythonPackagesTool(Tool):
 class SandboxStatusTool(Tool):
     """Get status of Jupyter sandbox sessions."""
 
+    parallel_safe = True
+
     _sandbox_tool: Optional[JupyterSandboxTool] = None
 
     def __init__(self, sandbox_tool: JupyterSandboxTool | None = None) -> None:

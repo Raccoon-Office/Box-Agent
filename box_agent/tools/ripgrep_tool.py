@@ -725,7 +725,8 @@ class GlobTool(_RipgrepTool):
                 "would identify a different file; results are incomplete.]"
             )
         model_context = None
-        if truncated or timed_out or partial or undecodable_paths:
+        incomplete = truncated or timed_out or partial or undecodable_paths
+        if incomplete:
             reason = (
                 "timed out"
                 if timed_out
@@ -747,10 +748,11 @@ class GlobTool(_RipgrepTool):
             success=True,
             content=content,
             model_context=model_context,
+            program_data=None if incomplete else files,
             raw_output={
                 "path": str(search_path),
                 "returned_files": len(files),
-                "truncated": truncated or timed_out or partial or undecodable_paths,
+                "truncated": incomplete,
                 "files": files,
             },
         )

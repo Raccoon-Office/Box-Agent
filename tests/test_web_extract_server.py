@@ -202,6 +202,7 @@ async def test_verification_handoff_survives_mcp_and_agent_wrapper(monkeypatch):
         arguments = {"url": "https://example.com/article"}
         result = await session.call_tool("web_extract", arguments=arguments)
         assert result.isError
+        assert result.meta == {"box_agent/error_kind": "business"}
         assert "WEB_VERIFICATION_REQUIRED:" in result.content[0].text
 
         listed = await session.list_tools()
@@ -212,8 +213,18 @@ async def test_verification_handoff_survives_mcp_and_agent_wrapper(monkeypatch):
         )
         wrapped = await wrapper.invoke(arguments)
         assert wrapped.success is False
+        assert wrapped.error_kind is None  # A matching server name alone is insufficient.
         assert "WEB_VERIFICATION_REQUIRED:" in wrapped.error
         assert "take over" in wrapped.error
+        managed = MCPTool(
+            name=tool.name, description=tool.description or "", parameters=tool.inputSchema,
+            session=session, server_name="box-agent-web-extract", managed_web_extract=True,
+        )
+        trusted = await managed.invoke(arguments)
+        assert not trusted.success and trusted.error_kind == "business"
+        assert trusted.error == wrapped.error
+        denied = await managed.invoke({"url": "https://localhost/"})
+        assert not denied.success and denied.error_kind is None
 
 
 @pytest.fixture

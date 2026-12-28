@@ -396,6 +396,7 @@ class TodoWriteTool(Tool):
                 context += omitted_hint
         return ToolResult(
             success=True,
+            state_changed=True,
             content=f"Todo {action} succeeded. {summary}",
             raw_output=snapshot,
             raw_output_preview=preview,

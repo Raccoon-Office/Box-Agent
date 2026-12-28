@@ -95,16 +95,26 @@ class ToolMessageCommitter:
 
     def commit_result(self, message: Message, event: ToolCallResult, step: int) -> None:
         if self.image_context is not None and event.image_content:
-            native = (event.tool_name == "inspect_images" and event.image_context_eligible
-                      and event.image_source == "image_inspect")
+            native = (event.tool_name in {"inspect_images", "run_code"} and event.image_context_eligible
+                      and event.image_source in {"image_inspect", "mixed"})
             refs = self.image_context.register(message, event.image_content,
                                                source=event.image_source or "tool",
                                                eligible=event.image_context_eligible, anchored=native)
-            if native and refs:
-                message.image_followup = [
-                    *(block for block in event.image_content if block.get("type") == "text"),
-                    *({"type": "input_image_reference", "imageId": ref["imageId"]} for ref in refs),
-                ]
+            if native and any(ref.get("anchored") for ref in refs):
+                # Non-inspection images use the ordinary session overlay. Only
+                # canonical blocks may enter durable followups and provider input.
+                references = iter(refs)
+                followup = []
+                for block in event.image_content:
+                    if block.get("type") == "input_image":
+                        ref = next(references)
+                        if ref.get("anchored"):
+                            followup.append({"type": "input_image_reference", "imageId": ref["imageId"]})
+                    elif block.get("type") == "text" and (
+                        event.image_source != "mixed" or block.get("_image_source") == "image_inspect"
+                    ):
+                        followup.append({"type": "text", "text": block["text"]})
+                message.image_followup = followup
                 self._image_followups_pending = True
         self.messages.append(message)
         if self._image_followups_pending:

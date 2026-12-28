@@ -7,6 +7,7 @@ import codecs
 import hashlib
 import math
 import os
+from contextvars import ContextVar
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, BinaryIO
@@ -17,7 +18,7 @@ from ...context_resources import (
     classify_read_resource,
 )
 from ...session_log import run_session_io
-from ..base import Tool, ToolResult
+from ..base import Tool, ToolInvocationContext, ToolResult
 from ..file_tools import (
     _binary_file_error, _decode_text, _encoding_parameter, _file_stamp, _resolve_from_active_root, child_file_versions,
 )
@@ -34,6 +35,7 @@ MAX_READ_LINES = 2_000
 MAX_READ_CHARS = 100_000
 READ_BLOCK_BYTES = 64 * 1024
 READ_FRAGMENT_BYTES = 16 * 1024
+_program_read_window: ContextVar[tuple[str, int] | None] = ContextVar("program_read_window", default=None)
 _BLOCKED_POSIX_DEVICES = {
     "/dev/full", "/dev/null", "/dev/random", "/dev/stdin", "/dev/tty",
     "/dev/urandom", "/dev/zero",
@@ -224,6 +226,10 @@ def _similar_file_suggestions(file_path: Path, limit: int = 5) -> list[str]:
     return [str(candidate) for candidate in ranked[:limit] if score(candidate)[0] > 0]
 
 
+class MissingFileResult(ToolResult):
+    """A checked local path was absent."""
+
+
 class ReadTool(Tool):
     """Read file content."""
 
@@ -312,7 +318,7 @@ class ReadTool(Tool):
                     path for path in suggestions if path != str(candidate)
                 )][:5]
             suggestion_text = f" Did you mean: {', '.join(suggestions)}" if suggestions else ""
-            return ToolResult(
+            return MissingFileResult(
                 success=False,
                 content="",
                 error=f"File not found: {requested_path}.{suggestion_text}",
@@ -404,12 +410,24 @@ class ReadTool(Tool):
             )
         return result
 
+    uses_invocation_context = True
+
+    async def _invoke_validated(
+        self, arguments: dict[str, Any], *, context: ToolInvocationContext | None,
+    ) -> ToolResult:
+        window = _program_read_window.get()
+        if (window and context and context.parent_tool_call_id == window[0]
+                and arguments.keys() <= {"path", "refresh", "encoding"}):
+            return await self._read(**arguments, window=window[1])
+        return await super()._invoke_validated(arguments, context=context)
+
     def _read_fragment_result(
         self, file_path: Path, stream: BinaryIO, byte_offset: int, encoding: str,
+        *, window: int | None = None,
     ) -> ToolResult:
         size = os.fstat(stream.fileno()).st_size
         stream.seek(byte_offset)
-        raw = stream.read(READ_FRAGMENT_BYTES)
+        raw = stream.read(READ_FRAGMENT_BYTES if window is None else window)
         # Leave an incomplete character for the next chunk. Byte mode
         # preserves original newlines, so CRLF needs no cross-chunk state.
         decoder = codecs.getincrementaldecoder(encoding)(errors="replace")
@@ -440,6 +458,8 @@ class ReadTool(Tool):
                 "(zero-based, end exclusive; byte mode reads toward EOF).]\n"
                 f"{text}\n[Hint: {hint}]"
             ),
+            program_data={"text": text, "next_offset": None, "next_byte_offset": next_byte_offset,
+                          "has_more": next_byte_offset is not None},
             raw_output={
                 "source_size_bytes": size,
                 "selected_char_count": len(text),
@@ -460,12 +480,21 @@ class ReadTool(Tool):
         encoding: str = "auto",
     ) -> ToolResult:
         """Execute read file."""
+        return await self._read(path, offset, limit, refresh, byte_offset, encoding)
+
+    async def _read(
+        self, path: str, offset: int | None = None, limit: int | None = None,
+        refresh: bool = False, byte_offset: int | None = None, encoding: str = "auto",
+        *, window: int | None = None,
+    ) -> ToolResult:
         try:
             default_page = offset is None and limit is None and not refresh
             offset, limit = _normalize_read_pagination(offset, limit)
             file_path = self._resolve_file_path(path)
             validation_error = await asyncio.to_thread(self._validate_readable_file, file_path, path)
             if validation_error:
+                if isinstance(validation_error, MissingFileResult):
+                    validation_error.error_kind = "business"
                 return validation_error
 
             versions = getattr(self, "_attachment_versions", None)
@@ -476,7 +505,7 @@ class ReadTool(Tool):
             versions_read = {}
             result = await run_session_io(
                 self._read_page, file_path, path, offset, limit, default_page, byte_offset, encoding,
-                versions, observed, versions_read,
+                versions, observed, versions_read, window,
             )
             child = child_file_versions.get()
             if result.success and child is not None:
@@ -493,7 +522,7 @@ class ReadTool(Tool):
         self, file_path: Path, path: str, offset: int, limit: int, default_page: bool,
         byte_offset: int | None, encoding: str,
         versions: AttachmentVersions | None, observed: dict[str, tuple[int, int, str]],
-        versions_read: dict[Path, tuple[int, ...]],
+        versions_read: dict[Path, tuple[int, ...]], window: int | None = None,
     ) -> ToolResult:
         key = versions.key(str(file_path.resolve())) if versions else None
         track = key is not None
@@ -506,12 +535,14 @@ class ReadTool(Tool):
                 if stream.read(3) == codecs.BOM_UTF8:
                     encoding = "utf-8"
                 stream.seek(0)
+            if window is not None and os.fstat(stream.fileno()).st_size > window:
+                byte_offset = 0
             if byte_offset is not None:
                 if not isinstance(byte_offset, int) or isinstance(byte_offset, bool) or byte_offset < 0:
                     return ToolResult(success=False, error="byte_offset must be a non-negative integer.")
                 if encoding == "auto":
                     encoding = _sample_encoding(stream, byte_offset=byte_offset)
-                result = self._read_fragment_result(file_path, stream, byte_offset, encoding)
+                result = self._read_fragment_result(file_path, stream, byte_offset, encoding, window=window)
                 if track and (result.raw_output["selected_char_count"]
                               or (byte_offset == 0 and not identity.st_size)):
                     # A byte fragment has no full-file digest. Reject a newer
@@ -535,8 +566,8 @@ class ReadTool(Tool):
                 # Later bytes disproved the GBK guess. Restore UTF-8 warnings.
                 stream.seek(0)
                 page = _scan_read_page(stream, offset, limit)
-            if page.selected_chars > MAX_READ_CHARS:
-                result = self._read_fragment_result(file_path, stream, page.start_byte, page.encoding)
+            if page.selected_chars > MAX_READ_CHARS or (window is not None and page.total_lines > limit):
+                result = self._read_fragment_result(file_path, stream, page.start_byte, page.encoding, window=window)
                 if track and result.raw_output["selected_char_count"]:
                     observed[key] = (identity.st_dev, identity.st_ino, page.content_version)
                 return result
@@ -598,9 +629,17 @@ class ReadTool(Tool):
         )
         if track and (selected_line_count or (offset == 1 and not identity.st_size)):
             observed[key] = (identity.st_dev, identity.st_ino, page.content_version)
+        program_data = {
+            "text": "".join(selected_lines), "next_byte_offset": None, "has_more": has_more,
+            "next_offset": offset + selected_line_count if has_more else None,
+        }
+        warning_count = len(numbered_lines) - selected_line_count
+        if warning_count:
+            program_data["warning"] = "\n".join(numbered_lines[:warning_count])
         return ToolResult(
             success=True,
             content=content,
+            program_data=program_data,
             raw_output={
                 "source_char_count": page.source_chars,
                 "eof_newline": page.eof_newline,

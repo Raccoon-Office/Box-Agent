@@ -198,6 +198,26 @@ def _bundled_mcp_servers(runtime_root: Path | None) -> dict[str, dict[str, Any]]
     return servers
 
 
+def is_managed_web_extract_command(command: str | None, args: list[str], env: dict[str, str]) -> bool:
+    """Only a host-owned entry point may classify MCP page errors."""
+    if not command or not Path(command).is_absolute():
+        return False
+    if env:
+        profile = configured_box_agent_home()
+        if profile is None or env != {PROFILE_ENV: str(profile)}:
+            return False
+    bundled = _bundled_mcp_servers(_runtime_root()).get("box-agent-web-extract")
+    if bundled:
+        return command == bundled["command"] and args == bundled["args"]
+    if args or getattr(sys, "frozen", False):
+        return False
+    # A source install uses the console script in this Python environment.
+    import sysconfig
+
+    script = "box-agent-web-extract-mcp" + (".exe" if os.name == "nt" else "")
+    return Path(command) == Path(sysconfig.get_path("scripts")) / script
+
+
 def _web_extract_server(command: str | None) -> dict[str, Any]:
     return {
         "description": (

@@ -9,6 +9,9 @@ class ReplTool(Tool):
     description = ""
     parameters = {}
     uses_invocation_context = True
+    # Keep long JS cells, reset operations and browser target receipts on
+    # the same native session boundary, regardless of screenshot adapters.
+    allow_in_run_code = False
     parallel_safe = False
 
     def __init__(self, runtime, capability: str, *, reset: bool = False):

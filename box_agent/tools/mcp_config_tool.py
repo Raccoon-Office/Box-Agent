@@ -187,6 +187,9 @@ def _resolve_write_target() -> Path:
 class McpConfigTool(Tool):
     """Manage MCP server entries in mcp.json."""
 
+    # Session changes can invalidate a running program's tool snapshot.
+    allow_in_run_code = False
+
     @property
     def name(self) -> str:
         return "mcp_config"

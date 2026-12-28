@@ -113,6 +113,49 @@ repeats a cell automatically. After an interruption, check for partial file
 changes and restore variables if the kernel was retired. See the
 [development guide](docs/DEVELOPMENT_GUIDE_CN.md#execute_code) for standalone setup.
 
+### Optional batch tool calls with `run_code`
+
+On Python 3.11+, set `tools.enable_run_code` to `true` and start with
+`uv run --extra run-code python -m box_agent.cli`. The tool is off by default.
+In the Monty sandbox, await each tool call and group independent reads with
+`asyncio.gather`. This example prints the length of the first page of each file.
+
+```python
+import asyncio
+pages = await asyncio.gather(tools.read_file("a.txt"), tools.read_file("b.txt"))
+print([len(page) for page in pages])
+```
+
+Use `with_meta=True` for pagination. For MCP, discover a reference with
+`tool_search` first, then use `await tools.call(ref, args)`. Child calls use the
+main loop's permissions, approvals, hooks and budgets. Approval resumes the
+pending call. A denial stops the script.
+
+When available, `write_file`, `edit_file`, `append_file`, `apply_patch` and Bash
+calls run serially. Completed writes survive later failures. Check the receipt
+before retrying. `await tools.bash(command)` returns `stdout`, `stderr` and
+`exit_code`, including nonzero exits. A result hook can replace this with text.
+Foreground commands stop with the script. With `run_in_background=True`, use
+the returned `bash_id` with `bash_output` and `bash_kill`.
+
+For exposure experiments, set `tools.run_code_exposure_mode`. If omitted,
+`tools.enable_run_code` retains its original behavior. An explicit mode overrides it.
+
+| Mode | Direct calls |
+| --- | --- |
+| `off` | Keep the normal tools without `run_code`. |
+| `coexist` | Add `run_code` and keep all direct tools. |
+| `hide_readonly` | Route available `web_search`, `web_extract`, `read_file`, `search_files`, `glob` and `grep` through scripts. |
+| `hide_all_eligible` | Route all available shortcuts and discovered MCP references through scripts. Keep discovery, control and other direct-only tools outside. |
+
+Hidden tools are listed in the script description. In the two hiding modes,
+`tools.run_code_direct_call_policy` defaults to `strict`, which rejects a direct
+call and shows the script syntax. `remind` allows normal execution, adds a
+reminder and records `direct_call_fallback` in the response trace. Neither
+mode grants new permissions. Without the Monty worker, no tools are hidden.
+State updates through `todo_write`, `memory_write` and the three Obsidian note
+tools are serial and use the session's registered backends.
+
 ### Multi-Provider LLM
 
 One config, any provider:

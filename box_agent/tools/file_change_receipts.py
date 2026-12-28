@@ -10,7 +10,7 @@ import stat
 import sys
 import tempfile
 import threading
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -412,6 +412,24 @@ async def abefore_write(target: Path) -> str | None | object:
     before = await run_session_io(_before_write_sync, target, _ACTIVE_CHECKPOINT.get())
     check_tool_cancellation()
     return before
+
+
+def committed_file_changes(raw: dict[str, Any] | None) -> Iterator[dict[str, Any]]:
+    """Read v2 receipts independently of the outer tool's name or final status."""
+    if not isinstance(raw, dict) or raw.get("file_changes_version") != 2:
+        return
+    changes = raw.get("file_changes")
+    if not isinstance(changes, list):
+        return
+    for change in changes:
+        if not isinstance(change, dict):
+            continue
+        path = change.get("path")
+        if not isinstance(path, str) or not path or "\0" in path or ".." in Path(path).parts or Path(path).anchor:
+            continue
+        digest = change.get("after_sha256") or change.get("before_sha256")
+        if isinstance(digest, str) and len(digest) == 64 and all(c in "0123456789abcdef" for c in digest):
+            yield change
 
 
 def file_change_result(result: ToolResult, workspace_dir: str | Path, target: Path,

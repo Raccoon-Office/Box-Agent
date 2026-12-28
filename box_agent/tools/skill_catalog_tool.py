@@ -15,6 +15,8 @@ from .skill_loader import Skill, SkillLoader, catalog_skills
 class ListSkillsTool(Tool):
     """Expose local catalog pages without selecting or loading Skill bodies."""
 
+    parallel_safe = True
+
     def __init__(
         self,
         skill_loader: SkillLoader,

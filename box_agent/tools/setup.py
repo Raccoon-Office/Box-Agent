@@ -752,6 +752,19 @@ def _workspace_tool_registrations(
         job_registry = BackgroundJobRegistry(owner_id=process_owner_id)
     job_owner = job_registry.default_owner_id if job_registry is not None else process_owner_id
 
+    mode = getattr(config.tools, "run_code_exposure_mode", None)
+    if mode is None:
+        mode = "coexist" if getattr(config.tools, "enable_run_code", False) is True else "off"
+    if mode != "off":
+        from .run_code import RunCodeTool, monty_binary
+
+        if monty_binary() is not None:
+            yield "run_code", lambda: RunCodeTool(
+                exposure_mode=mode, direct_call_policy=getattr(config.tools, "run_code_direct_call_policy", "strict"),
+            )
+        else:
+            _out("Skipping run_code: install the run-code extra with Python 3.11+")
+
     if config.tools.enable_bash:
         def pptx_sync_scripts() -> tuple[Path, ...] | Path | None:
             relative_path = "scripts/sync_image_manifest_status.js"

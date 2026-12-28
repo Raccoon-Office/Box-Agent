@@ -4,9 +4,12 @@ from __future__ import annotations
 
 from copy import copy
 from functools import lru_cache
+from typing import Any
 
 from mcp.server.fastmcp import Context, FastMCP
+from mcp.server.fastmcp.exceptions import ToolError
 from mcp.server.fastmcp.tools import Tool as MCPFunctionTool
+from mcp.types import CallToolResult, TextContent
 
 from box_agent.auth import normalize_request_org, scoped_request_org
 from box_agent.config import Config
@@ -50,6 +53,26 @@ def _extractor() -> WebExtractTool:
     return WebExtractTool(llm=_create_configured_llm())
 
 
+class _PageFailure(ValueError):
+    """Only the extractor can mark a failure as recoverable."""
+
+
+class _WebExtractServer(FastMCP):
+    async def call_tool(self, name: str, arguments: dict[str, Any]):
+        # Preserve FastMCP's str output schema and successful result conversion.
+        # FastMCP wraps exceptions in ToolError, retaining the original cause.
+        try:
+            return await super().call_tool(name, arguments)
+        except ToolError as exc:
+            if not isinstance(exc.__cause__, _PageFailure):
+                raise
+            return CallToolResult(
+                isError=True,
+                content=[TextContent(type="text", text=str(exc))],
+                _meta={"box_agent/error_kind": "business"},
+            )
+
+
 async def web_extract(
     url: str,
     model: str | None = None,
@@ -84,6 +107,8 @@ async def web_extract(
             max_output_tokens=max_output_tokens,
         )
     if not result.success:
+        if result.error_kind == "business":
+            raise _PageFailure(result.error or "Web extraction failed")
         raise ValueError(result.error or "Web extraction failed")
     return result.content or ""
 
@@ -96,7 +121,7 @@ _mcp_tool = MCPFunctionTool.from_function(
 # Reuse the tool's explicit schema: FastMCP's inferred nullable unions can be
 # rejected by model APIs. Keep the function metadata accepting legacy nulls.
 _mcp_tool.parameters = WebExtractTool(llm=None).parameters
-mcp = FastMCP(
+mcp = _WebExtractServer(
     "box-agent-web-extract",
     instructions=(
         "Fetch public HTTP(S) pages without executing JavaScript. Long pages are "

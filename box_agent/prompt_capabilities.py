@@ -322,6 +322,23 @@ def _render_analysis_execution(tools: Collection[str] | None) -> str:
 
 
 
+def _render_tool_selection(tools: Collection[str] | None) -> str:
+    if not tools or "run_code" not in tools:
+        return ""
+    guidance = (
+        "\n\n## 工具选择\n\n"
+        "- 单次工具调用即可获得所需结果时，直接使用对应工具。\n"
+        "- 需要批量调用工具、汇总多个工具的结果，或对大量数据进行筛选、比较、统计和计算时，"
+        "优先使用 `run_code`，在代码中完成中间处理，只返回后续判断所需的结果。"
+    )
+    if "bash" in tools:
+        guidance += (
+            "\n- 需要执行系统命令、运行项目脚本、构建、测试、安装依赖，或使用外部程序时，使用 `bash`。"
+            "\n- 如果一项任务可以通过 `run_code` 调用现有工具完成，避免使用 `bash` 编写临时脚本来实现相同的功能。"
+        )
+    return guidance
+
+
 def resolve_capability_placeholders(text: str, tools: Collection[str] | None, *, skill_sourcing_provided: bool = False) -> str:
     """Fill every capability placeholder a template or mode prompt may carry."""
     if PLANNING_TOOLS_PLACEHOLDER in text:
@@ -333,6 +350,7 @@ def resolve_capability_placeholders(text: str, tools: Collection[str] | None, *,
     design = render_visual_design_guidance(tools)
     replacements = {
         "{VISUAL_DESIGN_GUIDANCE}": f"\n   - {design}" if design else "",
+        "{TOOL_SELECTION}": _render_tool_selection(tools),
         "{USER_DECISION}": (_USER_DECISION_FULL if _has(tools, "request_user_decision") else
             "需要用户选择或新增敏感事项授权时，直接询问并等待回复；已授权操作继续执行，不重复确认，不得绕过拒绝。")
             + (_RUNTIME_APPROVAL_GUIDANCE if _has(tools, "bash") or _has(tools, "generate_image") else ""),

@@ -349,6 +349,8 @@ class TableCompletionGate:
 class ValidateTableTool(ReadTool):
     """A real parser produces evidence; model claims cannot credit this gate."""
 
+    parallel_safe = True
+
     aliases = ()
     uses_invocation_context = True
 
@@ -605,6 +607,7 @@ class ValidateTableTool(ReadTool):
             summary = json.dumps(payload, ensure_ascii=False)
             result = ToolResult(
                 success=receipt.complete, content=summary, raw_output=payload,
+                error_kind=None if receipt.complete else "business",
                 error=None if receipt.complete else "TABLE_VALIDATION_INCOMPLETE: Validation did not finish.",
             )
             if receipt.valid and not dry_run:
