@@ -19,6 +19,7 @@ from box_agent.events import (
     DoneEvent,
     InjectedMessageEvent,
     LLMActivityEvent,
+    ProgressEvent,
     StopReason,
     ToolCallResult,
 )
@@ -404,6 +405,132 @@ async def test_turn_stays_open_for_turn_job_and_delivers_completion_notice(tmp_p
     # Internal job notice must never leak into user-visible terminal receipts.
     inject_queue.end_run()
     assert inject_queue.terminal_receipts() == []
+
+
+@pytest.mark.parametrize("waiting", ["", "Next I will check the preview."])
+async def test_turn_rechecks_running_preview_without_waiting_for_exit(tmp_path, monkeypatch, waiting):
+    from box_agent.kernel import loop
+
+    monkeypatch.setattr(loop, "_BACKGROUND_RECHECK_DELAYS", (0.05, 0.1))
+    registry = BackgroundJobRegistry()
+    tools = {
+        "bash": BashTool(workspace_dir=str(tmp_path), job_registry=registry),
+        "job_output": JobOutputTool(job_registry=registry),
+        "job_kill": JobKillTool(job_registry=registry),
+    }
+    (tmp_path / "index.html").write_text("preview-ready")
+
+    async def respond(step, messages, _tools):
+        def call(name, **arguments):
+            return _reply(tool_calls=[ToolCall(
+                type="function", id=f"call-{step}", function=FunctionCall(name=name, arguments=arguments),
+            )])
+
+        if step == 1:
+            prefix = "& " if tools["bash"].shell_name == "PowerShell" else ""
+            return call("bash", command=f'{prefix}"{sys.executable}" -u -m http.server 0 --bind 127.0.0.1',
+                        run_in_background=True)
+        job, = registry.list_jobs()
+        if step == 2:
+            while job.is_active and not job.output.size:
+                await asyncio.sleep(0.01)
+            return call("job_output", job_id=job.job_id, wait=True, timeout_ms=50)
+        if step == 3:
+            assert "Serving HTTP" in messages[-1].content
+            return _reply(content=waiting)
+        if step == 4:
+            assert job.is_active
+            assert messages[-1].source == "runtime" and job.job_id in messages[-1].content
+            assert "job_kill" in messages[-1].content
+            output = next(m.content for m in messages if m.name == "job_output")
+            port = int(output.split(" port ")[1].split()[0])
+            reader, writer = await asyncio.open_connection("127.0.0.1", port)
+            try:
+                writer.write(b"GET / HTTP/1.0\r\n\r\n")
+                await writer.drain()
+                assert b"preview-ready" in await reader.read()
+            finally:
+                writer.close()
+                await writer.wait_closed()
+            return call("job_kill", job_id=job.job_id, reason="Preview verified")
+        assert step == 5 and not job.is_active
+        return _reply(content="Preview verified.")
+
+    llm = _ScriptedLLM(respond)
+    try:
+        events = await asyncio.wait_for(_collect_events(run_agent_loop(
+            _services=_services_for(llm, tools), messages=[Message(role="user", content="Check the preview")],
+            workspace_dir=str(tmp_path), completion_checks_enabled=False,
+        )), timeout=5)
+        assert events[-1].stop_reason == StopReason.END_TURN
+        assert len(llm.calls) == 5
+    finally:
+        await registry.cancel_all(cause="shutdown")
+
+
+@pytest.mark.parametrize("outcome", ["completed", "failed", "steer"])
+async def test_background_rechecks_are_bounded_and_preserve_late_results(tmp_path, monkeypatch, outcome):
+    from box_agent.kernel import loop
+
+    monkeypatch.setattr(loop, "_BACKGROUND_RECHECK_DELAYS", (0.02, 0.04))
+    registry = BackgroundJobRegistry()
+    tools = {"job_list": JobListTool(job_registry=registry)}
+    queue = InjectionManager()
+    runtime = registry.register_job(kind="bash", label="persistent", lifetime="runtime")
+
+    def respond(step, messages, _tools):
+        if step == 1:
+            registry.register_job(kind="execute_code", label="long calculation")
+        elif step in (2, 4):
+            job, = registry.active_turn_jobs()
+            assert job.job_id in messages[-1].content
+            assert runtime.job_id not in messages[-1].content
+            if step == 2:
+                # Reading status alone must not replenish the automatic wakeups.
+                return _reply(tool_calls=[ToolCall(
+                    type="function", id="status", function=FunctionCall(name="job_list", arguments={}),
+                )])
+        elif step == 3:
+            assert messages[-1].name == "job_list"
+        else:
+            assert step == 5
+            if outcome == "steer":
+                assert "continue now" in messages[-1].content
+                job, = registry.active_turn_jobs()
+                registry.settle(job.job_id, status="cancelled", cause="model_kill")
+            else:
+                assert "late result" in messages[-1].content
+                assert outcome in messages[-1].content
+            return _reply(content="Handled.")
+        return _reply()
+
+    llm = _ScriptedLLM(respond)
+
+    def finish_wait():
+        job, = registry.active_turn_jobs()
+        if outcome == "steer":
+            queue.submit(MessageInjection(InjectionKind.USER_SUPPLEMENT, "continue now"))
+        else:
+            registry.settle(job.job_id, status=outcome, cause="producer",
+                            final_result=ToolResult(success=outcome == "completed", content="late result"))
+
+    async def run():
+        async for event in run_agent_loop(
+            _services=_services_for(llm, tools), messages=[Message(role="user", content="Run")],
+            workspace_dir=str(tmp_path), inject_queue=queue, completion_checks_enabled=False,
+        ):
+            if isinstance(event, ProgressEvent):
+                job, = registry.active_turn_jobs()
+                assert len(llm.calls) == 4 and job.is_active
+                asyncio.get_running_loop().call_later(0.12, finish_wait)
+            if isinstance(event, DoneEvent):
+                return event.stop_reason
+
+    try:
+        assert await asyncio.wait_for(run(), timeout=3) == StopReason.END_TURN
+        assert len(llm.calls) == 5 and runtime.is_active
+    finally:
+        await registry.cancel_all(cause="shutdown")
 
 
 @pytest.mark.parametrize("mode", ["bash", "promoted", "python", "python-preview", "spilled"])

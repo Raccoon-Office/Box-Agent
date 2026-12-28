@@ -129,6 +129,7 @@ PARALLEL_TOOL_CANCEL_GRACE_SECONDS: Final[float] = 2.0
 LLM_ACTIVITY_INTERVAL_SECONDS: Final[float] = 15.0
 TOOL_ACTIVITY_INTERVAL_SECONDS: Final[float] = 15.0
 TOOL_EVENT_POLL_INTERVAL_SECONDS: Final[float] = 0.1
+_BACKGROUND_RECHECK_DELAYS: Final = (10.0, 60.0)
 # Slow deep-thinking models can legitimately spend several minutes before the
 # provider emits another SSE chunk. Keep a bounded recovery cutoff without
 # treating a three-minute reasoning pause as a stale stream.
@@ -1464,12 +1465,33 @@ async def _run_agent_loop_impl(
             and job_registry.has_active_turn_jobs()
         )
 
+    background_rechecks = 0
+
     async def _park_for_background_jobs(park_step: int) -> AsyncIterator[AgentEvent]:
         """Keep the turn open while turn-scoped background jobs run."""
+        nonlocal background_rechecks
         assert job_registry is not None
         activity_interval = max(0.5, float(_runtime_defaults.tool_activity_interval_seconds))
         coalesce_seconds = 0.1
         last_activity = perf_counter()
+
+        # A preview server may never exit. Give the model a bounded chance to
+        # use or stop it without guessing from command text or changing its lifetime.
+        def running_script_ids() -> list[str]:
+            return [
+                job.job_id for job in job_registry.active_turn_jobs()
+                if job.kind in {"bash", "execute_code"} and job.status == "running"
+            ]
+
+        deadline = None
+        if running_script_ids():
+            if has_next_step and background_rechecks < len(_BACKGROUND_RECHECK_DELAYS):
+                deadline = last_activity + _BACKGROUND_RECHECK_DELAYS[background_rechecks]
+            else:
+                yield ProgressEvent(
+                    step=park_step,
+                    content="后台任务仍在运行。若无需等待它结束，请补充指令，例如“继续验收预览页面”。",
+                )
         has_wait_cancel = run_control is not None and hasattr(run_control, "wait_cancelled")
         while not cancelled() and job_registry.has_active_turn_jobs() and not _has_queued_injections():
             job_registry.change_event.clear()
@@ -1485,6 +1507,8 @@ async def _run_agent_loop_impl(
                 if has_wait_cancel
                 else min(activity_interval, float(_runtime_defaults.tool_event_poll_interval_seconds))
             )
+            if deadline is not None:
+                poll_timeout = min(poll_timeout, max(0.0, deadline - perf_counter()))
             await wait_first(waitables, poll_timeout)
             if cancelled():
                 break
@@ -1502,6 +1526,20 @@ async def _run_agent_loop_impl(
                     await wait_first(steer_waitables, coalesce_seconds)
                 break
             now = perf_counter()
+            if deadline is not None and now >= deadline:
+                active_ids = running_script_ids()
+                if active_ids:
+                    background_rechecks += 1
+                    yield MessageInjection(
+                        InjectionKind.RUNTIME_STATE,
+                        f"Still running in this turn: {', '.join(active_ids)}. "
+                        "A service may never exit. Continue independent work now. For a preview, "
+                        "use the running service, then job_kill it when no longer needed. "
+                        "For finite work, preserve it and use job_output with a bounded wait if needed. "
+                        "Do not restart the jobs.",
+                    ).apply(messages)
+                    break
+                deadline = None
             if now - last_activity >= activity_interval:
                 active = job_registry.active_turn_jobs()
                 yield LLMActivityEvent(
@@ -1562,6 +1600,7 @@ async def _run_agent_loop_impl(
                     injected_event = injection.apply(messages)
                 if (injection.kind is InjectionKind.USER_SUPPLEMENT and injected_event.status == "injected"
                         and injected_event.local_reply is None):
+                    background_rechecks = 0
                     browser_intent_policy.include_user_supplement(injection.content)
                     await completion_checks.include_inputs(
                         tools, CompletionContext(tuple(messages), cancelled, session_log, turn_id,
@@ -1571,6 +1610,7 @@ async def _run_agent_loop_impl(
                     expose_gate_tools()
                 if (injection.kind is InjectionKind.BACKGROUND_JOB
                         and injected_event.status == "injected"):
+                    background_rechecks = 0
                     record_job_notice_committed(
                         job_registry, session_log, injection.injection_id,
                         turn_id=turn_id, step=step + 1,
@@ -3390,6 +3430,8 @@ async def _run_agent_loop_impl(
         if tool_summary is None:
             raise RuntimeError("Tool engine ended without a step summary")
         step_made_progress = tool_summary.made_progress
+        if step_made_progress and tool_summary.successful_tools - {"job_list", "job_output"}:
+            background_rechecks = 0
         require_triggered = getattr(tool_exposure_manager, "require_local_tools", None)
         if callable(require_triggered) and tool_summary.executed_targets:
             triggered = triggered_local_tools(tool_summary.executed_targets, tools)
