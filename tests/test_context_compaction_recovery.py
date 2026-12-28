@@ -1590,6 +1590,75 @@ async def test_only_a_reported_total_window_clamps_later_output(tmp_path, overfl
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("input_cap,window,output", [(8192, 32768, 20000), (16384, 20000, 16000)])
+async def test_retry_obeys_both_reported_limits_for_main_and_summary(input_cap, window, output):
+    from box_agent.context_input import DefaultContextEngine
+    from box_agent.runtime import run_agent_loop
+
+    requests = []
+
+    class Provider(_LimitProvider):
+        api_base = "https://gateway.invalid"
+
+        def estimate_text_tokens(self, text):
+            return (len(text.encode()) + 1) // 2
+
+        async def generate_stream(self, messages, *, call_kind="", **kwargs):
+            size = context_engine.request_input_tokens(messages, {}, llm=self)
+            requests.append((call_kind, size, kwargs.get("max_output_tokens") or self.max_output_tokens))
+            async for chunk in super().generate_stream(messages, call_kind=call_kind, **kwargs):
+                yield chunk
+
+    provider = Provider(f"Maximum input length is {input_cap} tokens. Maximum context length is {window} tokens.",
+                        max_output_tokens=output)
+    context = DefaultContextEngine(llm=provider)
+    history = _history(rounds=8, size=400)
+    events = [e async for e in run_agent_loop(
+        llm=provider, context_engine=context, messages=history, tools={}, token_limit=50_000, max_steps=1,
+    )]
+    assert events[-1].stop_reason == StopReason.END_TURN, events[-1].final_content
+    assert len(provider.main_options) == 2
+    limits = context.token_calibration.limits(provider)
+    assert (limits.input_cap, limits.window) == (input_cap, window)
+    assert requests[0][1] > input_cap or sum(requests[0][1:]) > window
+    assert all(size <= input_cap and size + cap <= window for _, size, cap in requests[1:]), requests
+    if input_cap == 8192:
+        assert any(kind == "context_summary" for kind, _, _ in requests), requests
+
+
+@pytest.mark.asyncio
+async def test_output_headroom_retry_keeps_history_when_estimate_is_slightly_low():
+    from box_agent.context_input import DefaultContextEngine
+    from box_agent.runtime import run_agent_loop
+
+    sent = []
+
+    class Provider(_LimitProvider):
+        def estimate_text_tokens(self, text):
+            return (len(text.encode()) + 1) // 2
+
+        async def generate_stream(self, messages, *, call_kind="", **kwargs):
+            if call_kind != "context_summary":
+                sent.append([m.content for m in messages])
+            async for chunk in super().generate_stream(messages, call_kind=call_kind, **kwargs):
+                yield chunk
+
+    history = _history(rounds=8, size=400)
+    provider = Provider("", max_output_tokens=20_000)
+    size = context_engine.request_input_tokens(history, {}, llm=provider)
+    window = size + provider.max_output_tokens + 256
+    provider.overflow = f"Maximum context length is {window} tokens."
+    events = [e async for e in run_agent_loop(
+        llm=provider, context_engine=DefaultContextEngine(llm=provider),
+        messages=history, tools={}, token_limit=50_000, max_steps=1,
+    )]
+    assert events[-1].stop_reason == StopReason.END_TURN
+    assert len(sent) == 2 and sent[0] == sent[1]
+    assert not provider.summary_provider.requests
+    assert size + 512 + provider.main_options[1]["max_output_tokens"] <= window
+
+
+@pytest.mark.asyncio
 async def test_learned_window_reserves_fixed_output_before_each_request():
     from box_agent.context_input import DefaultContextEngine
     from box_agent.runtime import run_agent_loop

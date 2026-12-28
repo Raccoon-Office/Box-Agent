@@ -104,8 +104,8 @@ _DSML_CALL = (
     + _DSML_INVOKE + r')'
 )
 _DSML_LINES = re.compile(
-    r'^(?:(?P<indent>[ \t]*)(?P<item>(?:[-+*]|\d{1,9}[.)])[ \t]+)?(?P<fence>~{3,}|`{3,})(?P<info>[^\n]*)|'
-    + r'(?P<spaces> {0,3})' + _DSML_CALL + r'|(?P<other>[ \t]*)\S)',
+    r'^(?P<indent>[ \t]*)(?P<item>(?:[-+*]|\d{1,9}[.)])[ \t]+)?'
+    r'(?:(?P<fence>~{3,}|`{3,})(?P<info>[^\n]*)|' + _DSML_CALL + r'|\S)',
     re.MULTILINE,
 )
 _DSML_SIBLING = re.compile(r'\s*' + _DSML_INVOKE)
@@ -131,33 +131,41 @@ _DSML_EXAMPLE_REQUEST = re.compile(
 )
 
 
-def _next_fence(fence: tuple[str, int] | None, match: re.Match[str]) -> tuple[str, int] | None:
-    marker, info = match["fence"], match["info"]
-    # A nonblank line outside the list ends its code block even without
-    # a closing marker. Blank lines do not match _DSML_LINES.
-    indent = len((match["indent"] or match["spaces"] or match["other"] or "").expandtabs(4))
-    if fence and indent < fence[1]:
-        fence = None
-    if not marker:
-        return fence
-    if fence is None:
-        # A backtick fence cannot itself contain a backtick in its info string.
-        if indent > 3 or (marker.startswith("`") and "`" in info):
-            return None
-        # Closing indentation is relative to the content of the list item.
-        offset = len((match["indent"] + match["item"]).expandtabs(4)) if match["item"] else 0
-        return marker, offset
-    opening, offset = fence
-    if not match["item"] and indent <= offset + 3 and marker.startswith(opening) and not info.strip():
-        return None
-    return fence
+class _CodeFence:
+    """Keep list indentation across lines, including before a fence opens."""
+
+    def __init__(self) -> None:
+        self.marker = ""
+        self.offset = 0
+
+    def begin_line(self, indent: int) -> None:
+        # A nonblank line outside a list implicitly ends its code block.
+        if indent < self.offset:
+            self.offset = 0
+            self.marker = ""
+
+    def observe(self, match: re.Match[str]) -> None:
+        indent = len(match["indent"].expandtabs(4))
+        self.begin_line(indent)
+        if indent > self.offset + 3:
+            return
+        if match["item"] and not self.marker:
+            self.offset = len((match["indent"] + match["item"]).expandtabs(4))
+        marker, info = match["fence"], match["info"]
+        if not marker:
+            return
+        if self.marker:
+            if not match["item"] and marker.startswith(self.marker) and not info.strip():
+                self.marker = ""
+        elif not (marker.startswith("`") and "`" in info):
+            self.marker = marker
 
 
 class DsmlStreamGuard:
     """Hold only possible unquoted calls. The loop owns the full response."""
 
     def __init__(self) -> None:
-        self._fence: tuple[str, int] | None = None
+        self._fence = _CodeFence()
         self._fence_line: list[str] = []
         self._indent: int | None = 0
         self._pending = ""
@@ -178,12 +186,12 @@ class DsmlStreamGuard:
             elif self._indent is not None:
                 suffix = part.lstrip(" ")
                 self._indent += len(part) - len(suffix)
-                if self._fence and self._indent < self._fence[1] and suffix and not suffix[0].isspace():
-                    self._fence = None
-                max_indent = 3 + (self._fence[1] if self._fence else 0)
+                if suffix and not suffix[0].isspace():
+                    self._fence.begin_line(self._indent)
+                max_indent = 3 + self._fence.offset
                 if self._indent <= max_indent and suffix and suffix[0] in "~`-+*0123456789\t":
                     self._fence_line.append(" " * self._indent + suffix)
-                elif self._indent <= 3 and not self._fence and suffix.startswith("<"):
+                elif self._indent <= 3 and not self._fence.marker and suffix.startswith("<"):
                     if suffix.startswith(_DSML_PREFIXES):
                         self._holding = True
                         return text[:end - len(suffix)]
@@ -196,7 +204,7 @@ class DsmlStreamGuard:
                 if self._fence_line:
                     match = _DSML_LINES.match("".join(self._fence_line))
                     if match:
-                        self._fence = _next_fence(self._fence, match)
+                        self._fence.observe(match)
                     self._fence_line.clear()
                 self._indent = 0
             start = end + 1
@@ -246,15 +254,15 @@ def _textual_call_span(text: str, first: re.Match[str], offered: dict[str, Any])
 
 def without_textual_tool_call(text: str, offered: dict[str, Any], *, user_text: str) -> str | None:
     """Keep prose around a rejected invocation. Never interpret its arguments."""
-    fence = None
+    fence = _CodeFence()
     kept = []
     cursor = 0
     scanned = 0
     for match in _DSML_LINES.finditer(text):
         if match.start() < scanned:
             continue
-        fence = _next_fence(fence, match)
-        if not fence and match["call"]:
+        fence.observe(match)
+        if match["call"] and not match["item"] and not fence.marker and len(match["indent"].expandtabs(4)) <= 3:
             scanned, known = _textual_call_span(text, match, offered)
             if not known:
                 continue

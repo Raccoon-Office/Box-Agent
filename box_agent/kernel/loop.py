@@ -2427,9 +2427,10 @@ async def _run_agent_loop_impl(
                     unsent = display_content[sent_chars:]
                     if unsent:
                         yield ContentEvent(content=unsent, _streaming=True)
+                    textual_notice = ("\n\n" if display_content else "") + _TEXTUAL_CALL_NOTICE
                     if not retry_textual_call:
-                        display_content += _TEXTUAL_CALL_NOTICE
-                        yield ContentEvent(content=_TEXTUAL_CALL_NOTICE, _streaming=True)
+                        display_content += textual_notice
+                        yield ContentEvent(content=textual_notice, _streaming=True)
                 elif pending_prefix and not discard_placeholder:
                     yield ContentEvent(content=pending_prefix, _streaming=True)
                 provider_request_id = finish_event.provider_request_id
@@ -2565,7 +2566,8 @@ async def _run_agent_loop_impl(
                                 and limits.window is not None and request_max_output
                                 and projected_tokens <= request_limit()
                                 and (rejected_request_input is None or actual_input <= request_limit())
-                                and projected_tokens + request_max_output > limits.window):
+                                and request_output_room(limits.window, projected_tokens, request_max_output)
+                                < request_max_output):
                             if context_engine is not None:
                                 projection = await prepare_request(messages, allow_headroom=True)
                             if context_engine is None or not projection.blocked_reason:
@@ -2758,7 +2760,7 @@ async def _run_agent_loop_impl(
         # usage, but do not feed the malformed command back to the model.
         if cleaned_content is not None and not response.tool_calls:
             response = response.model_copy(update={
-                "content": display_content + _TEXTUAL_CALL_NOTICE if retry_textual_call else display_content,
+                "content": display_content + textual_notice if retry_textual_call else display_content,
                 "thinking": None,
             })
 

@@ -783,6 +783,8 @@ async def test_text_call_does_not_replace_native_calls_or_explicit_dsml_examples
     '10. ~~~xml\n\t<｜DSML｜invoke name="echo"/>\n\t~~~\n',
     '10. ~~~xml\n    <｜DSML｜invoke name="echo"/>\n\n',
     '1. ```xml\n   <｜DSML｜invoke name="echo"/>\nVerified.\n',
+    '1. Example\n   ```xml\n   <｜DSML｜invoke name="echo"/>\n\n',
+    '10. Example\n\n    ~~~xml\n    <｜DSML｜invoke name="echo"/>\n    ~~~\n',
     '  123) ```xml\r\n       <｜DSML｜invoke name="echo"/>\r\n        ```\r\n',
 ])
 async def test_recovery_preserves_a_quoted_example_before_the_actual_text_call(prefix):
@@ -904,7 +906,11 @@ async def test_closed_parameters_preserve_independent_answer_without_outer_tags(
     for content in (streamed, snapshot, messages[2].content):
         assert content.startswith(expected)
         assert "DSML" not in content and "ignored" not in content
-    assert events[-1].final_content == ("Done." if retry else snapshot)
+    saved = expected + "\n\n工具调用被写成了正文，这一步没有执行。"
+    assert messages[2].content == saved
+    assert streamed == (expected + "Done." if retry else saved)
+    assert snapshot == (expected if retry else saved)
+    assert events[-1].final_content == ("Done." if retry else saved)
 
 
 @pytest.mark.asyncio

@@ -675,6 +675,20 @@ def test_context_error_reports_only_known_token_counts(message, key, limit):
         assert details.get(name) == (limit if name == key else None)
 
 
+@pytest.mark.parametrize("message,actual", [
+    ("Maximum input length is 8192 tokens. Maximum context length is 32,768 tokens.", None),
+    ("Maximum context length is 32768 tokens. However, your messages resulted in 10,023 tokens. "
+     "Maximum input length is 8192 tokens.", 10_023),
+    ("Maximum context length is 32768 tokens. `inputs` must have less than 8192 tokens. Given: 10023", 10_023),
+])
+def test_context_error_preserves_both_limits_and_any_measured_input(message, actual):
+    details = structured_llm_error(_FakeAPIError(message, status_code=400))
+    assert details["category"] == "context_length"
+    assert details["inputLimitTokens"] == 8192
+    assert details["contextWindowTokens"] == 32768
+    assert details.get("actualInputTokens") == actual
+
+
 def test_glm_prompt_limit_business_code_classifies_without_prose():
     error = _FakeAPIError("bad request", status_code=400, body={"error": {"code": "1261"}})
     assert structured_llm_error(error)["category"] == "context_length"
