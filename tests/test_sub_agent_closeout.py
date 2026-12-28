@@ -7,7 +7,7 @@ from pathlib import Path
 import pytest
 
 from box_agent.core import run_agent_loop
-from box_agent.events import DoneEvent, LLMOutputEvent, StepStart
+from box_agent.events import DoneEvent, LLMOutputEvent, StepStart, ToolCallResult
 from box_agent.schema import Message, StreamEvent
 from box_agent.session_log import SessionLog
 from box_agent.tool_result_storage import ToolResultStorage
@@ -232,8 +232,8 @@ async def test_timed_handoff_uses_the_request_decision_in_result_and_log(tmp_pat
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("filtered", [False, True])
-async def test_deadline_keeps_only_public_unfiltered_summary_text(tmp_path, filtered):
+@pytest.mark.parametrize("ending", ["timeout", "filtered", "eof"])
+async def test_deadline_keeps_only_public_unfiltered_summary_text(tmp_path, ending):
     (tmp_path / "A.py").write_text("pass")
     remaining = 300
     streaming = asyncio.Event()
@@ -255,9 +255,9 @@ async def test_deadline_keeps_only_public_unfiltered_summary_text(tmp_path, filt
             yield StreamEvent(type="text", delta="Found a guard issue. ")
             yield StreamEvent(type="text", delta="Review pending.")
             streaming.set()
-            if filtered:
+            if ending == "filtered":
                 yield StreamEvent(type="finish", finish_reason="content_filter")
-            else:
+            elif ending == "timeout":
                 await asyncio.Event().wait()
 
     child = SubAgentTool(llm=Stream(), parent_tools={"read_file": TimedRead(str(tmp_path))},
@@ -266,9 +266,13 @@ async def test_deadline_keeps_only_public_unfiltered_summary_text(tmp_path, filt
     task = asyncio.create_task(child.execute(task="Review", _context=ToolInvocationContext(parallel_window=window)))
     try:
         await asyncio.wait_for(streaming.wait(), 5)
-        if filtered:
+        if ending != "timeout":
             result = await asyncio.wait_for(task, 5)
             assert not result.success and not result.persistence_content
+            if ending == "eof":
+                assert result.raw_output["code"] == "SUB_AGENT_WRAPUP"
+                assert result.raw_output["partial_answer"] == "Found a guard issue. Review pending."
+                assert "PRIVATE" not in result.error
         else:
             remaining = 0
     finally:
@@ -277,7 +281,68 @@ async def test_deadline_keeps_only_public_unfiltered_summary_text(tmp_path, filt
         await asyncio.gather(task, return_exceptions=True)
     timeout = window.timeout_result(True)
     assert "PRIVATE" not in timeout.error
-    if filtered:
+    if ending == "filtered":
         assert "partial_answer" not in timeout.raw_output
     else:
         assert timeout.raw_output["partial_answer"] == "Found a guard issue. Review pending."
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("finish", ["length", "max_tokens", "eof", "disconnect", "empty_disconnect"])
+async def test_parent_gets_visible_handoff_instead_of_just_the_continuation(tmp_path, finish):
+    from box_agent.retry import StreamInterrupted
+
+    (tmp_path / "A.py").write_text("pass")
+    finding = "B.py:17 missing a lock."
+    text = finding + " details" * 400 + "C.py pending."
+
+    class InterruptedReview(Reviewer):
+        async def generate_stream(self, *, max_output_tokens=None, **kwargs):
+            if not self.requests:
+                async for part in super().generate_stream(max_output_tokens=max_output_tokens, **kwargs):
+                    yield part
+                return
+            self.requests.append((kwargs["thinking_enabled"], max_output_tokens, bool(kwargs["tools"])))
+            if len(self.requests) > 2:
+                yield StreamEvent(type="text", delta="End of review.")
+                yield StreamEvent(type="finish", finish_reason="stop")
+                return
+            yield StreamEvent(type="thinking", delta="PRIVATE")
+            yield StreamEvent(type="text", delta=text)
+            if finish in ("disconnect", "empty_disconnect"):
+                partial = text if finish == "disconnect" else ""
+                raise StreamInterrupted(ConnectionError(), partial_text=partial, partial_thinking="PRIVATE")
+            if finish != "eof":
+                yield StreamEvent(type="finish", finish_reason=finish)
+
+    class Parent:
+        max_output_tokens = 100_000
+        received = None
+
+        async def generate_stream(self, *, messages, **kwargs):
+            if self.received is None and not any(m.tool_call_id == "review" for m in messages):
+                yield StreamEvent(type="finish", finish_reason="tool_use", tool_calls=[
+                    invoke("review", "sub_agent", task="Review A.py"),
+                ])
+                return
+            self.received = next(m.content for m in messages if m.tool_call_id == "review")
+            yield StreamEvent(type="text", delta="Verify the partial findings.")
+            yield StreamEvent(type="finish", finish_reason="stop")
+
+    llm = InterruptedReview()
+    child = SubAgentTool(llm=llm, parent_tools={"read_file": ReadTool(str(tmp_path))},
+                         workspace_dir=str(tmp_path), thinking_enabled=True)
+    parent = Parent()
+    events = [event async for event in run_agent_loop(
+        llm=parent, tools={"sub_agent": child}, workspace_dir=str(tmp_path),
+        messages=[Message(role="user", content="Delegate")], max_delegated_tool_calls=1,
+        max_steps=5, tool_result_storage=ToolResultStorage(tmp_path / "results"), session_id="top",
+    )]
+    receipt = next(e for e in events if isinstance(e, ToolCallResult) and e.tool_call_id == "review")
+    assert not receipt.success
+    assert finding in parent.received and "PRIVATE" not in parent.received
+    assert "SUB_AGENT_WRAPUP" in parent.received
+    assert events[-1].final_content == "Verify the partial findings."
+    assert llm.requests == [(True, 100_000, True), (False, 32_768, False)]
+    saved = Path(parent.received.split("Full output saved to: ", 1)[1].splitlines()[0])
+    assert json.loads(saved.read_text())["partial_answer"] == text

@@ -999,6 +999,19 @@ async def _run_agent_loop_impl(
     receipt_response: Message | None = None
     model_receipts: dict[str, dict[str, int]] = {}
 
+    async def incomplete_child_handoff(
+        text: str, reason: StopReason, error: str,
+    ) -> tuple[ErrorEvent, DoneEvent]:
+        # A child returns one final answer, so continuing in a new step would
+        # replace these findings with only the tail of the response.
+        if hook_mgr.hooks:
+            await hook_mgr.fire_error(message=error, is_fatal=True, exception=None)
+            await hook_mgr.fire_done(stop_reason=reason, final_content=text)
+        return (
+            ErrorEvent(message=error, is_fatal=True, error_code="INCOMPLETE_CHILD_HANDOFF"),
+            DoneEvent(stop_reason=reason, final_content=text),
+        )
+
     async def commit_model_response(message: Message) -> None:
         if not (message.content or message.thinking or message.tool_calls):
             return
@@ -2311,6 +2324,11 @@ async def _run_agent_loop_impl(
 
                 if finish_event is None:
                     msg = "LLM stream ended without a finish event"
+                    if child_handoff and text_content.strip():
+                        await commit_model_response(Message(role="assistant", content=text_content))
+                        for event in await incomplete_child_handoff(text_content, StopReason.ERROR, msg):
+                            yield event
+                        return
                     if hook_mgr.hooks:
                         await hook_mgr.fire_error(message=msg, is_fatal=True, exception=None)
                         await hook_mgr.fire_done(stop_reason=StopReason.ERROR, final_content=msg)
@@ -2505,7 +2523,7 @@ async def _run_agent_loop_impl(
                         ))
                     error_details["reactiveCompactionAttempts"] = reactive_compaction_attempts
                 elif isinstance(exc, StreamInterrupted):
-                    partial_text = exc.partial_text or ""
+                    partial_text = (text_content if child_handoff else "") or exc.partial_text or ""
                     partial_thinking = exc.partial_thinking or ""
                     if partial_text or partial_thinking:
                         await commit_model_response(
@@ -2526,6 +2544,12 @@ async def _run_agent_loop_impl(
                             stop_reason=StopReason.CANCELLED,
                             final_content="Task cancelled by user.",
                         )
+                        return
+                    if child_handoff and partial_text.strip() and error_details["category"] != "content_filter":
+                        for event in await incomplete_child_handoff(
+                            partial_text, StopReason.INTERRUPTED, "Child handoff stream interrupted.",
+                        ):
+                            yield event
                         return
                     recovery_text = stream_recovery.request(step=step, max_steps=max_steps)
                     if recovery_text is not None:
@@ -2948,6 +2972,14 @@ async def _run_agent_loop_impl(
                 yield DoneEvent(stop_reason=reason, final_content=msg)
                 return
 
+            if child_handoff and visible_text:
+                await commit_model_response(assistant_msg)
+                for event in await incomplete_child_handoff(
+                    response.content, StopReason.MAX_TOKENS, "Child handoff reached the output limit.",
+                ):
+                    yield event
+                return
+
             # No tool attempt: preserve the existing text continuation and
             # empty-response retry behavior.
             if visible_text and truncation_continuations < max_truncation_continuations:
@@ -3216,7 +3248,7 @@ async def _run_agent_loop_impl(
             # short replies (legitimately end without punctuation).
             if (
                 truncation_continuation_enabled
-                and not step_budget_exhausted
+                and not child_handoff and not step_budget_exhausted
                 and truncation_continuations < max_truncation_continuations
                 and response.finish_reason in (None, "stop", "end_turn")
                 and response.content.strip()

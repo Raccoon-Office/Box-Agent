@@ -628,6 +628,7 @@ class SubAgentTool(EventEmittingTool):
                 "error_category": fatal_error.error_category,
                 "error_details": fatal_error.error_details,
             })
+        incomplete_answer = fatal_error is not None and fatal_error.error_code == "INCOMPLETE_CHILD_HANDOFF"
         exhausted = fatal_error is not None and (
             stop_reason in {StopReason.MAX_TOKENS, StopReason.MAX_STEPS}
             or fatal_error.error_code == "EMPTY_CHILD_HANDOFF"
@@ -635,10 +636,12 @@ class SubAgentTool(EventEmittingTool):
         filtered = fatal_error is not None and fatal_error.error_category == "content_filter"
         cancelled = stop_reason in {StopReason.CANCELLED, StopReason.INTERRUPTED}
         timed_summary = parallel_window is not None and parallel_window.summary_started
-        if handoff is not None and (timed_summary or exhausted) and not (filtered or cancelled):
+        if handoff is not None and not filtered and (
+            incomplete_answer or ((timed_summary or exhausted) and not cancelled)
+        ):
             # The final answer can arrive on the same step that exhausts max_steps.
             answered = stop_reason in {StopReason.END_TURN, StopReason.MAX_STEPS}
-            answer = final_content if timed_summary and not fatal_error and answered else ""
+            answer = final_content if incomplete_answer or (timed_summary and not fatal_error and answered) else ""
             if timed_summary and stop_reason == StopReason.END_TURN:
                 raw_output["stop_reason"] = StopReason.INTERRUPTED.value
             reason = fatal_error.message if fatal_error else "The child reached the batch wrap-up window."
