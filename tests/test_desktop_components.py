@@ -2,11 +2,14 @@
 
 from concurrent.futures import ThreadPoolExecutor
 import json
+import os
 from pathlib import Path
 import shutil
+from types import SimpleNamespace
 
 import pytest
 
+from box_agent.plugins import installed
 from box_agent.plugins.desktop_components import SKILLS, manage_component, migrate_builtins
 from box_agent.resource_paths import bundled_resource_dir
 from box_agent.plugins.standard_formats import PLUGIN_SCHEMA
@@ -163,6 +166,39 @@ def test_serializes_parallel_component_changes(tmp_path):
     with catalog_lock(tmp_path.resolve()):
         with pytest.raises(ValueError, match="RESOURCES_PENDING"):
             _manage(tmp_path, "video", "disable")
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows path and handle timestamps")
+@pytest.mark.parametrize("changed", [False, True])
+def test_windows_video_install_checks_changes_on_the_same_handle(tmp_path, monkeypatch, changed):
+    stage = _stage(tmp_path, "video")
+    guide = tmp_path / "plugins" / stage / "hyperframes-video/SKILL.md"
+    before = guide.lstat()
+    calls = 0
+
+    def fstat(fd):
+        nonlocal calls
+        info = os.fstat(fd)
+        if not os.path.samestat(info, before):
+            return info
+        calls += 1
+        return SimpleNamespace(
+            st_dev=info.st_dev, st_ino=info.st_ino, st_mode=info.st_mode, st_nlink=info.st_nlink,
+            st_size=info.st_size, st_mtime_ns=info.st_mtime_ns,
+            st_birthtime_ns=before.st_ctime_ns,
+            st_ctime_ns=before.st_ctime_ns + 5_000_000 + int(changed and calls > 1),
+        )
+
+    simulated_os = SimpleNamespace(**vars(os))
+    simulated_os.fstat = fstat
+    monkeypatch.setattr(installed, "os", simulated_os)
+    if changed:
+        with pytest.raises(ValueError, match="OWNERSHIP_CHANGED"):
+            _manage(tmp_path, "video", "install", stage=stage)
+        assert not (tmp_path / "plugins/installed.json").exists()
+    else:
+        assert _manage(tmp_path, "video", "install", stage=stage)["state"] == "enabled"
+    assert calls == 2
 
 
 def test_runtime_and_skill_are_published_together(tmp_path):

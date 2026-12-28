@@ -113,6 +113,7 @@ async def environment(tmp_path, monkeypatch, *, interface_version=1, exit_after_
         args=[str(FIXTURE)], env=env, connect_timeout=10)
     backend.standard_definition = standard_definition
     monkeypatch.setattr(mcp_loader, "_mcp_connections", [backend])
+    monkeypatch.setattr(mcp_loader, "_mcp_status", {})
     monkeypatch.setattr(mcp_loader, "_mcp_connection_epochs", {})
     if standard_definition is not None:
         # Plugin launches check both the registered definition and epoch before opening stdio.
