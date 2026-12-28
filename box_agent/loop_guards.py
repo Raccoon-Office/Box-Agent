@@ -95,13 +95,15 @@ _DSML_PREFIXES = tuple(
     f"<{bar}DSML{bar}{name}" for bar in ("｜", "|") for name in ("call", "tool_call", "function_call", "invoke")
 )
 _DSML_LINES = re.compile(
-    r'^ {0,3}(?:(~{3,}|`{3,})([^\n]*)|'
-    r'(?P<call>(?:<[｜|]DSML[｜|](?:(?:tool|function)_)?calls?\s*>[ \t]*(?:\r?\n {0,3})?)?'
+    r'^ {0,3}(?:(?:(?:[-+*]|\d{1,9}[.)])[ \t]+)?(~{3,}|`{3,})([^\n]*)|'
+    r'(?P<call>(?P<wrapper><[｜|]DSML[｜|](?:(?:tool|function)_)?calls?\s*>[ \t]*(?:\r?\n {0,3})?)?'
     r'<[｜|]DSML[｜|]invoke\s+name\s*=\s*"([^"\n]+)"\s*'
     r'(?:/>|>\s*(?:</[｜|]DSML[｜|]invoke\s*>|'
     r'<[｜|]DSML[｜|]parameter\s+name\s*=\s*"[^"\n]+"))))',
     re.MULTILINE,
 )
+_DSML_CALL_END = re.compile(r"</[｜|]DSML[｜|](?:(?:tool|function)_)?calls?\s*>")
+_DSML_INVOKE_END = re.compile(r"</[｜|]DSML[｜|]invoke\s*>")
 # A request for a literal example can legitimately produce unfenced markup.
 # Mentioning a previous DSML failure while asking to continue is not such a request.
 _DSML_EXAMPLE_REQUEST = re.compile(
@@ -144,7 +146,7 @@ class DsmlStreamGuard:
             elif self._indent is not None:
                 suffix = part.lstrip(" ")
                 self._indent += len(part) - len(suffix)
-                if self._indent <= 3 and suffix.startswith(("~", "`")):
+                if self._indent <= 3 and suffix and suffix[0] in "~`-+*0123456789":
                     self._fence_line.append(suffix)
                 elif self._indent <= 3 and not self._fence and suffix.startswith("<"):
                     if suffix.startswith(_DSML_PREFIXES):
@@ -166,15 +168,29 @@ class DsmlStreamGuard:
         return text
 
 
-def textual_tool_call_start(text: str, offered: dict[str, Any], *, user_text: str) -> int | None:
-    """Locate the first unquoted DSML invocation without parsing its arguments."""
+def without_textual_tool_call(text: str, offered: dict[str, Any], *, user_text: str) -> str | None:
+    """Keep prose around a rejected invocation. Never interpret its arguments."""
     fence = ""
     for match in _DSML_LINES.finditer(text):
-        marker, info, _, name = match.groups()
+        marker, info, _, wrapper, name = match.groups()
         if marker:
             fence = _next_fence(fence, marker, info)
         elif not fence and name in offered:
-            return match.start("call") if _DSML_EXAMPLE_REQUEST.search(user_text) is None else None
+            if _DSML_EXAMPLE_REQUEST.search(user_text):
+                return None
+            prefix = text[:match.start("call")]
+            # Only release a distinct suffix after a closed block. An incomplete
+            # invocation can still contain arbitrary parameter text.
+            if not wrapper and match["call"].endswith(("/>", ">")):
+                end = match.end()
+            else:
+                closing = _DSML_CALL_END if wrapper else _DSML_INVOKE_END
+                close = closing.search(text, match.end())
+                if close is None:
+                    return prefix
+                end = close.end()
+            tail = text[end:]
+            return prefix if re.search(r"</?[｜|]DSML[｜|]", tail) else prefix + tail
     return None
 
 

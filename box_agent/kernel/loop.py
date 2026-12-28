@@ -117,7 +117,7 @@ from ..loop_guards import (
     no_progress_wrapup_text,
     repeated_stream_pattern,
     reply_is_substantial,
-    textual_tool_call_start,
+    without_textual_tool_call,
     truncation_continuation_text,
 )
 
@@ -703,7 +703,13 @@ async def _run_agent_loop_impl(
     limits = calibration.limits(llm)
     configured_output = getattr(llm, "max_output_tokens", None)
     output_budget = configured_output if type(configured_output) is int and configured_output > 0 else 0
-    token_limit = limits.bound_input(bound_context_token_limit(llm, token_limit), output_budget)
+    configured_input_limit = bound_context_token_limit(llm, token_limit)
+    token_limit = limits.bound_input(configured_input_limit, output_budget)
+
+    def request_limit() -> int:
+        required_output = 1 if request_output_override and output_budget else output_budget
+        return limits.request_limit(configured_input_limit, required_output)
+
     compaction_state = getattr(context_engine, "compaction_state", None) or ContextCompactionState()
     if context_engine is not None:
         bind_model = getattr(context_engine, "bind_model", None)
@@ -1191,6 +1197,11 @@ async def _run_agent_loop_impl(
         main_projection=None, rejected_request_input=None,
     ):
         nonlocal prepared_tools
+        # Fit toward the proactive target, but allow irreducible history up
+        # to the safe send limit. The final projection prices the whole request.
+        if force and (slack := request_limit() - token_limit) > 0:
+            history_token_limit += slack
+            request_headroom_tokens = (request_headroom_tokens or 0) + slack
         # Context may project effective rules before estimation and summary.
         # Older custom contexts retain the identity projection.
         project_history = getattr(context_engine, "project_history", None)
@@ -1264,7 +1275,7 @@ async def _run_agent_loop_impl(
             force=force, estimate_tools=estimate_tools,
             skip_check=skip_check,
             summary_input_token_limit=(initial_context_transition.previous_token_limit
-                                       if initial_context_transition is not None else token_limit),
+                                       if initial_context_transition is not None else configured_input_limit),
             summary_projector=summary_projector,
             request_headroom_tokens=request_headroom_tokens,
             compacted_history_projector=project_compacted_history,
@@ -1280,7 +1291,7 @@ async def _run_agent_loop_impl(
             if (not skip_check and main_request and main_request[0].role == "system"
                     and _calibrated_context_estimate(
                         [main_request[0]], estimate_tools, llm=llm, calibration=calibration,
-                    ) > token_limit):
+                    ) > request_limit()):
                 estimated = request_input_tokens(effective_messages, estimate_tools, llm=llm, calibration=calibration)
                 result = CompactionOutcome(None, estimated, estimated, mode="blocked")
             else:
@@ -1789,7 +1800,7 @@ async def _run_agent_loop_impl(
             if initial_context_transition is not None:
                 prepare = getattr(context_engine, "apreview_request", prepare)
 
-            async def prepare_request(history):
+            async def prepare_request(history, *, allow_headroom=False):
                 nonlocal token_limit
                 # A same-route summary can also reveal a tighter ceiling.
                 bounded_limit = limits.bound_input(token_limit, output_budget)
@@ -1797,7 +1808,7 @@ async def _run_agent_loop_impl(
                     result_storage.set_context_token_limit(bounded_limit)
                 token_limit = bounded_limit
                 projection = prepare(
-                    history, prepared_tools=prepared_tools, token_limit=token_limit,
+                    history, prepared_tools=prepared_tools, token_limit=request_limit() if allow_headroom else token_limit,
                     output_tokens=output_budget,
                     extra_messages=tuple(request_context_messages),
                     transient_message=transient_message,
@@ -1838,7 +1849,7 @@ async def _run_agent_loop_impl(
                         result.messages[0] = messages[0]
                         preview = list(result.messages)
                         append_tool_descriptions(preview)
-                        projection = await prepare_request(preview)
+                        projection = await prepare_request(preview, allow_headroom=True)
                 if cancelled():
                     await run_session_write(session_log, end_failed_compaction, "cancelled", "Compaction cancelled")
                     yield await cancellation_done_event()
@@ -1902,7 +1913,7 @@ async def _run_agent_loop_impl(
                     if result.messages is not None:
                         # Delivery facts must be rebound to the compacted surface.
                         append_tool_descriptions(messages)
-                        projection = await prepare_request(messages)
+                        projection = await prepare_request(messages, allow_headroom=True)
                     projection_budget_blocked = bool(
                         projection.blocked_reason and getattr(projection, "budget_blocked", False)
                     )
@@ -2379,26 +2390,25 @@ async def _run_agent_loop_impl(
                     oversized_tool_calls=finish_event.oversized_tool_calls,
                 )
                 discard_placeholder = bool(pending_prefix) and _is_unrequested_ellipsis(response, messages)
-                call_start = None
+                cleaned_content = None
                 if (
                     "DSML" in pending_prefix
                     and finish_reason in ("stop", "end_turn") and not response.tool_calls
                     and not (response.truncated_tool_calls or response.stream_dropped_mid_tool
                              or response.oversized_tool_calls)
                 ):
-                    call_start = textual_tool_call_start(
+                    cleaned_content = without_textual_tool_call(
                         response.content, budget_tools_by_name, user_text=_latest_user_text(messages),
                     )
                 retry_textual_call = (
-                    call_start is not None and not textual_call_retried and has_next_step and not plan_approval_gate_enabled
+                    cleaned_content is not None and not textual_call_retried
+                    and has_next_step and not plan_approval_gate_enabled
                     and (max_tool_calls is None or visible_tool_call_total < max_tool_calls)
                 )
                 display_content = response.content
-                if call_start is not None:
-                    # Buffering may have started at an earlier quoted example.
-                    # Release its text once and keep both display channels aligned.
-                    display_content = response.content[:call_start]
-                    unsent = display_content[len(response.content) - len(pending_prefix):]
+                if cleaned_content is not None:
+                    display_content = cleaned_content
+                    unsent = display_content[sent_chars:]
                     if unsent:
                         yield ContentEvent(content=unsent, _streaming=True)
                     if not retry_textual_call:
@@ -2410,7 +2420,7 @@ async def _run_agent_loop_impl(
                 yield LLMOutputEvent(
                     step=step + 1,
                     content=display_content,
-                    thinking=None if call_start is not None else response.thinking,
+                    thinking=None if cleaned_content is not None else response.thinking,
                     tool_calls=(
                         [tc.model_dump() for tc in response.tool_calls]
                         if response.tool_calls
@@ -2534,11 +2544,11 @@ async def _run_agent_loop_impl(
                         # bounded retry on a smaller output before rewriting history.
                         if (reactive_compaction_attempts == 1 and request_output_override
                                 and limits.window is not None and request_max_output
-                                and projected_tokens <= token_limit
-                                and (rejected_request_input is None or actual_input <= token_limit)
+                                and projected_tokens <= request_limit()
+                                and (rejected_request_input is None or actual_input <= request_limit())
                                 and projected_tokens + request_max_output > limits.window):
                             if context_engine is not None:
-                                projection = await prepare_request(messages)
+                                projection = await prepare_request(messages, allow_headroom=True)
                             if context_engine is None or not projection.blocked_reason:
                                 reactive_request_retry = reactive_compaction_attempts
                                 continue
@@ -2571,7 +2581,7 @@ async def _run_agent_loop_impl(
                         if result.messages is not None and not result.blocked:
                             append_tool_descriptions(messages)
                             if context_engine is not None:
-                                projection = await prepare_request(messages)
+                                projection = await prepare_request(messages, allow_headroom=True)
                             if context_engine is None or not projection.blocked_reason:
                                 reactive_request_retry = reactive_compaction_attempts
                                 continue
@@ -2589,13 +2599,14 @@ async def _run_agent_loop_impl(
                     if dsml is not None and not placeholder and not cancelled():
                         streamed = "".join(text_parts)
                         if sent_chars < len(streamed):
-                            start = textual_tool_call_start(
+                            cleaned = without_textual_tool_call(
                                 streamed, budget_tools_by_name, user_text=_latest_user_text(messages),
                             )
-                            if unsent := streamed[sent_chars:start]:
+                            if cleaned is not None:
+                                partial_text = cleaned
+                                streamed = cleaned
+                            if unsent := streamed[sent_chars:]:
                                 yield ContentEvent(content=unsent, _streaming=True)
-                            if start is not None:
-                                partial_text = streamed[:start]
                     if partial_text or partial_thinking:
                         await commit_model_response(
                             Message(
@@ -2726,7 +2737,7 @@ async def _run_agent_loop_impl(
 
         # Keep the raw diagnostic above. Preserve an assistant turn and its
         # usage, but do not feed the malformed command back to the model.
-        if call_start is not None and not response.tool_calls:
+        if cleaned_content is not None and not response.tool_calls:
             response = response.model_copy(update={
                 "content": display_content + _TEXTUAL_CALL_NOTICE if retry_textual_call else display_content,
                 "thinking": None,
@@ -3285,7 +3296,7 @@ async def _run_agent_loop_impl(
         if not response.tool_calls:
             jobs = current_jobs() if not nested else None
             reminder = None
-            if call_start is not None and not cancelled():
+            if cleaned_content is not None and not cancelled():
                 if retry_textual_call:
                     textual_call_retried = True
                     reminder = MessageInjection(

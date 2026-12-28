@@ -410,7 +410,7 @@ async def _create_summary(
     declared_window = model_context_window(summary_llm)
     supports_override = accepts_request_output_tokens(summary_llm)
     # The session budget is a fallback for a client without a declared window.
-    input_limit = input_token_limit if declared_window is None and reported_window is None else None
+    input_limit = input_token_limit if declared_window is None else None
     usable_window = None if declared_window is None else declared_window - REQUEST_INPUT_HEADROOM_TOKENS
     if reported_window is not None:
         cap = reported_window - reported_limit_headroom
@@ -818,13 +818,18 @@ class ProviderContextLimits:
             self.input_cap = min(self.input_cap or cap, cap)
 
     def bound_input(self, limit: int, output_tokens: int) -> int:
+        """Proactive compaction target with the normal output reserve."""
+        if self.window is None:
+            return self.request_limit(limit, 0)
+        reserve = min(output_tokens, OUTPUT_RESERVE_CAP_TOKENS, self.window // 2)
+        target = int((self.window - reserve) * CONTEXT_INPUT_SAFETY_RATIO)
+        return self.request_limit(min(limit, target), reserve)
+
+    def request_limit(self, limit: int, required_output: int) -> int:
+        """Admit fixed input above the target only if the complete request fits."""
         room = self.input_cap
         if self.window is not None:
-            # Keep a usable prompt even when the deployment barely fits the
-            # configured reserve. Clamp actual max_tokens against the projection.
-            reserve = min(output_tokens, OUTPUT_RESERVE_CAP_TOKENS, self.window // 2)
-            available = self.window - reserve
-            limit = min(limit, int(available * CONTEXT_INPUT_SAFETY_RATIO))
+            available = self.window - required_output
             room = min(room or available, available)
         if room is not None:
             # An input-only ceiling includes no output reservation.

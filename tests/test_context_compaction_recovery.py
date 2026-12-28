@@ -1056,9 +1056,14 @@ async def test_each_successful_request_gets_a_new_reactive_budget_in_provider_un
     expected_modes = ["fallback"] * 4 if reserves_output else ["summary"] * 3
     assert [event.mode for event in compactions] == expected_modes
     assert len(llm.requests) == expected_modes.count("summary")
-    # All later projections, including ordinary tool follow-ups, obey the learned cap.
-    expected = 8_800 if reserves_output else 12_000 - context_engine.REQUEST_INPUT_HEADROOM_TOKENS
-    assert limits == [20_000] + [expected] * (6 if reserves_output else 5)
+    # Tool follow-ups use the proactive target. After compaction the full
+    # projection may spend headroom, subject to a bounded output override.
+    cap = 12_000 - context_engine.REQUEST_INPUT_HEADROOM_TOKENS
+    if reserves_output:
+        assert limits == [20_000, cap - 1, 8_800, cap - 1, 8_800, cap - 1, cap - 1], limits
+        assert all(event.token_limit == 8_800 for event in compactions)
+    else:
+        assert limits == [20_000] + [cap] * 5
 
 
 async def test_third_summary_request_still_contains_the_fact_from_the_first_summary():
@@ -1507,6 +1512,7 @@ def test_learned_window_never_increases_config_and_is_scoped_to_session_route():
     limits.observe({"contextWindowTokens": True, "inputLimitTokens": -1})
     assert limits.bound_input(784_000, 64_000) == 403_430
     assert limits.bound_input(128_000, 64_000) == 128_000
+    assert limits.request_limit(128_000, 1) == 128_000
     assert context_engine.ContextTokenCalibration().limits(provider).window is None
     for attr, value in (("api_base", "https://two.invalid"), ("model", "next"), ("provider", "other")):
         previous = getattr(provider, attr)
@@ -1516,6 +1522,7 @@ def test_learned_window_never_increases_config_and_is_scoped_to_session_route():
     assert calibration.limits(provider).window == 524_288
     limits.observe({"inputLimitTokens": 210_000})
     assert limits.bound_input(784_000, 64_000) == 210_000 - context_engine.REQUEST_INPUT_HEADROOM_TOKENS
+    assert limits.request_limit(784_000, 1) == 210_000 - context_engine.REQUEST_INPUT_HEADROOM_TOKENS
 
 
 @pytest.mark.parametrize("window", [2_048, 8_192, 20_000, 20_480, 21_024, 32_768])
@@ -1575,6 +1582,50 @@ async def test_only_a_reported_total_window_clamps_later_output(tmp_path, overfl
     else:
         # An input-only limit says nothing about output room.
         assert retried in (None, 30_000)
+
+
+@pytest.mark.asyncio
+async def test_reported_window_keeps_the_stricter_summary_input_budget():
+    provider = _Summary()
+    provider.estimate_text_tokens = lambda text: len(text.encode()) // 2
+    history = [Message(role="user", content="evidence " * 1_800)]
+    with pytest.raises(context_engine._SummaryInputBudgetExceeded) as rejected:
+        await context_engine._create_summary(
+            provider, history, 1, input_token_limit=6_000, reported_window=20_000,
+        )
+    assert rejected.value.input_limit == 6_000
+    assert not provider.requests
+
+
+@pytest.mark.asyncio
+async def test_learned_window_allows_fixed_prompt_above_compaction_threshold(tmp_path):
+    class Provider(_LimitProvider):
+        def estimate_text_tokens(self, text):
+            return (len(text.encode()) + 1) // 2
+
+        async def generate_stream(self, messages, *, call_kind="", **kwargs):
+            if call_kind != "context_summary":
+                inputs.append(context_engine.request_input_tokens(messages, {}, llm=self))
+                assert messages[0].content.startswith(system)
+            async for chunk in super().generate_stream(messages, call_kind=call_kind, **kwargs):
+                yield chunk
+
+    inputs = []
+    provider = Provider("maximum context length is 32768 tokens", max_output_tokens=16_000)
+    system = "S" * 28_000
+    agent = Agent(llm_client=provider, system_prompt=system, tools=[], token_limit=50_000,
+                  workspace_dir=str(tmp_path), max_steps=1, deferred_mcp_loading_enabled=False)
+    agent.messages.extend(_history(rounds=5, size=1_300)[1:])
+    for turn in range(2):
+        if turn:
+            agent.add_user_message("Follow up.")
+        events = [event async for event in agent.run_events()]
+        assert events[-1].stop_reason == StopReason.END_TURN, events[-1].final_content
+    assert len(inputs) == 3
+    assert inputs[0] > 32_768
+    for size, opts in zip(inputs[1:], provider.main_options[1:]):
+        assert size > 13_414
+        assert size + opts.get("max_output_tokens", 16_000) + context_engine.REQUEST_INPUT_HEADROOM_TOKENS <= 32_768
 
 
 @pytest.mark.asyncio
