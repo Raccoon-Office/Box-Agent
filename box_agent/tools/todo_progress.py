@@ -57,6 +57,8 @@ class TodoProgress:
         elif self.open_items and name not in _EXCLUDED and not name.startswith("memory_"):
             if not result.server_name:
                 raw = result.raw_output if isinstance(result.raw_output, dict) else {}
+                if result.empty_job_poll or raw.get("code") in ("BACKGROUND_JOB_STARTED", "BACKGROUND_JOB_PROMOTED"):
+                    return
                 changes = raw.get("file_changes")
                 if result.external_file_changed or (isinstance(changes, list) and changes):
                     self.wrote_file = True

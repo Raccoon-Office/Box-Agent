@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import asyncio
 import gc
+import hashlib
 from typing import Any
+from unittest.mock import AsyncMock
 
 import pytest
 
@@ -744,6 +746,49 @@ async def test_serial_cancellation_propagates_durability_failure_during_grace() 
             pass
 
     assert captured.value is failure
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("name", ["append_file", "generate_image"])
+async def test_cancellation_at_final_verification_preserves_committed_receipt(tmp_path, monkeypatch, name):
+    from box_agent.tools import file_tools, image_generation_tool
+
+    if name == "append_file":
+        module = file_tools
+        tool = file_tools.AppendTool(workspace_dir=str(tmp_path))
+        target = tmp_path / "a.txt"
+        target.write_bytes(b"a")
+        args = {"path": target.name, "content": "b"}
+        before, expected = hashlib.sha256(b"a").hexdigest(), b"ab"
+    else:
+        module = image_generation_tool
+        tool = image_generation_tool.GenerateImageTool(
+            workspace_dir=str(tmp_path), endpoint="https://example.test/generate",
+        )
+        monkeypatch.setattr(tool, "_request_image", AsyncMock(return_value=(b"image", "image/png")))
+        target = tmp_path / "a.png"
+        args = {"prompt": "image", "output_path": target.name, "watermark": False}
+        before, expected = None, b"image"
+
+    control = RunControl()
+    engine = _engine({name: tool}, is_cancelled=lambda: control.cancelled, run_control=control)
+    loop = asyncio.get_running_loop()
+    verify = module.file_change_result
+
+    def cancel_during_verification(*args, **kwargs):
+        assert target.read_bytes() == expected
+        loop.call_soon_threadsafe(control.request_cancel)
+        return verify(*args, **kwargs)
+
+    monkeypatch.setattr(module, "file_change_result", cancel_during_verification)
+    events = [event async for event in engine.invoke_serial(ToolInvocationRequest("write", name, args))]
+    result = events[-1].result
+    assert control.cancelled and target.read_bytes() == expected
+    assert result.success, result.error
+    assert result.raw_output["file_changes_version"] == 2
+    assert result.raw_output["file_changes"] == [{
+        "path": target.name, "before_sha256": before, "after_sha256": hashlib.sha256(expected).hexdigest(),
+    }]
 
 
 @pytest.mark.asyncio

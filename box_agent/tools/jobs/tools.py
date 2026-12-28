@@ -166,7 +166,7 @@ class JobOutputTool(_BaseJobTool):
         except KeyError:
             return self._not_found(job_id, registry)
 
-        return self._format_result(
+        result = self._format_result(
             read_result.job,
             read_result.output or "(no new output)",
             user_steered=read_result.user_steered,
@@ -175,6 +175,9 @@ class JobOutputTool(_BaseJobTool):
                 "timed_out": read_result.timed_out,
             },
         )
+        # The displayed placeholder can itself be genuine process output.
+        result._empty_job_poll = not read_result.output
+        return result
 
 
 class JobListTool(_BaseJobTool):

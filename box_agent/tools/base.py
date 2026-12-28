@@ -46,6 +46,7 @@ class ToolResult(BaseModel):
     _inspection_keys: tuple[bytes, ...] = PrivateAttr(default=())
     # A committed change outside the workspace has no relative path receipt.
     _external_file_changed: bool = PrivateAttr(default=False)
+    _empty_job_poll: bool = PrivateAttr(default=False)
 
     success: bool
     # By default the model sees both the acquired output (even if partial)

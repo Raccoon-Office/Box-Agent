@@ -386,6 +386,35 @@ async def test_todo_owns_its_large_snapshot_preview_and_keeps_active_work(tmp_pa
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("code", ["BACKGROUND_JOB_STARTED", "BACKGROUND_JOB_PROMOTED"])
+async def test_progress_ignores_background_handoff_and_empty_polls(tmp_path, code):
+    from box_agent.tools.jobs import BackgroundJobRegistry, JobOutputTool
+
+    jobs = BackgroundJobRegistry()
+    job = jobs.register_job(kind="bash", label="read")
+    reader = JobOutputTool(job_registry=jobs)
+    progress = TodoProgress(open_items=(("1", "in_progress"), ("2", "pending")))
+
+    def observe(name, result):
+        event = process_tool_result(replace(_pipeline(tmp_path, result), tool_name=name)).events[0]
+        assert event.success
+        assert "empty_job_poll" not in json.dumps(EventEnvelope("r", "r:1", 1, event).to_dict())
+        progress.observe(event)
+
+    observe("bash", ToolResult(success=True, raw_output={"code": code, "job_id": job.job_id}))
+    observe("job_output", await reader.execute(job_id=job.job_id))
+    assert progress.operations == 0 and progress.reminder() is None
+
+    # Real output can match the placeholder shown for an empty poll.
+    job.append_output(b"(no new output)\n")
+    observe("job_output", await reader.execute(job_id=job.job_id))
+    observe("job_output", await reader.execute(job_id=job.job_id))
+    assert progress.operations == 1 and progress.reminder() is None
+    observe("echo", ToolResult(success=True, content="done"))
+    assert progress.operations == 2 and progress.reminder()
+
+
+@pytest.mark.asyncio
 async def test_progress_observes_changes_beyond_the_todo_preview(tmp_path):
     store = TodoStore()
     writer = TodoWriteTool(store)

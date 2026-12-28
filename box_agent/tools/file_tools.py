@@ -1746,8 +1746,9 @@ class AppendTool(FileChangeReceiptMixin, Tool):
                 content=f"Successfully appended to {file_path}",
                 raw_output={"type": "artifact", "path": str(file_path)},
             )
-            return await asyncio.to_thread(
-                file_change_result, result, self.workspace_dir, file_path,
+            # No cancellation point between final verification and handing back the committed receipt.
+            return file_change_result(
+                result, self.workspace_dir, file_path,
                 hashlib.sha256(original).hexdigest() if existed else None, digest, verify_current=True,
             )
         except ToolInvocationRejected:
