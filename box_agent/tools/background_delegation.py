@@ -136,6 +136,9 @@ class TurnJobs:
         if len(result.content) > 1200:
             row["read_result"] = key
             row["offset"] = 1200
+        if (result.raw_output or {}).get("code") == "SUB_AGENT_WRAPUP" and len(result.error or "") > 600:
+            row["read_result"] = key
+            row["offset"] = 0
         if result.raw_output:
             for field in ("stop_reason", "usage", "child_session_id"):
                 if field in result.raw_output:
@@ -173,6 +176,8 @@ class TurnJobs:
             return unavailable("Unknown or unfinished job. Use wait_for.")
         result = self._result(job)
         text = result.content or result.error or ""
+        if (result.raw_output or {}).get("code") == "SUB_AGENT_WRAPUP" and result.persistence_content:
+            text = result.persistence_content
         end = offset + 4000
         return _reply(job=key, success=result.success, text=text[offset:end],
                       next_offset=end if end < len(text) else None)

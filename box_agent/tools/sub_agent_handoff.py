@@ -7,8 +7,10 @@ from dataclasses import dataclass, field
 from pathlib import PurePosixPath
 from typing import Any
 
-from ..events import ArtifactEvent, LLMOutputEvent, ToolCallResult
+from ..events import ArtifactEvent, ContentEvent, LLMOutputEvent, ToolCallResult
 from .base import ToolResult
+
+_PARTIAL_ANSWER_CHARS = 2_000
 
 
 @dataclass(slots=True)
@@ -18,6 +20,7 @@ class SubAgentHandoff:
     artifacts: dict[str, str] = field(default_factory=dict)
     checkpoints: list[str] = field(default_factory=list)
     partial_answer: str = ""
+    _stream_preview: str = ""
 
     def _note_file(self, path: Any, sha256: Any) -> None:
         if not isinstance(path, str) or not path or len(path) > 320 or "\\" in path:
@@ -32,10 +35,18 @@ class SubAgentHandoff:
 
     def note_partial_answer(self, content: str) -> None:
         if content.strip():
-            self.partial_answer = content.strip()[:2000]
+            self.partial_answer = content.strip()[:_PARTIAL_ANSWER_CHARS]
 
-    def observe(self, event: ArtifactEvent | ToolCallResult | LLMOutputEvent) -> None:
+    def observe(self, event: ArtifactEvent | ToolCallResult | LLMOutputEvent | ContentEvent) -> None:
+        if isinstance(event, ContentEvent):
+            if event._streaming and len(self._stream_preview) < _PARTIAL_ANSWER_CHARS:
+                self._stream_preview += event.content[:_PARTIAL_ANSWER_CHARS - len(self._stream_preview)]
+            return
         if isinstance(event, LLMOutputEvent):
+            if self._stream_preview and not event.tool_calls and event.finish_reason in ("stop", "end_turn"):
+                self._stream_preview = event.content[:_PARTIAL_ANSWER_CHARS]
+            else:
+                self._stream_preview = ""
             # Never promote private reasoning, tool arguments, or raw tool output.
             if event.tool_calls and event.finish_reason in ("tool", "tool_use", "tool_calls", "stop"):
                 for line in event.content.splitlines():
@@ -58,19 +69,26 @@ class SubAgentHandoff:
                 if isinstance(change, dict) and change.get("after_sha256"):
                     self._note_file(change.get("path"), change["after_sha256"])
 
-    def result(self, code: str, message: str, *, child_id: str) -> ToolResult:
+    def result(self, code: str, message: str, *, child_id: str, answer: str = "") -> ToolResult:
+        partial = answer[:_PARTIAL_ANSWER_CHARS] or self.partial_answer
+        if code == "SUB_AGENT_TIMEOUT" and self._stream_preview.strip():
+            partial = self._stream_preview
         payload = {
             "type": "sub_agent_handoff", "code": code, "message": message,
             "sub_agent_id": child_id,
             "artifacts": [{"path": path, "sha256": sha} for path, sha in self.artifacts.items()],
             "next_step": "Verify saved files before delegating any remaining work.",
         }
-        if self.checkpoints or self.partial_answer:
+        if self.checkpoints or partial:
             payload["next_step"] = (
                 "Treat these child notes as incomplete. Verify findings and files before continuing remaining work."
             )
             if self.checkpoints:
                 payload["checkpoints"] = list(self.checkpoints)
-            if self.partial_answer:
-                payload["partial_answer"] = self.partial_answer
-        return ToolResult(success=False, error=json.dumps(payload, ensure_ascii=False), raw_output=payload)
+            if partial:
+                payload["partial_answer"] = partial
+        full = None
+        if len(answer) > _PARTIAL_ANSWER_CHARS:
+            full = json.dumps({**payload, "partial_answer": answer}, ensure_ascii=False)
+        return ToolResult(success=False, error=json.dumps(payload, ensure_ascii=False),
+                          raw_output=payload, persistence_content=full)

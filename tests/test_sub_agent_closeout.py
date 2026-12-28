@@ -1,12 +1,17 @@
 """Request-level checks through the real delegated loop and tool engine."""
 
+import asyncio
 import json
+from pathlib import Path
 
 import pytest
 
 from box_agent.core import run_agent_loop
-from box_agent.events import DoneEvent, LLMOutputEvent
+from box_agent.events import DoneEvent, LLMOutputEvent, StepStart
 from box_agent.schema import Message, StreamEvent
+from box_agent.session_log import SessionLog
+from box_agent.tool_result_storage import ToolResultStorage
+from box_agent.tools import sub_agent_tool
 from box_agent.tools.base import ParallelToolWindow, ToolInvocationContext
 from box_agent.tools.delegated_budget import DelegatedBudget, bind_budgets
 from box_agent.tools.file.read_tool import ReadTool
@@ -17,6 +22,7 @@ from tests.test_sub_agent_handoff import invoke
 
 class Reviewer:
     model = "reviewer"
+    answer = "A.py:12 needs a guard."
     max_output_tokens = 100_000
 
     def __init__(self, *, truncate=False):
@@ -42,7 +48,7 @@ class Reviewer:
             yield StreamEvent(type="thinking", delta="PRIVATE")
             yield StreamEvent(type="finish", finish_reason="length")
             return
-        yield StreamEvent(type="text", delta="A.py:12 needs a guard.")
+        yield StreamEvent(type="text", delta=self.answer)
         yield StreamEvent(type="finish", finish_reason="stop")
 
 
@@ -154,3 +160,113 @@ async def test_parent_can_continue_after_text_only_child_truncates(tmp_path, ste
     )]
     assert parent.calls == 2 and events[-1].final_content == "Verify the reported guard."
     assert llm.requests == [(True, 100_000, True)] + [(False, 32_768, False)] * attempts
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cross_at", ["step_log", "during_answer"])
+async def test_timed_handoff_uses_the_request_decision_in_result_and_log(tmp_path, monkeypatch, cross_at):
+    (tmp_path / "A.py").write_text("pass")
+    remaining = 300
+    original = sub_agent_tool.run_session_write
+
+    async def write(log, fn, *args, **kwargs):
+        nonlocal remaining
+        if cross_at == "step_log" and args and isinstance(args[0], StepStart) and args[0].step == 2:
+            remaining = 40
+        return await original(log, fn, *args, **kwargs)
+
+    class Review(Reviewer):
+        async def generate_stream(self, *, max_output_tokens=None, **kwargs):
+            nonlocal remaining
+            if self.requests and cross_at == "during_answer":
+                remaining = 40
+            async for event in super().generate_stream(max_output_tokens=max_output_tokens, **kwargs):
+                yield event
+
+    monkeypatch.setattr(sub_agent_tool, "run_session_write", write)
+    root = tmp_path / "sessions"
+    parent = SessionLog.create(root, session_id="top", cwd=tmp_path)
+    llm = Review()
+    timed = cross_at == "step_log"
+    llm.answer = "Review incomplete. " + "details " * 400 + "B.py pending." if timed else "Review complete."
+    child = SubAgentTool(llm=llm, parent_tools={"read_file": ReadTool(str(tmp_path))},
+                         workspace_dir=str(tmp_path), thinking_enabled=True)
+    child.set_parent_session_log(parent)
+    window = ParallelToolWindow(lambda: remaining, 50, 300)
+    try:
+        result = await child.execute(task="Review", _context=ToolInvocationContext(parallel_window=window))
+    finally:
+        parent.close()
+    normal = (True, 100_000, True)
+    assert llm.requests == [normal, (False, 32_768, False) if timed else normal]
+    assert result.success is not timed
+    log = SessionLog.open(root, session_id=result.raw_output["child_session_id"], cwd=tmp_path)
+    try:
+        assert log.events[-1]["data"]["reason"]["kind"] == ("interrupted" if timed else "completed")
+    finally:
+        log.close()
+    if not timed:
+        assert result.content == llm.answer
+        return
+    assert result.raw_output["code"] == "SUB_AGENT_WRAPUP"
+    assert result.raw_output["checkpoints"] == ["A.py:12 has a missing guard."]
+    assert result.raw_output["partial_answer"] == llm.answer[:2000]
+    storage = ToolResultStorage(tmp_path / "results")
+    message = storage.process_message(
+        Message(role="tool", content=result.error, name="sub_agent", tool_call_id="review"),
+        tool=child, session_id="parent", persistence_content=result.persistence_content,
+    )
+    saved = Path(message.content.split("Full output saved to: ", 1)[1].splitlines()[0])
+    assert json.loads(saved.read_text())["partial_answer"] == llm.answer
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("filtered", [False, True])
+async def test_deadline_keeps_only_public_unfiltered_summary_text(tmp_path, filtered):
+    (tmp_path / "A.py").write_text("pass")
+    remaining = 300
+    streaming = asyncio.Event()
+
+    class TimedRead(ReadTool):
+        async def execute(self, **kwargs):
+            nonlocal remaining
+            result = await super().execute(**kwargs)
+            remaining = 40
+            return result
+
+    class Stream(Reviewer):
+        async def generate_stream(self, **kwargs):
+            if not self.requests:
+                async for event in super().generate_stream(**kwargs):
+                    yield event
+                return
+            yield StreamEvent(type="thinking", delta="PRIVATE")
+            yield StreamEvent(type="text", delta="Found a guard issue. ")
+            yield StreamEvent(type="text", delta="Review pending.")
+            streaming.set()
+            if filtered:
+                yield StreamEvent(type="finish", finish_reason="content_filter")
+            else:
+                await asyncio.Event().wait()
+
+    child = SubAgentTool(llm=Stream(), parent_tools={"read_file": TimedRead(str(tmp_path))},
+                         workspace_dir=str(tmp_path), thinking_enabled=True)
+    window = ParallelToolWindow(lambda: remaining, 50, 300)
+    task = asyncio.create_task(child.execute(task="Review", _context=ToolInvocationContext(parallel_window=window)))
+    try:
+        await asyncio.wait_for(streaming.wait(), 5)
+        if filtered:
+            result = await asyncio.wait_for(task, 5)
+            assert not result.success and not result.persistence_content
+        else:
+            remaining = 0
+    finally:
+        if not task.done():
+            task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+    timeout = window.timeout_result(True)
+    assert "PRIVATE" not in timeout.error
+    if filtered:
+        assert "partial_answer" not in timeout.raw_output
+    else:
+        assert timeout.raw_output["partial_answer"] == "Found a guard issue. Review pending."

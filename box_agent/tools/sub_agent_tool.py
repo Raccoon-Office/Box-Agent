@@ -18,6 +18,7 @@ from uuid import uuid4
 from ..config import AgentConfig, ToolLimitsConfig
 from ..events import (
     ArtifactEvent,
+    ContentEvent,
     DoneEvent,
     ErrorEvent,
     LLMOutputEvent,
@@ -439,7 +440,6 @@ class SubAgentTool(EventEmittingTool):
                 state_path("sessions"), default_result_limit=8000, aggregate_budget=48000,
             )
         reminded = False
-        timed_summary = False
         events = run_agent_loop(
             **child_options,
             llm=llm,
@@ -495,19 +495,10 @@ class SubAgentTool(EventEmittingTool):
                         {"turn": 1, "step": current_step},
                     )
                     step_open = False
-                session_log.append(
-                    "turn/end",
-                    {
-                        "turn": 1,
-                        "reason": {
-                            "kind": (
-                                "completed"
-                                if event.stop_reason.value == "end_turn"
-                                else event.stop_reason.value
-                            )
-                        },
-                    },
-                )
+                kind = event.stop_reason.value
+                if event.stop_reason == StopReason.END_TURN:
+                    kind = "interrupted" if parallel_window and parallel_window.summary_started else "completed"
+                session_log.append("turn/end", {"turn": 1, "reason": {"kind": kind}})
                 session_log.flush()
                 turn_open = False
 
@@ -538,28 +529,30 @@ class SubAgentTool(EventEmittingTool):
                     if state and activity != state:
                         await reporter.notify(state)
                         activity = state
+                if session_log is not None and isinstance(event, (StepStart, StepEnd, DoneEvent)):
+                    await run_session_write(session_log, record_event, event)
+
+                # Decide once after the step log write. The request, handoff and
+                # durable result must agree even if that write crossed the deadline.
                 if (
                     parallel_window is not None and wrapup_result is not None
                     and isinstance(event, (StepStart, ToolCallStart))
-                    and parallel_window.wrapping_up()
+                    and (parallel_window.summary_started or parallel_window.wrapping_up())
                 ):
                     parallel_window.notify_wrapup()
-                    # Use the reserved window for one synthesis after actual work.
-                    # A late tool request must never start a new action.
-                    if (timed_summary or not tool_calls or isinstance(event, ToolCallStart)
+                    if (parallel_window.summary_started or not tool_calls or isinstance(event, ToolCallStart)
                             or parallel_window.seconds_remaining() <= 0):
                         return wrapup_result()
-                    timed_summary = True
-                if session_log is not None and isinstance(
-                    event, (StepStart, StepEnd, DoneEvent),
-                ):
-                    await run_session_write(session_log, record_event, event)
+                    parallel_window.summary_started = True
 
-                if (
-                    handoff is not None and isinstance(event, (ArtifactEvent, ToolCallResult, LLMOutputEvent))
-                    and (parallel_window is None or parallel_window.seconds_remaining() > 0)
-                ):
-                    handoff.observe(event)
+                if handoff is not None:
+                    if isinstance(event, ContentEvent) and parallel_window and parallel_window.summary_started:
+                        handoff.observe(event)
+                    elif isinstance(event, LLMOutputEvent) or (
+                        isinstance(event, (ArtifactEvent, ToolCallResult))
+                        and (parallel_window is None or parallel_window.seconds_remaining() > 0)
+                    ):
+                        handoff.observe(event)
 
                 if isinstance(event, ToolCallStart):
                     pending_child_tc[event.tool_call_id] = event.tool_name
@@ -641,11 +634,13 @@ class SubAgentTool(EventEmittingTool):
         )
         filtered = fatal_error is not None and fatal_error.error_category == "content_filter"
         cancelled = stop_reason in {StopReason.CANCELLED, StopReason.INTERRUPTED}
+        timed_summary = parallel_window is not None and parallel_window.summary_started
         if handoff is not None and (timed_summary or exhausted) and not (filtered or cancelled):
-            if timed_summary and not fatal_error and final_content.strip():
-                handoff.note_partial_answer(final_content)
+            answer = final_content if timed_summary and not fatal_error and stop_reason == StopReason.END_TURN else ""
+            if timed_summary and stop_reason == StopReason.END_TURN:
+                raw_output["stop_reason"] = StopReason.INTERRUPTED.value
             reason = fatal_error.message if fatal_error else "The child reached the batch wrap-up window."
-            result = handoff.result("SUB_AGENT_WRAPUP", reason, child_id=sub_agent_id)
+            result = handoff.result("SUB_AGENT_WRAPUP", reason, child_id=sub_agent_id, answer=answer)
             result.raw_output = {**raw_output, **result.raw_output}
             return result
         if fatal_error is not None or stop_reason in {

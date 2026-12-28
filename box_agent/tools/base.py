@@ -161,6 +161,10 @@ class ParallelToolWindow:
     on_wrapup: Callable[[], None] | None = None
     timeout_result: Callable[[bool], ToolResult] | None = None
 
+    # Set only when the child accepts a final summary, not by the scheduler's
+    # progress notification (which can fire during a normal model request).
+    summary_started: bool = field(default=False, init=False)
+
     def wrapping_up(self) -> bool:
         return self.seconds_remaining() <= self.wrapup_seconds
 

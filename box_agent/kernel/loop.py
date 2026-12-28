@@ -1750,7 +1750,7 @@ async def _run_agent_loop_impl(
             window = current_parallel_tool_window()
             child_handoff = (
                 step_budget_exhausted or (remaining is not None and remaining <= 0)
-                or (window is not None and window.wrapping_up())
+                or (window is not None and window.summary_started)
             )
             if remaining is not None and remaining <= 0:
                 child_blocked_reason = "DELEGATED_BUDGET_EXHAUSTED: " + _CHILD_HANDOFF_GUIDANCE
