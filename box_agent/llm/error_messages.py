@@ -120,9 +120,7 @@ _RULES: tuple[tuple[str, tuple[str, ...], str], ...] = (
     (
         "endpoint_not_found",
         ("404 page not found", "404 not found", "page not found", "not found: /"),
-        "模型接口返回 404。通常是 api_base 路径错误，或 provider 协议与接口不匹配；"
-        "如果 api_base 是小浣熊默认接口 xiaohuanxiong.com/api/web/llm/v2，"
-        "请使用 provider: openai，不要使用 anthropic。",
+        "模型接口返回 404。请检查服务地址（api_base）是否正确，以及协议（provider）是否与接口匹配。",
     ),
     (
         "server_error",

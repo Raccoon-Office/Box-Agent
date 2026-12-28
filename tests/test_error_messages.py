@@ -454,8 +454,8 @@ def test_endpoint_404_suggests_provider_protocol_mismatch():
     assert fe.category == "endpoint_not_found"
     assert "api_base" in fe.message
     assert "provider" in fe.message
-    assert "xiaohuanxiong.com/api/web/llm/v2" in fe.message
-    assert "provider: openai" in fe.message
+    assert "404" in fe.message
+    assert "小浣熊" not in fe.message and "xiaohuanxiong.com" not in fe.message
 
 
 def test_unwraps_retry_exhausted():

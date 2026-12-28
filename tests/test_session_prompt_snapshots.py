@@ -341,6 +341,7 @@ async def test_host_identity_reaches_parent_and_child_without_copying_workflow(n
 
     for prompt in (parent, child):
         assert identity["disclosure"] in prompt
+        assert "申小助" not in prompt
         assert "商汤小浣熊" not in prompt and "商汤科技" not in prompt
         assert "{AGENT_ROLE}" not in prompt and "{IDENTITY_DISCLOSURE}" not in prompt
     assert identity["role"] in parent and identity["role"] not in child
@@ -396,7 +397,7 @@ async def test_sub_agent_drops_parent_only_blocks_and_keeps_constraints(name, tm
         assert marker not in child
     # (The Attention rule's conditional "若 `request_user_input` 可用" stays; a
     # child never has that tool, so the condition is simply false.)
-    parent_only_text = ["request_user_decision", "action_hint", "商汤小浣熊，由商汤科技研发，定位为",
+    parent_only_text = ["request_user_decision", "action_hint", "你是申小助，定位为",
                         "parent-only catalog"]
     if name == "acp_general_follow_up":
         parent_only_text.append("follow_up_suggestions")

@@ -64,7 +64,8 @@ def test_project_instructions_with_parent_headings_remain_in_child(tmp_path, hea
     assert instruction.strip() in parent
     assert instruction.strip() in child
     assert "PROJECT_SAFETY_DO_NOT_PUBLISH" in child
-    assert "商汤小浣熊，由商汤科技研发，定位为" not in child
+    assert "你是申小助，定位为" in parent
+    assert "你是申小助，定位为" not in child
 
 
 def test_host_recovery_suffix_survives_removal_of_image_guidance(tmp_path):

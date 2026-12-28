@@ -47,7 +47,9 @@ def test_agent_identity_replaces_role_and_disclosure_without_changing_shared_rul
     assert identity["role"] in custom
     assert identity["disclosure"] in custom
     assert "商汤小浣熊" not in custom and "商汤科技" not in custom
-    assert "你是商汤小浣熊，由商汤科技研发" in default
+    assert "申小助" not in custom
+    assert "你是申小助" in default and "可告知用户你是「申小助」" in default
+    assert "商汤小浣熊" not in default and "商汤科技" not in default
     assert "禁止生成政治、色情、暴力、歧视、隐私泄露内容" in custom
     assert "不得在回复、日志、命令参数或交付产物中明文显示用户提供的" in custom
     assert "{AGENT_ROLE}" not in custom and "{IDENTITY_DISCLOSURE}" not in custom
