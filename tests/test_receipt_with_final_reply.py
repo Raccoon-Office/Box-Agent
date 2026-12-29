@@ -334,3 +334,128 @@ async def test_chat_does_not_require_a_plan_or_delivery_receipt(tmp_path):
     )]
     assert llm.calls == 1 and events[-1].final_content == "42"
     assert not any(isinstance(e, ToolCallResult) for e in events)
+
+
+def todo_call(action, items, call_id="t1"):
+    return LLMResponse(content="", finish_reason="tool_calls", tool_calls=[ToolCall(
+        id=call_id, type="function",
+        function=FunctionCall(name="todo_write", arguments={"action": action, "todos": items}),
+    )])
+
+
+async def run_with_todos(tmp_path, responses, *, history=(), failed_tools=(), **limits):
+    from box_agent.tools.todo_tool import TodoStore, TodoWriteTool
+
+    store = TodoStore()
+    if history:
+        store.apply_batch("create", list(history))
+    tools = [TodoWriteTool(store), ReportExecutionResultTool()]
+    llm = ScriptedLLM(responses)
+    messages = [Message(role="user", content="Prepare the report")]
+    events = [event async for event in run_agent_loop(
+        llm=llm, messages=messages, tools={tool.name: tool for tool in tools},
+        workspace_dir=str(tmp_path), **limits,
+    )]
+    assert events[-1].stop_reason == StopReason.END_TURN
+    assert llm.calls == len(responses)
+    assert tuple(e.tool_name for e in events if isinstance(e, ToolCallResult) and not e.success) == failed_tools
+    reminders = [m.content for m in messages if m.source == "runtime" and "todo_write" in m.content]
+    return store.list(), events, reminders
+
+
+@pytest.mark.asyncio
+async def test_completed_receipt_prompts_once_and_only_explicit_updates_count(tmp_path):
+    tasks = [{"task": f"Step {n}", "status": "completed"} for n in range(3)]
+    tasks.append({"task": "Deliver", "status": "in_progress"})
+    items, events, reminders = await run_with_todos(tmp_path, [
+        todo_call("create", tasks),
+        reply_with_receipt("", COMPLETED),
+        todo_call("update", [{"id": "4", "status": "completed"}], "t2"),
+        LLMResponse(content="Delivered.", finish_reason="stop"),
+    ])
+    assert len(reminders) == 1 and "#4" in reminders[0]
+    assert [row["status"] for row in items] == ["completed"] * 4
+    assert [e.content for e in events if isinstance(e, ContentEvent)] == ["Delivered."]
+    assert [e.tool_name for e in events if isinstance(e, ToolCallResult) and e.success] == [
+        "todo_write", EXECUTION_RESULT_TOOL_NAME, "todo_write",
+    ]
+
+
+@pytest.mark.asyncio
+async def test_review_does_not_close_unverified_or_historical_todos(tmp_path):
+    tasks = [{"task": "Review", "status": "pending"}, {"task": "Send", "status": "in_progress"}]
+    items, events, reminders = await run_with_todos(tmp_path, [
+        todo_call("create", tasks),
+        reply_with_receipt("", COMPLETED),
+        LLMResponse(content="Awaiting confirmation.", finish_reason="stop"),
+    ], history=[{"task": "Prior", "status": "in_progress"}])
+    assert len(reminders) == 1 and "#1" not in reminders[0]
+    assert "#2" in reminders[0] and "#3" in reminders[0]
+    assert [row["status"] for row in items] == ["in_progress", "pending", "in_progress"]
+    assert events[-1].final_content == "Awaiting confirmation."
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("receipt", [PARTIAL, NEEDS_INPUT, {
+    "outcome": "blocked", "summary": "Blocked.", "known_limitations": ["Missing access."],
+}])
+async def test_non_completion_receipts_leave_open_todos_alone(tmp_path, receipt):
+    items, _, reminders = await run_with_todos(tmp_path, [
+        todo_call("create", [{"task": "Deliver", "status": "in_progress"}]),
+        reply_with_receipt("Not ready.", receipt),
+    ])
+    assert not reminders and items[0]["status"] == "in_progress"
+
+
+@pytest.mark.asyncio
+async def test_no_review_for_old_or_closed_todos_or_exhausted_budget(tmp_path):
+    history = [{"task": "Prior", "status": "pending"}]
+    closed = [{"task": "Done", "status": "completed"},
+              {"task": "Wait", "status": "blocked", "reason": "Access"},
+              {"task": "Omit", "status": "cancelled", "reason": "Withdrawn"}]
+    _, _, reminders = await run_with_todos(tmp_path, [
+        todo_call("create", closed), reply_with_receipt("", COMPLETED),
+    ], history=history)
+    assert not reminders
+    for limits in ({"max_steps": 2}, {"max_tool_calls": 2}):
+        items, events, reminders = await run_with_todos(tmp_path, [
+            todo_call("create", history), reply_with_receipt("", COMPLETED),
+        ], **limits)
+        assert not reminders and items[0]["status"] == "pending"
+        assert events[-1].final_content == COMPLETED["summary"]
+
+
+@pytest.mark.asyncio
+async def test_repeated_completed_reports_prompt_only_once_even_if_todo_remains_open(tmp_path):
+    updated = {**COMPLETED, "summary": "Draft saved, review pending."}
+    items, events, reminders = await run_with_todos(tmp_path, [
+        todo_call("create", [{"task": "Review", "status": "pending"}]),
+        reply_with_receipt("", COMPLETED),
+        reply_with_receipt("", updated, "r2"),
+    ])
+    assert len(reminders) == 1 and items[0]["status"] == "pending"
+    assert events[-1].final_content == updated["summary"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status", ["completed", "in_progress"])
+async def test_receipt_in_same_batch_uses_last_committed_state(tmp_path, status):
+    batch = reply_with_receipt("", COMPLETED)
+    batch.tool_calls.extend(todo_call("update", [{"id": "1", "status": status}], "t2").tool_calls)
+    items, _, reminders = await run_with_todos(tmp_path, [
+        todo_call("create", [{"task": "Review", "status": "pending"}]),
+        batch,
+        LLMResponse(content="Draft saved.", finish_reason="stop"),
+    ])
+    assert len(reminders) == int(status == "in_progress")
+    assert items[0]["status"] == status
+
+
+@pytest.mark.asyncio
+async def test_rejected_completion_does_not_prompt_for_todo_updates(tmp_path):
+    items, _, reminders = await run_with_todos(tmp_path, [
+        todo_call("create", [{"task": "Deliver", "status": "in_progress"}]),
+        reply_with_receipt("", MISSING_EVIDENCE),
+        LLMResponse(content="No verified delivery.", finish_reason="stop"),
+    ], failed_tools=(EXECUTION_RESULT_TOOL_NAME,))
+    assert not reminders and items[0]["status"] == "in_progress"

@@ -3263,8 +3263,8 @@ async def _run_agent_loop_impl(
         provider_stale_recoveries = 0
 
         # ── Receipt delivered with the final reply ─────────
-        # A lone execution receipt is the turn's last action: run it and, once
-        # accepted, end the turn on the reply text of the same response (or the
+        # A lone execution receipt normally ends the turn. If accepted without
+        # pending feedback, use the reply text of the same response (or the
         # receipt's summary when there is none) instead of asking the model
         # again just to repeat what it reported.
         receipt_calls = (
@@ -3307,6 +3307,7 @@ async def _run_agent_loop_impl(
             if (
                 EXECUTION_RESULT_TOOL_NAME in receipt_summary.successful_tools
                 and receipt_reply
+                and not receipt_summary.repair_guidance
                 and not cancelled()
             ):
                 # Accepted: the reply already streamed is the final answer.
@@ -3316,7 +3317,7 @@ async def _run_agent_loop_impl(
                     yield ContentEvent(content=receipt_reply)
                 response = response.model_copy(update={"tool_calls": None, "content": receipt_reply})
             else:
-                # Rejected (or cancelled): the model sees the reason and retries.
+                # Let the model handle feedback before displaying a fallback summary.
                 elapsed = perf_counter() - step_start
                 total = perf_counter() - run_start
                 yield StepEnd(step=step + 1, elapsed_seconds=elapsed, total_elapsed_seconds=total)
