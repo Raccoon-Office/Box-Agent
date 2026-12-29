@@ -1917,7 +1917,7 @@ async def test_cancel_during_checkpoint_keeps_committed_preferences(tmp_path, mo
 
 @pytest.mark.parametrize("window", [48000, 96000, 24000])
 @pytest.mark.parametrize("old_route,new_route", [
-    ("proxy", "vision"), ("text", "vision"), ("proxy", "proxy"), ("proxy", "text"),
+    ("proxy", "vision"), ("text", "vision"), ("proxy", "proxy"), ("proxy", "text"), ("text", "proxy"),
 ])
 async def test_attachment_uses_target_profile_before_switch_commit(
     tmp_path, monkeypatch, window, old_route, new_route,
@@ -1946,19 +1946,23 @@ async def test_attachment_uses_target_profile_before_switch_commit(
         registry.write_text(json.dumps(data))
         sid = await new(rpc, tmp_path, llmBinding=active, idleSessionResume=True, reasoningEffort="low")
         assert (await prompt(rpc, sid, turnId="previous", llmBinding=active))["_meta"]["ok"]
-        requests.clear()
         image = tmp_path / "sample.png"
         Image.new("RGB", (32, 32), "red").save(image)
-        reply = await rpc("session/prompt", {
-            "sessionId": sid,
-            "prompt": [{"type": "text", "text": "describe this image"},
-                       {"type": "resource_link", "uri": image.as_uri(), "name": image.name, "mimeType": "image/png"}],
-            "_meta": {"turnId": "switch", "llmBinding": target},
-        })
-        assert reply["stopReason"] == "end_turn"
-        recipients = [(r.url.host, json.loads(r.content)["model"]) for r in requests if b'"image_url"' in r.content]
-        assert recipients == ([] if new_route == "text" else [("b.invalid", "vision-b")])
-        assert _stream_body(requests)["model"] == target["model"]
+        turns = [("switch", {"llmBinding": target})]
+        if old_route == "text" and new_route == "proxy":
+            turns.extend([("implicit", {}), ("reselect", {"llmBinding": target})])
+        for turn, meta in turns:
+            requests.clear()
+            reply = await rpc("session/prompt", {
+                "sessionId": sid,
+                "prompt": [{"type": "text", "text": "describe this image"},
+                           {"type": "resource_link", "uri": image.as_uri(), "name": image.name, "mimeType": "image/png"}],
+                "_meta": {"turnId": turn, **meta},
+            })
+            assert reply["stopReason"] == "end_turn"
+            recipients = [(r.url.host, json.loads(r.content)["model"]) for r in requests if b'"image_url"' in r.content]
+            assert recipients == ([] if new_route == "text" else [("b.invalid", "vision-b")])
+            assert _stream_body(requests)["model"] == target["model"]
 
 
 def _mock_hosted_profiles(monkeypatch):
@@ -1973,9 +1977,9 @@ def _mock_hosted_profiles(monkeypatch):
 
 
 @pytest.mark.parametrize("hosted,window", [(True, None), (False, None), (True, 48000), (True, 96000)])
-@pytest.mark.parametrize("stage", ["attachment", "kernel"])
+@pytest.mark.parametrize("stage", ["attachment", "kernel", "dispatch"])
 async def test_cancel_during_preparation_preserves_model_and_preference(tmp_path, monkeypatch, hosted, window, stage):
-    if stage == "kernel":
+    if stage != "attachment":
         _mock_hosted_profiles(monkeypatch)
     async with wire_agent(tmp_path) as (rpc, host, requests, _):
         model = "large" if hosted else "gpt-5"
@@ -1986,14 +1990,14 @@ async def test_cancel_during_preparation_preserves_model_and_preference(tmp_path
         key = "raccoon_thinking_level" if hosted else "reasoning_effort"
         old, new_value = ("off", "level_5") if hosted else ("low", "high")
         active = _builtin_binding(model, 48000, maxTokens=4000)
-        if stage == "kernel":
+        if stage != "attachment":
             active = _profile_binding(model, "old", window=48000, maxTokens=4000)
         sid = await new(rpc, tmp_path, llmBinding=active, idleSessionResume=True, **{field: old})
         change = {field: new_value}
         if window:
             change["llmBinding"] = (
                 _profile_binding("other", "new", profile_id="target", window=window, maxTokens=4000)
-                if stage == "kernel" else _builtin_binding("other", window, maxTokens=4000)
+                if stage != "attachment" else _builtin_binding("other", window, maxTokens=4000)
             )
         state = host._sessions[sid]
         original_limit = state.agent.token_limit
@@ -2005,7 +2009,18 @@ async def test_cancel_during_preparation_preserves_model_and_preference(tmp_path
             await release.wait()
 
         with monkeypatch.context() as patch:
-            if stage == "kernel":
+            if stage == "dispatch":
+                from box_agent.kernel import loop
+
+                stream_with_activity = loop._kernel_stream_with_activity
+
+                async def wait_before_read(stream, **kwargs):
+                    await pause()
+                    async for event in stream_with_activity(stream, **kwargs):
+                        yield event
+
+                patch.setattr(loop, "_kernel_stream_with_activity", wait_before_read)
+            elif stage == "kernel":
                 patch.setattr(DefaultContextEngine, "aprepare_request", pause)
             else:
                 patch.setattr(host, "_run_image_attachment_tool", pause)
@@ -2032,7 +2047,7 @@ async def test_cancel_during_preparation_preserves_model_and_preference(tmp_path
         assert [(body["model"], body[key]) for body in _stream_bodies(requests)] == [
             (model, old), (target, new_value), (target, new_value),
         ]
-        if stage == "kernel":
+        if stage != "attachment":
             assert [r.url.host for r in requests if json.loads(r.content).get("stream")] == [
                 f"{name}.xiaohuanxiong.com" for name in (model, target, target)
             ]

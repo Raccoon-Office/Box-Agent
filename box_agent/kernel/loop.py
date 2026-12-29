@@ -2194,14 +2194,9 @@ async def _run_agent_loop_impl(
                 return
             if callable(on_request_committed):
                 await run_session_write(session_log, on_request_committed)
-            if first_request is not None:
-                # A stop can arrive while the session write above is draining.
-                if cancelled():
-                    yield await cancellation_done_event()
-                    return
-                first_request.commit()
-                first_request = initial_context_transition = None
-                result_storage.set_context_token_limit(token_limit)
+            if first_request is not None and cancelled():
+                yield await cancellation_done_event()
+                return
 
             llm_debug_sink_token = (
                 set_llm_debug_sink(logger.log_llm_debug_record)
@@ -2252,6 +2247,20 @@ async def _run_agent_loop_impl(
                     local_input_tokens=request_local_input_tokens,
                 )
                 on_dispatch = getattr(projection, "on_dispatch", None) if context_engine is not None else None
+                if first_request is not None:
+                    # The stream controller schedules the first read separately.
+                    # Commit only after _dispatch_stream checks cancellation there.
+                    previous_dispatch = on_dispatch
+
+                    def commit_on_dispatch():
+                        nonlocal first_request, initial_context_transition
+                        persist = previous_dispatch() if previous_dispatch is not None else None
+                        first_request.commit()
+                        first_request = initial_context_transition = None
+                        result_storage.set_context_token_limit(token_limit)
+                        return persist
+
+                    on_dispatch = commit_on_dispatch
                 if on_dispatch is None:
                     llm_stream = llm.generate_stream(**stream_kwargs)
                 else:

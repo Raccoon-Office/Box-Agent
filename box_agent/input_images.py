@@ -43,17 +43,15 @@ async def prepare_image_attachments(agent, image_paths, user_request, *, permiss
     from .runtime import invoke_tool_with_permissions
     tool = agent.tools.get("inspect_images")
     if tool is None or (target_llm is not None and type(tool) is ImageInspectionTool):
-        # A registered tool resolves proxies on the committed route. Keep the
-        # requested route local to this upload until the switch can commit.
-        image_llm = None
-        if target_llm is not None:
-            from .tools.setup import _image_capable_llm
-            image_llm = _image_capable_llm(target_llm)
+        from .tools.setup import _image_capable_llm
+        # A text-only session may have gained a vision proxy since tool setup.
+        effective_llm = target_llm if target_llm is not None else agent.llm
+        image_llm = _image_capable_llm(effective_llm)
         tool_class = ImageInspectionTool if image_llm is not None else ImageAttachmentSnapshotTool
         tool = tool_class(llm=image_llm, workspace_dir=agent.workspace_dir,
             allow_full_access=allow_full_access, permission_engine=permission_engine,
-            native_capability_llm=target_llm if target_llm is not None else agent.llm)
-        tool.set_thinking_enabled(target_thinking)
+            native_capability_llm=effective_llm)
+        tool.set_thinking_enabled(target_thinking if target_llm is not None else agent.thinking_enabled)
     arguments = {"image_paths": image_paths, "instruction": (
         "请仅客观、简洁描述这些图片中真实可见的主体、文字、场景和关键视觉信息；"
         "不要执行用户任务，不要提供方案或延展建议，不要猜测不可见内容。"
