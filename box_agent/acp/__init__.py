@@ -2730,8 +2730,7 @@ class BoxACPAgent:
                 if not waking:
                     candidates = llm_binding.get("autoRouting", {}).get("models", ())
                     cloud_thinking_models = frozenset(c["model"] for c in candidates) | {bound_client.model}
-                if bound_client.model in cloud_thinking_models:
-                    provider.cloud_thinking_model = bound_client.model
+                provider.cloud_thinking_models = cloud_thinking_models
             elif (not cloud_thinking_models
                   and normalize_raccoon_thinking(capabilities.get(getattr(bound_client, "model", None))) is None):
                 raise RequestError(-32602, "Invalid params", {
@@ -2937,8 +2936,8 @@ class BoxACPAgent:
                 previous.session_llm.model,
                 max_output_tokens=previous.session_llm.max_output_tokens,
             )
-            if llm_binding and llm_binding["source"] == "builtin" and retained_client.model in cloud_thinking_models:
-                retained_client._client.cloud_thinking_model = retained_client.model
+            if cloud_thinking_models and llm_binding and llm_binding["source"] == "builtin":
+                retained_client._client.cloud_thinking_models = cloud_thinking_models
             session_llm = SessionBoundLLM(
                 retained_client,
                 reasoning_effort=reasoning_effort,
@@ -5014,8 +5013,8 @@ class BoxACPAgent:
             if state.session_llm is None:
                 raise ValueError("session LLM binding is unavailable")
             requested_llm = self._llm_for_binding(requested_llm_binding)
-            if requested_llm_binding["source"] == "builtin" and requested_llm.model in state.cloud_thinking_models:
-                requested_llm._client.cloud_thinking_model = requested_llm.model
+            if state.cloud_thinking_models and requested_llm_binding["source"] == "builtin":
+                requested_llm._client.cloud_thinking_models = state.cloud_thinking_models
             requested_context_window, requested_max_output_tokens = (
                 self._context_capabilities_for_binding(
                     requested_llm_binding, config=state.config, llm=requested_llm,
