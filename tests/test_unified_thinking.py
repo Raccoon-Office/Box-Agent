@@ -1797,16 +1797,70 @@ async def test_cancel_during_checkpoint_keeps_committed_preferences(tmp_path, mo
         ]
 
 
-@pytest.mark.parametrize("hosted", [True, False])
-async def test_cancel_during_attachment_preserves_thinking_preference(tmp_path, monkeypatch, hosted):
+@pytest.mark.parametrize("window", [48000, 96000, 24000])
+@pytest.mark.parametrize("old_route,new_route", [
+    ("proxy", "vision"), ("text", "vision"), ("proxy", "proxy"), ("proxy", "text"),
+])
+async def test_attachment_uses_target_profile_before_switch_commit(
+    tmp_path, monkeypatch, window, old_route, new_route,
+):
+    from PIL import Image
+
+    def binding(profile, size, route):
+        limits = {"contextWindow": size, "maxTokens": 4000}
+        model = f"vision-{profile}" if route == "vision" else f"text-{profile}"
+        result = _profile_binding(model, profile, profile_id=profile, **limits)
+        if route == "proxy":
+            result.update(routingMode="auto", autoRouting={"models": [
+                {"model": model, "abilityLevel": 5, "tags": ["auto", "summary"], **limits},
+                {"model": f"vision-{profile}", "abilityLevel": 5, "tags": ["auto", "vision", "analysis"], **limits},
+            ]})
+        return result
+
+    async with profile_agent(tmp_path, monkeypatch) as (rpc, _, requests, publish):
+        active, target = binding("a", 48000, old_route), binding("b", window, new_route)
+        publish(("a", "a", "https://a.invalid/v1", "openai"), ("b", "b", "https://b.invalid/v1", "openai"),
+                windows={"a": 48000, "b": window}, outputs={"a": 4000, "b": 4000})
+        registry = tmp_path / "profiles.json"
+        data = json.loads(registry.read_text())
+        data["profiles"]["a"].update(defaultModel=active["model"], imageInput=False)
+        data["profiles"]["b"].update(defaultModel=target["model"], imageInput=new_route == "vision")
+        registry.write_text(json.dumps(data))
+        sid = await new(rpc, tmp_path, llmBinding=active, idleSessionResume=True, reasoningEffort="low")
+        assert (await prompt(rpc, sid, turnId="previous", llmBinding=active))["_meta"]["ok"]
+        requests.clear()
+        image = tmp_path / "sample.png"
+        Image.new("RGB", (32, 32), "red").save(image)
+        reply = await rpc("session/prompt", {
+            "sessionId": sid,
+            "prompt": [{"type": "text", "text": "describe this image"},
+                       {"type": "resource_link", "uri": image.as_uri(), "name": image.name, "mimeType": "image/png"}],
+            "_meta": {"turnId": "switch", "llmBinding": target},
+        })
+        assert reply["stopReason"] == "end_turn"
+        recipients = [(r.url.host, json.loads(r.content)["model"]) for r in requests if b'"image_url"' in r.content]
+        assert recipients == ([] if new_route == "text" else [("b.invalid", "vision-b")])
+        assert _stream_body(requests)["model"] == target["model"]
+
+
+@pytest.mark.parametrize("hosted,window", [(True, None), (False, None), (True, 48000), (True, 96000)])
+async def test_cancel_during_attachment_preserves_model_and_preference(tmp_path, monkeypatch, hosted, window):
     async with wire_agent(tmp_path) as (rpc, host, requests, _):
         model = "large" if hosted else "gpt-5"
-        host._llm._client.raccoon_thinking_models = {model: CAPABILITY if hosted else UNMANAGED}
+        host._llm._client.raccoon_thinking_models = {
+            model: CAPABILITY if hosted else UNMANAGED, "other": CAPABILITY,
+        }
         field = "raccoonThinkingLevel" if hosted else "reasoningEffort"
         key = "raccoon_thinking_level" if hosted else "reasoning_effort"
         old, new_value = ("off", "level_5") if hosted else ("low", "high")
-        sid = await new(rpc, tmp_path, llmBinding=_builtin_binding(model), **{field: old})
+        active = _builtin_binding(model, 48000, maxTokens=4000)
+        sid = await new(rpc, tmp_path, llmBinding=active, idleSessionResume=True, **{field: old})
+        change = {field: new_value}
+        if window:
+            change["llmBinding"] = _builtin_binding("other", window, maxTokens=4000)
         state = host._sessions[sid]
+        original_limit = state.agent.token_limit
+        resume_binding = state.resume_params.field_meta["llm_binding"].copy()
         entered, release = asyncio.Event(), asyncio.Event()
 
         async def pause(**kwargs):
@@ -1815,7 +1869,7 @@ async def test_cancel_during_attachment_preserves_thinking_preference(tmp_path, 
 
         with monkeypatch.context() as patch:
             patch.setattr(host, "_run_image_attachment_tool", pause)
-            running = asyncio.create_task(prompt(rpc, sid, turnId="stop", **{field: new_value}))
+            running = asyncio.create_task(prompt(rpc, sid, turnId="stop", **change))
             try:
                 await asyncio.wait_for(entered.wait(), 5)
                 await rpc("session/cancel", {"sessionId": sid, "_meta": {
@@ -1826,11 +1880,18 @@ async def test_cancel_during_attachment_preserves_thinking_preference(tmp_path, 
                 release.set()
             assert (await running)["stopReason"] == "cancelled"
         assert not _stream_bodies(requests)
+        assert state.llm_binding == active
+        assert state.resume_params.field_meta["llm_binding"] == resume_binding
+        assert state.host_can_resume and state.resume_params.field_meta["idle_session_resume"]
+        assert state.agent.token_limit == original_limit
         assert getattr(state, key) == state.resume_params.field_meta[key] == old
         assert (await prompt(rpc, sid, turnId="again"))["_meta"]["ok"]
-        assert (await prompt(rpc, sid, turnId="change", **{field: new_value}))["_meta"]["ok"]
+        assert (await prompt(rpc, sid, turnId="change", **change))["_meta"]["ok"]
         assert (await prompt(rpc, sid, turnId="inherit"))["_meta"]["ok"]
-        assert [body[key] for body in _stream_bodies(requests)] == [old, new_value, new_value]
+        target = "other" if window else model
+        assert [(body["model"], body[key]) for body in _stream_bodies(requests)] == [
+            (model, old), (target, new_value), (target, new_value),
+        ]
         assert state.resume_params.field_meta[key] == new_value
 
 
@@ -1845,13 +1906,13 @@ async def test_preference_only_local_reply_commits_after_write(tmp_path):
         assert _stream_body(requests)["raccoon_thinking_level"] == "level_5"
 
 
-@pytest.mark.parametrize("switch", [False, True])
-async def test_cancel_during_local_reply_write_does_not_stage_new_choice(tmp_path, monkeypatch, switch):
+@pytest.mark.parametrize("window", [None, 48000, 300000, 400000])
+async def test_cancel_during_local_reply_write_does_not_stage_new_choice(tmp_path, monkeypatch, window):
     import box_agent.acp as acp
 
     async with wire_agent(tmp_path) as (rpc, host, requests, _):
         host._llm._client.raccoon_thinking_models = dict.fromkeys(("large", "small"), CAPABILITY)
-        active, small = _window_bindings()
+        active, _ = _window_bindings()
         sid = await new(rpc, tmp_path, llmBinding=active, raccoonThinkingLevel="off")
         state = host._sessions[sid]
         write = acp.run_session_write
@@ -1863,7 +1924,7 @@ async def test_cancel_during_local_reply_write_does_not_stage_new_choice(tmp_pat
             return result
 
         monkeypatch.setattr(acp, "run_session_write", stop_after_write)
-        meta = {"llmBinding": small} if switch else {}
+        meta = {"llmBinding": _builtin_binding("small", window, maxTokens=4000)} if window else {}
         reply = await _local_reply(rpc, host, sid, raccoonThinkingLevel="level_5", **meta)
         assert reply["stopReason"] == "cancelled" and state.pending_model is None
         assert not requests

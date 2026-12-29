@@ -4451,6 +4451,7 @@ class BoxACPAgent:
     async def _run_image_attachment_tool(
         self, *, state: SessionState, session_id: str, turn_id: str,
         user_text: str, prompt_meta: dict[str, Any],
+        target_llm: SessionBoundLLM | None = None, target_thinking: bool = False,
     ) -> _ImageAttachmentContext | None:
         """Adapt the shared preparation's genuine tool results to ACP updates."""
         from box_agent.input_images import prepare_image_attachments
@@ -4490,7 +4491,8 @@ class BoxACPAgent:
         return await prepare_image_attachments(state.agent, paths,
             _latest_user_request_for_plan_detection(user_text), permission_engine=getattr(state, "permission_engine", None),
             allow_full_access=getattr(state.agent, "_input_allow_full_access", False),
-            permission_negotiator=negotiator, on_start=started, on_result=finished)
+            permission_negotiator=negotiator, on_start=started, on_result=finished,
+            target_llm=target_llm, target_thinking=target_thinking)
 
     @_with_request_org
     async def prompt(
@@ -5537,20 +5539,9 @@ class BoxACPAgent:
                 state.reasoning_effort = effort
                 state.raccoon_thinking_level = level
 
-        # Keep preference-only changes local through attachment, skill and
-        # memory preparation. Model switches have their own commit path.
         control = state._prompt_control
-
-        def commit_preference_only() -> None:
-            if prepared_model is None or prepared_model.switch_binding is not None:
-                return
-            if state.prompt_stop_requested or (control and control.cancelled):
-                return
-            apply_preferences()
-            state.remember_thinking_preferences()
-
-        if prepared_model is not None and prepared_model.switch_llm is not None:
-            target_llm = prepared_model.switch_llm
+        target_llm = prepared_model.switch_llm if prepared_model is not None else None
+        if target_llm is not None:
             target_summary = prepared_model.summary_llm
             requested_context_window = target_llm.context_window
             requested_max_output_tokens = target_llm.max_output_tokens
@@ -5577,11 +5568,22 @@ class BoxACPAgent:
                     context_token_limit=requested_token_limit,
                 )
 
+            target_llm.bind_preferences(requested_llm, effort, level, explicit_hosted=explicit_hosted)
             if requested_token_limit < state.agent.token_limit:
-                target_llm.bind_preferences(requested_llm, effort, level, explicit_hosted=explicit_hosted)
                 pending_llm = target_llm
-            else:
+
+        def commit_prepared_model() -> None:
+            # Smaller budgets still need kernel preflight before committing.
+            if prepared_model is None or pending_llm is not None:
+                return
+            if state.prompt_stop_requested or (control and control.cancelled):
+                return
+            if target_llm is not None:
                 apply_model_binding()
+            else:
+                apply_preferences()
+                state.remember_thinking_preferences()
+
         if state.turn_counter == 0 and not state.continuation_applied:
             raw_continuation = prompt_meta.get("session_continuation")
             continuation = parse_session_continuation(raw_continuation)
@@ -5663,7 +5665,7 @@ class BoxACPAgent:
             await run_session_write(
                 state.agent.session_log, record_input_reply, state.agent, prepared_input, policy_reply,
             )
-            commit_preference_only()
+            commit_prepared_model()
             if pending_llm is not None and not (control and control.cancelled):
                 # Local replies never run context preflight. Keep the latest
                 # choice for the next model turn without changing the active route.
@@ -5743,8 +5745,9 @@ class BoxACPAgent:
                 client_info=self._client_info,
                 required_input_tokens=state.agent.token_limit,
             )
-        if state.summary_llm is not None:
-            state.summary_llm.set_request_context(
+        summary_for_turn = state.summary_llm if pending_llm is not None else target_summary or state.summary_llm
+        if summary_for_turn is not None:
+            summary_for_turn.set_request_context(
                 session_id=billing_session_id,
                 turn_id=turn_id,
                 title=state.upstream_title,
@@ -5752,11 +5755,12 @@ class BoxACPAgent:
             )
         initial_context_transition = None
         pending_summary_llm = None
-        if pending_llm is not None:
-            pending_llm.set_request_context(
+        if target_llm is not None:
+            target_llm.set_request_context(
                 session_id=billing_session_id, turn_id=turn_id, title=state.upstream_title,
                 client_info=self._client_info,
             )
+        if pending_llm is not None:
             pending_summary_llm = target_summary
             pending_summary_llm.set_request_context(
                 session_id=billing_session_id, turn_id=turn_id, title=state.upstream_title,
@@ -5871,6 +5875,8 @@ class BoxACPAgent:
                 turn_id=turn_id,
                 user_text=user_text,
                 prompt_meta=prompt_meta,
+                target_llm=target_llm,
+                target_thinking=target_thinking if target_llm is not None else False,
             )
             attachment_meter = get_token_meter()
         finally:
@@ -6051,7 +6057,7 @@ class BoxACPAgent:
                 state.auto_title_pending = False
                 state.session_title = title_input
             if state.session_title and state.session_title.title is None:
-                self._start_session_title(session_id, state, pending_llm)
+                self._start_session_title(session_id, state, target_llm)
 
         if not cloud_handoff and state.pending_plan_approval is not None:
             if not (plan_approval_approved or holds_pending_plan):
@@ -6117,7 +6123,7 @@ class BoxACPAgent:
                         session_id=state.upstream_session_id or session_id, turn_id=turn_id,
                     )
                 async with memory_scope:
-                    commit_preference_only()
+                    commit_prepared_model()
                     stop_reason = await self._run_turn(
                         state,
                         session_id,
