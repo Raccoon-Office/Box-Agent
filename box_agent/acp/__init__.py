@@ -2716,21 +2716,25 @@ class BoxACPAgent:
         if "raccoon_thinking_level" in meta:
             provider = getattr(bound_client, "_client", None)
             capabilities = getattr(provider, "raccoon_thinking_models", {})
+            # Only automatic wake reuses the saved request. Its latest binding
+            # can be a Profile even though the level belongs to a builtin pool.
+            dormant = self._dormant.get(session_id)
+            waking = dormant is not None and params is dormant.params
             # The cloud host validates the level before new/resume, then selects
             # the actual task model from the same builtin pool on prompt.
             if (is_cloud_runtime() and llm_binding and llm_binding["source"] == "builtin"
                     and bound_client.provider == LLMProvider.OPENAI and not capabilities
                     and is_gateway_chat_url(f"{bound_client.api_base.rstrip('/')}/chat/completions")):
-                # Only automatic wake reuses the saved request object. Its binding
-                # may reflect a later prompt, not the pool that validated the level.
-                dormant = self._dormant.get(session_id)
-                if dormant is not None and params is dormant.params:
+                if waking:
                     cloud_thinking_models = dormant.cloud_thinking_models
                 else:
                     candidates = llm_binding.get("autoRouting", {}).get("models", ())
                     cloud_thinking_models = frozenset(c["model"] for c in candidates) | {bound_client.model}
                 if bound_client.model in cloud_thinking_models:
                     provider.cloud_thinking_model = bound_client.model
+            elif (waking and dormant.cloud_thinking_models and not capabilities
+                  and llm_binding and llm_binding["source"] == "profile"):
+                cloud_thinking_models = dormant.cloud_thinking_models
             elif normalize_raccoon_thinking(capabilities.get(getattr(bound_client, "model", None))) is None:
                 raise RequestError(-32602, "Invalid params", {
                     "detail": "raccoon_thinking_level requires a hosted catalog capability",

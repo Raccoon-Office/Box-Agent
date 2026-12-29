@@ -230,7 +230,53 @@ async def test_cloud_thinking_scope_survives_idle(tmp_path, monkeypatch, selecte
             assert main.get("raccoon_thinking_level") == level
 
 
-async def test_cloud_thinking_private_gateway_utility_keeps_native_effort(tmp_path, monkeypatch):
+async def test_cloud_thinking_idle_profile_then_builtin(tmp_path, monkeypatch):
+    from acp import RequestError
+    from box_agent.schema import LLMProvider
+    from tests.test_acp_org_billing import completion
+
+    monkeypatch.setenv("BOX_AGENT_RUNTIME_LOCATION", "cloud")
+    registry = tmp_path / "profiles.json"
+    registry.write_text(json.dumps({"version": 1, "profiles": {"revision": {
+        "profileId": "profile", "profileRevision": "revision", "provider": "openai",
+        "apiBase": "https://inference.example/v1", "apiKey": "test", "defaultModel": "custom",
+    }}}))
+    monkeypatch.setenv("BOX_AGENT_MODEL_PROFILES_FILE", str(registry))
+    profile_bodies = []
+
+    async def profile_request(self, request):
+        profile_bodies.append(json.loads(request.content))
+        return completion(request, LLMProvider.OPENAI)
+
+    monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", profile_request)
+    limits = {"contextWindow": 96000, "maxTokens": 4000}
+    builtin = {**limits, "source": "builtin", "model": "fast"}
+    profile = {**limits, "source": "profile", "model": "custom", "version": 2,
+               "profileId": "profile", "profileRevision": "revision", "routingMode": "manual"}
+    base = "https://code-test.xiaohuanxiong.com/api/web/llm/v2"
+    async with wire_agent(tmp_path, api_base=base) as (rpc, host, requests, _):
+        sid = await new(rpc, tmp_path, llmBinding=builtin, raccoonThinkingLevel="level_3")
+        assert (await prompt(rpc, sid, turnId="switch", llmBinding=profile))["_meta"]["ok"]
+        await host._start_retirement(sid, host._sessions[sid], idle=True)
+        with pytest.raises(RequestError) as exc:
+            await rpc("session/resume", {"sessionId": sid, "cwd": str(tmp_path), "mcpServers": [],
+                      "_meta": {"llmBinding": profile, "raccoonThinkingLevel": "level_3"}})
+        assert exc.value.code == -32602
+        profile_bodies.clear()
+        assert (await prompt(rpc, sid, turnId="wake"))["_meta"]["ok"]
+        assert any(body.get("stream") and body["model"] == "custom" for body in profile_bodies)
+        assert all("raccoon_thinking_level" not in body for body in profile_bodies)
+        await host._start_retirement(sid, host._sessions[sid], idle=True)
+        requests.clear()
+        assert (await prompt(rpc, sid, turnId="back", llmBinding=builtin))["_meta"]["ok"]
+        main, = [json.loads(r.content) for r in requests if json.loads(r.content).get("stream")
+                 and not r.headers.get("X-RACCOON-Call-Kind")]
+        assert main["model"] == "fast"
+        assert main["raccoon_thinking_level"] == "level_3"
+
+
+@pytest.mark.parametrize("enabled,effort", [(False, "low"), (True, "high")])
+async def test_cloud_thinking_private_gateway_utility_keeps_native_effort(tmp_path, monkeypatch, enabled, effort):
     monkeypatch.setenv("BOX_AGENT_RUNTIME_LOCATION", "cloud")
     monkeypatch.setenv("RACCOON_PRIVATE_DEPLOYMENT", "true")
     monkeypatch.setenv("RACCOON_PRIVATE_OFFICE_URL", "https://office.example")
@@ -239,11 +285,11 @@ async def test_cloud_thinking_private_gateway_utility_keeps_native_effort(tmp_pa
         binding = {"source": "builtin", "model": "gemini-2.5-flash", "contextWindow": 96000, "maxTokens": 4000}
         sid = await new(rpc, tmp_path, llmBinding=binding, raccoonThinkingLevel="level_3")
         await host._sessions[sid].session_llm.generate(
-            [Message(role="user", content="title")], thinking_enabled=False, call_kind="utility",
+            [Message(role="user", content="title")], thinking_enabled=enabled, call_kind="utility",
         )
         body = json.loads(requests[-1].content)
         assert "raccoon_thinking_level" not in body
-        assert body["reasoning_effort"] == "low"
+        assert body["reasoning_effort"] == effort
 
 
 @pytest.mark.parametrize("runtime,endpoint", [

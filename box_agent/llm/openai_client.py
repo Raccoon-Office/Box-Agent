@@ -826,6 +826,7 @@ class OpenAIClient(LLMClientBase):
                 # turn that preference into native thinking.
                 thinking_enabled=thinking_enabled and (
                     unmanaged or getattr(self, "raccoon_thinking_level", None) is None
+                    or (bool(call_kind) and getattr(self, "cloud_thinking_model", None) == self.model)
                 ),
                 reasoning_effort_when_disabled=getattr(self, "reasoning_effort_when_disabled", None),
                 reasoning_effort=getattr(self, "reasoning_effort", None),
