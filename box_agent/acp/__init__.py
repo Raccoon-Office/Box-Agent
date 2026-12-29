@@ -2720,22 +2720,20 @@ class BoxACPAgent:
             # can be a Profile even though the level belongs to a builtin pool.
             dormant = self._dormant.get(session_id)
             waking = dormant is not None and params is dormant.params
+            if waking:
+                cloud_thinking_models = dormant.cloud_thinking_models
             # The cloud host validates the level before new/resume, then selects
             # the actual task model from the same builtin pool on prompt.
             if (is_cloud_runtime() and llm_binding and llm_binding["source"] == "builtin"
                     and bound_client.provider == LLMProvider.OPENAI and not capabilities
                     and is_gateway_chat_url(f"{bound_client.api_base.rstrip('/')}/chat/completions")):
-                if waking:
-                    cloud_thinking_models = dormant.cloud_thinking_models
-                else:
+                if not waking:
                     candidates = llm_binding.get("autoRouting", {}).get("models", ())
                     cloud_thinking_models = frozenset(c["model"] for c in candidates) | {bound_client.model}
                 if bound_client.model in cloud_thinking_models:
                     provider.cloud_thinking_model = bound_client.model
-            elif (waking and dormant.cloud_thinking_models and not capabilities
-                  and llm_binding and llm_binding["source"] == "profile"):
-                cloud_thinking_models = dormant.cloud_thinking_models
-            elif normalize_raccoon_thinking(capabilities.get(getattr(bound_client, "model", None))) is None:
+            elif (not cloud_thinking_models
+                  and normalize_raccoon_thinking(capabilities.get(getattr(bound_client, "model", None))) is None):
                 raise RequestError(-32602, "Invalid params", {
                     "detail": "raccoon_thinking_level requires a hosted catalog capability",
                 })
@@ -6762,6 +6760,9 @@ class BoxACPAgent:
             max_output_tokens_cap=max_output_tokens_cap,
         )
         bound_state = self._sessions.get(session_id) if session_id else None
+        # Routing can return the session client unchanged. Keep utility defaults local.
+        if bound_state is not None and utility_llm is bound_state.session_llm:
+            utility_llm = utility_llm.for_model(utility_llm.model)
         utility_llm.set_request_context(
             session_id=bound_state.upstream_session_id if bound_state else session_id,
             turn_id=turn_id,

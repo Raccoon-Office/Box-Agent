@@ -230,7 +230,26 @@ async def test_cloud_thinking_scope_survives_idle(tmp_path, monkeypatch, selecte
             assert main.get("raccoon_thinking_level") == level
 
 
-async def test_cloud_thinking_idle_profile_then_builtin(tmp_path, monkeypatch):
+async def test_cloud_thinking_survives_session_utility(tmp_path, monkeypatch):
+    monkeypatch.setenv("BOX_AGENT_RUNTIME_LOCATION", "cloud")
+    base = "https://code-test.xiaohuanxiong.com/api/web/llm/v2"
+    async with wire_agent(tmp_path, api_base=base) as (rpc, _, requests, _):
+        binding = {"source": "builtin", "model": "fast", "contextWindow": 96000, "maxTokens": 4000}
+        sid = await new(rpc, tmp_path, llmBinding=binding, raccoonThinkingLevel="level_3")
+        for index in range(3):
+            if index == 1:
+                assert (await rpc("_llm/prompt", {"sessionId": sid, "prompt": "hello"}))["text"] == "ok"
+                assert requests[-1].headers["X-Raccoon-Call-Kind"] == "utility"
+                assert "raccoon_thinking_level" not in json.loads(requests[-1].content)
+            requests.clear()
+            assert (await prompt(rpc, sid, turnId=f"turn-{index}", llmBinding=binding))["_meta"]["ok"]
+            main, = [r for r in requests if json.loads(r.content).get("stream")]
+            assert "X-Raccoon-Call-Kind" not in main.headers
+            assert json.loads(main.content)["raccoon_thinking_level"] == "level_3"
+
+
+@pytest.mark.parametrize("catalog_model", [None, "custom", "other"])
+async def test_cloud_thinking_idle_profile_then_builtin(tmp_path, monkeypatch, catalog_model):
     from acp import RequestError
     from box_agent.schema import LLMProvider
     from tests.test_acp_org_billing import completion
@@ -240,6 +259,8 @@ async def test_cloud_thinking_idle_profile_then_builtin(tmp_path, monkeypatch):
     registry.write_text(json.dumps({"version": 1, "profiles": {"revision": {
         "profileId": "profile", "profileRevision": "revision", "provider": "openai",
         "apiBase": "https://inference.example/v1", "apiKey": "test", "defaultModel": "custom",
+        "authFile": str(tmp_path / "auth.json") if catalog_model else "",
+        "raccoonThinkingModels": {catalog_model: CAPABILITY} if catalog_model else {},
     }}}))
     monkeypatch.setenv("BOX_AGENT_MODEL_PROFILES_FILE", str(registry))
     profile_bodies = []
@@ -258,14 +279,18 @@ async def test_cloud_thinking_idle_profile_then_builtin(tmp_path, monkeypatch):
         sid = await new(rpc, tmp_path, llmBinding=builtin, raccoonThinkingLevel="level_3")
         assert (await prompt(rpc, sid, turnId="switch", llmBinding=profile))["_meta"]["ok"]
         await host._start_retirement(sid, host._sessions[sid], idle=True)
-        with pytest.raises(RequestError) as exc:
-            await rpc("session/resume", {"sessionId": sid, "cwd": str(tmp_path), "mcpServers": [],
-                      "_meta": {"llmBinding": profile, "raccoonThinkingLevel": "level_3"}})
-        assert exc.value.code == -32602
+        if catalog_model != "custom":
+            with pytest.raises(RequestError) as exc:
+                await rpc("session/resume", {"sessionId": sid, "cwd": str(tmp_path), "mcpServers": [],
+                          "_meta": {"llmBinding": profile, "raccoonThinkingLevel": "level_3"}})
+            assert exc.value.code == -32602
         profile_bodies.clear()
         assert (await prompt(rpc, sid, turnId="wake"))["_meta"]["ok"]
         assert any(body.get("stream") and body["model"] == "custom" for body in profile_bodies)
-        assert all("raccoon_thinking_level" not in body for body in profile_bodies)
+        if catalog_model == "custom":
+            assert all(body.get("raccoon_thinking_level") == "level_3" for body in profile_bodies if body.get("stream"))
+        else:
+            assert all("raccoon_thinking_level" not in body for body in profile_bodies)
         await host._start_retirement(sid, host._sessions[sid], idle=True)
         requests.clear()
         assert (await prompt(rpc, sid, turnId="back", llmBinding=builtin))["_meta"]["ok"]
