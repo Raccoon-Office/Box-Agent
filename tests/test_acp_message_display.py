@@ -113,6 +113,9 @@ def test_user_supplements_retain_completed_answers_once_across_later_tools():
         first["messageId"], second["messageId"], last["messageId"],
     ]
     assert display.final_content == "Last"
+    assert display.receipt(completed=True, duration_ms=1, include_previous=False)["finalMessageIds"] == [
+        last["messageId"],
+    ]
     assert display.receipt(completed=False, duration_ms=1)["finalMessageIds"] == []
     display.begin_run()
     fresh = display.observe(LLMOutputEvent(step=1, content="Fresh"))

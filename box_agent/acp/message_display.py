@@ -97,15 +97,16 @@ class MessageDisplay:
             elif self.last_text == event.final_content and self.last_text.strip():
                 self.final_ids = self.answer_ids.copy()
                 self.final_content = "".join(self.answer_parts)
-            if self.final_ids:
-                self.final_ids = [*self.previous_answer_ids, *self.final_ids]
         return None
 
-    def receipt(self, *, completed: bool, duration_ms: int) -> dict:
+    def receipt(self, *, completed: bool, duration_ms: int, include_previous: bool = True) -> dict:
         # Failure, cancellation, waiting and budget exhaustion must not hide the
         # partial reply. Clients only fold tagged text when final IDs are present.
+        final_ids = self.final_ids if completed else []
+        if include_previous and final_ids:
+            final_ids = [*self.previous_answer_ids, *final_ids]
         return {
             "version": 1,
-            "finalMessageIds": self.final_ids if completed else [],
+            "finalMessageIds": final_ids,
             "durationMs": max(0, duration_ms),
         }
