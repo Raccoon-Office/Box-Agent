@@ -76,8 +76,8 @@ _TODO_GUIDANCE = (
     "最终回复前核对清单与实际进度是否一致。"
 )
 _SUB_AGENT_GUIDANCE = (
-    "`sub_agent` 只在独立上下文、并行耗时或证据隔离的收益明显高于启动和合并成本时使用；"
-    "最终交付和验证由主 Agent 完成。"
+    "多项耗时的独立调查或分析，在同一响应中连续调用多个 `sub_agent`，分清各自的输入和产出。"
+    "自己还有独立工作时，委派用 `run_in_background=true`。简单操作直接做，最终交付和验证由主 Agent 完成。"
 )
 
 
@@ -300,10 +300,14 @@ def _render_background_execution(tools: Collection[str] | None) -> str:
     if not commands and not _has(tools, "sub_agent"):
         return ""
     order = f"同批的 {' 和 '.join(commands)} 默认仍按顺序执行。" if commands else ""
-    example = "例如两项互不影响的耗时检查，分别调用，第一项放后台，第二项立即开始。" if _has(tools, "bash") else ""
+    example = (
+        '多条独立耗时命令应在同一响应分别调用 `bash`，除最后一条外都显式启用后台。'
+        '例如两项检查，第一项传 `"run_in_background": true`，第二项立即开始。省略参数会阻塞下一条。'
+        if _has(tools, "bash") else ""
+    )
     return (
-        f"- {order}有独立工作时，耗时操作优先采用可观察进度的后台执行方式，"
-        f"设置 `run_in_background=true` 后先推进独立工作。{example}"
+        f"- {order}{example}有其他工作可做时，用可观察进度的后台执行方式"
+        "（`run_in_background=true`），先推进独立工作。"
         "短操作或下一步只能等结果时用前台。只剩等待时停止调用工具，任务完成后本轮自动继续，避免轮询或固定 sleep。"
     )
 

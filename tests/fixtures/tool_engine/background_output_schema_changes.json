@@ -73,7 +73,7 @@
     "bash": {
       "run_in_background": {
         "type": "boolean",
-        "description": "Return job_id immediately. Inspect with job_output or stop with job_kill.",
+        "description": "Set true on all but the last independent slow command to run them in parallel. Omitting this blocks the next call even in the same response. Returns job_id for job_output or job_kill.",
         "default": false
       },
       "service": {
