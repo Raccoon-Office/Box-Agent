@@ -67,8 +67,57 @@ async def finish_worker(loader, release):
 
 
 @pytest.mark.asyncio
+async def test_stalled_settings_probe_is_shared_and_does_not_occupy_default_executor(tmp_path, monkeypatch):
+    _, loader, _, _ = make_context(tmp_path)
+    loader.validation_timeout_seconds = 0.05
+    release = threading.Event()
+    probes = []
+
+    def blocked(path):
+        probes.append(threading.current_thread())
+        release.wait(3)
+        return None
+
+    monkeypatch.setattr(loader, "_file_signature", blocked)
+    try:
+        await loader.prepare_turn(())
+        await loader.prepare_turn(())
+        assert len(probes) == 1
+        assert probes[0].daemon
+        assert await asyncio.wait_for(asyncio.to_thread(threading.current_thread), 1) is not probes[0]
+        assert (await GetSkillTool(loader).execute("demo")).success
+    finally:
+        release.set()
+
+
+@pytest.mark.asyncio
+async def test_turn_reuses_known_skills_but_applies_settings_and_discovers_uploads(tmp_path, monkeypatch):
+    from box_agent.tools.skill_preload import prepare_skill_invocation
+
+    _, loader, _, _ = make_context(tmp_path)
+    original = loader._source_signature
+    scans = []
+
+    def scan(entry):
+        scans.append(entry.directory)
+        return original(entry)
+
+    monkeypatch.setattr(loader, "_source_signature", scan)
+    write_skill(tmp_path / "user", body="NEW_METHOD")
+    assert await prepare_skill_invocation(loader, "continue") is None
+    assert "OLD_METHOD" in (await prepare_skill_invocation(loader, "/DEMO")).content
+    assert await prepare_skill_invocation(loader, "continue", ("demo",)) is None
+    assert not scans
+    (tmp_path / "settings.json").write_text('{"disabledSkillNames":["demo"]}')
+    assert await prepare_skill_invocation(loader, "/demo") is None
+    assert not (await GetSkillTool(loader).execute("demo")).success
+    write_skill(tmp_path / "user", name="uploaded", body="UPLOADED")
+    assert "UPLOADED" in (await prepare_skill_invocation(loader, "/uploaded")).content
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("changed", [False, True])
-async def test_request_reuses_one_validation_per_source_and_skill(tmp_path, monkeypatch, changed):
+async def test_request_and_concurrent_tools_reuse_loaded_body_without_file_io(tmp_path, monkeypatch, changed):
     path, loader, runtime, engine = make_context(tmp_path)
     first = SkillReferenceContext(runtime).read("demo")
     history = [Message(role="user", content="task")]
@@ -91,17 +140,18 @@ async def test_request_reuses_one_validation_per_source_and_skill(tmp_path, monk
     monkeypatch.setattr(Path, "read_bytes", read)
     before = [message.model_dump() for message in history]
     await prepare(engine, history)
-    assert scans.count(tmp_path / "user") == 1
-    assert scans.count(tmp_path / "builtin") == 1
-    # A changed file is parsed once and re-read once for the race guard.
-    assert reads.count(path) == (2 if changed else 1)
+    reader = GetSkillTool(loader)
+    results = await asyncio.gather(*(reader.execute("demo") for _ in range(8)))
+    assert all(r.success and "OLD_METHOD" in r.content for r in results)
+    assert not scans and path not in reads
+    assert loader._validation_task is None
     assert [message.model_dump() for message in history] == before
     assert runtime._reference_validation is None
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("change", ["modified", "deleted", "disabled", "source_replaced", "dependency_broken"])
-async def test_next_request_observes_source_and_dependency_changes(tmp_path, change):
+async def test_published_catalog_replaces_cached_instructions_and_dependencies(tmp_path, change):
     path, loader, runtime, engine = make_context(tmp_path)
     first = await prepare(engine)
     if change == "modified":
@@ -116,6 +166,8 @@ async def test_next_request_observes_source_and_dependency_changes(tmp_path, cha
     else:
         write_skill(tmp_path / "user", required=["leaf"])
         write_skill(tmp_path / "user", "leaf").write_text("---\nname: [invalid\n---\n")
+    assert "OLD_METHOD" in str((await prepare(engine)).messages)
+    loader.discover_skills()
     next_request = await prepare(engine)
     assert next_request.blocked_reason is None
     if change in {"modified", "source_replaced"}:
@@ -169,6 +221,8 @@ async def test_desktop_builtin_update_keeps_the_method_already_in_the_current_tu
     assert "OLD_METHOD" in str(updated.messages)
     assert "OLD_METHOD" in old_path.read_text()
 
+    assert "OLD_METHOD" in (await GetSkillTool(loader).execute("demo")).content
+    loader.discover_skills()
     new = await GetSkillTool(loader).invoke(
         {"skill_name": "demo"}, context=ToolInvocationContext(skill_reader=reader.read),
     )
@@ -178,21 +232,21 @@ async def test_desktop_builtin_update_keeps_the_method_already_in_the_current_tu
 
 
 @pytest.mark.asyncio
-async def test_timeout_uses_verified_snapshot_only_for_preparation(tmp_path, monkeypatch):
+async def test_stalled_refresh_does_not_delay_preparation_or_get_skill(tmp_path, monkeypatch):
     path, loader, runtime, engine = make_context(tmp_path)
     await prepare(engine)
     write_skill(tmp_path / "user", body="NEW_METHOD")
     entered, release, _ = block_scan(loader, monkeypatch)
     runtime.validation_timeout_seconds = 0.02
     try:
+        refresh = await loader.avalidate_references(("demo",), allow_stale=False)
+        assert refresh.timed_out and entered.is_set()
         projected = await prepare(engine)
-        assert entered.is_set()
         assert projected.blocked_reason is None
         assert "OLD_METHOD" in str(projected.messages)
         assert "NEW_METHOD" not in str(projected.messages)
         tool_result = await GetSkillTool(loader).execute("demo")
-        assert not tool_result.success
-        assert tool_result.raw_output["code"] == "SKILL_VALIDATION_TIMEOUT"
+        assert tool_result.success and "OLD_METHOD" in tool_result.content
         assert runtime._reference_validation is None
     finally:
         await finish_worker(loader, release)
@@ -211,11 +265,13 @@ async def test_timeout_does_not_invent_or_revive_unavailable_references(tmp_path
         await prepare(engine)
         (tmp_path / "settings.json").write_text('{"disabledSkillNames":["demo"]}')
         loader.discover_skills()
+    else:
+        runtime.select(["missing"])
     entered, release, _ = block_scan(loader, monkeypatch)
     runtime.validation_timeout_seconds = 0.02
     try:
         result = await prepare(engine)
-        assert entered.is_set()
+        assert entered.is_set() == (not known_invalid)
         assert "OLD_METHOD" not in str(result.messages)
         assert not result.references
         assert result.blocked_reason is None
@@ -228,7 +284,7 @@ async def test_cancellation_keeps_worker_serialized_and_never_commits_session_fa
     _, loader, runtime, engine = make_context(tmp_path)
     await prepare(engine)
     entered, release, calls = block_scan(loader, monkeypatch)
-    task = asyncio.create_task(prepare(engine))
+    task = asyncio.create_task(loader.avalidate_references(("demo",), timeout=2))
     try:
         assert await asyncio.to_thread(entered.wait, 1)
         task.cancel()
@@ -273,7 +329,7 @@ async def test_catalog_readers_see_complete_publications_during_reload(tmp_path,
 
 
 @pytest.mark.asyncio
-async def test_paged_tool_read_rejects_old_revision_after_preparation(tmp_path):
+async def test_paged_tool_reads_published_instructions_even_with_old_revision(tmp_path):
     _, loader, _, engine = make_context(tmp_path)
     await prepare(engine)
     tool = GetSkillTool(loader)
@@ -281,8 +337,11 @@ async def test_paged_tool_read_rejects_old_revision_after_preparation(tmp_path):
     revision = first.raw_output["skill_reference"]["revision"]
     write_skill(tmp_path / "user", body="NEW_METHOD")
     stale = await tool.execute("demo", offset=2, revision=revision)
-    assert not stale.success
-    assert "changed" in stale.error
+    assert stale.success and stale.raw_output["skill_reference"]["revision"] == revision
+    loader.discover_skills()
+    current = await tool.execute("demo", offset=2, revision=revision)
+    assert current.success and current.raw_output["skill_reference"]["revision"] != revision
+    assert "NEW_METHOD" in current.content
 
 
 @pytest.mark.asyncio
@@ -296,19 +355,20 @@ async def test_change_between_parse_and_validation_is_reported(tmp_path, monkeyp
         return real_read(file)
 
     monkeypatch.setattr(loader, "read_skill_bytes", read)
-    validation = await runtime.avalidate_references(("demo",), allow_stale=False)
+    validation = await loader.avalidate_references(("demo",), allow_stale=False)
     with pytest.raises(SkillDependencyError) as error:
         validation.resolve("demo")
     assert error.value.code == "SKILL_SOURCE_CHANGED"
     monkeypatch.setattr(loader, "read_skill_bytes", real_read)
-    updated = await runtime.avalidate_references(("demo",), allow_stale=False)
+    updated = await loader.avalidate_references(("demo",), allow_stale=False)
     assert "NEW_METHOD" in updated.resolve("demo").prompt
 
 
 @pytest.mark.asyncio
 async def test_validation_metrics_contain_counts_and_timings_without_skill_body(tmp_path, caplog):
-    _, _, _, engine = make_context(tmp_path)
+    _, loader, _, engine = make_context(tmp_path)
     with caplog.at_level(logging.INFO):
+        await loader.avalidate_references(("demo",))
         await prepare(engine)
     records = [record.getMessage() for record in caplog.records if record.name.startswith("box_agent")]
     assert any("source_scan_calls" in record and "file_read_calls" in record for record in records)
@@ -318,7 +378,7 @@ async def test_validation_metrics_contain_counts_and_timings_without_skill_body(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("reader_kind", ["context", "runtime"])
-async def test_compatible_reader_never_bypasses_timeout_or_runs_source_io_on_loop(tmp_path, monkeypatch, reader_kind):
+async def test_compatible_reader_reuses_known_method_and_bounds_unknown_lookup(tmp_path, monkeypatch, reader_kind):
     _, loader, runtime, _ = make_context(tmp_path)
     reader = SkillReferenceContext(runtime).read if reader_kind == "context" else runtime.read
     original = loader.read_skill_bytes
@@ -332,9 +392,11 @@ async def test_compatible_reader_never_bypasses_timeout_or_runs_source_io_on_loo
     result = await tool.invoke({"skill_name": "demo"}, context=ToolInvocationContext(skill_reader=reader))
     assert result.success
     entered, release, _ = block_scan(loader, monkeypatch)
-    before = runtime.log_records()
     try:
-        result = await tool.invoke({"skill_name": "demo"}, context=ToolInvocationContext(skill_reader=reader))
+        again = await tool.invoke({"skill_name": "demo"}, context=ToolInvocationContext(skill_reader=reader))
+        assert again.success and not entered.is_set()
+        before = runtime.log_records()
+        result = await tool.invoke({"skill_name": "missing"}, context=ToolInvocationContext(skill_reader=reader))
         assert entered.is_set()
         assert not result.success
         assert result.raw_output["code"] == "SKILL_VALIDATION_TIMEOUT"
@@ -344,7 +406,7 @@ async def test_compatible_reader_never_bypasses_timeout_or_runs_source_io_on_loo
 
 
 @pytest.mark.asyncio
-async def test_paged_read_does_not_join_a_snapshot_sampled_before_the_call(tmp_path, monkeypatch):
+async def test_paged_read_does_not_wait_for_inflight_refresh(tmp_path, monkeypatch):
     path, loader, _, _ = make_context(tmp_path)
     write_skill(tmp_path / "user", "slow")
     loader.discover_skills()
@@ -365,12 +427,8 @@ async def test_paged_read_does_not_join_a_snapshot_sampled_before_the_call(tmp_p
     try:
         assert await asyncio.to_thread(entered.wait, 1)
         write_skill(path.parent.parent, body="NEW_METHOD")
-        pending_page = asyncio.create_task(tool.execute("demo", offset=1, revision=revision))
-        await asyncio.sleep(0)
-        release.set()
-        result = await asyncio.wait_for(pending_page, 2)
-        assert not result.success
-        assert "changed" in result.error
+        result = await asyncio.wait_for(tool.execute("demo", offset=1, revision=revision), 1)
+        assert result.success and "OLD_METHOD" in result.content and not previous.done()
     finally:
         release.set()
         await previous
@@ -437,7 +495,9 @@ async def test_sub_agent_skill_validation_timeout_keeps_event_loop_responsive(tm
     from box_agent.tools.skill_tool import GetSkillTool
     tool = SubAgentTool(llm=AsyncMock(), parent_tools={"get_skill": GetSkillTool(loader)})
     entered, release, _ = block_scan(loader, monkeypatch)
-    pending = asyncio.create_task(tool._resolve_child_tools()["get_skill"].execute("demo"))
+    reader = tool._resolve_child_tools()["get_skill"]
+    assert (await reader.execute("demo")).success and not entered.is_set()
+    pending = asyncio.create_task(reader.execute("missing"))
     try:
         assert await asyncio.to_thread(entered.wait, 1)
         await asyncio.wait_for(asyncio.sleep(0), 0.1)
@@ -494,7 +554,7 @@ async def test_async_tool_preserves_explicit_caller_references(tmp_path, reader_
 
 
 @pytest.mark.asyncio
-async def test_settings_change_during_discovery_is_detected_by_next_request(tmp_path, monkeypatch):
+async def test_settings_change_during_discovery_is_detected_by_next_refresh(tmp_path, monkeypatch):
     import box_agent.tools.skill_loader as loader_module
 
     _, loader, _, engine = make_context(tmp_path)
@@ -513,6 +573,7 @@ async def test_settings_change_during_discovery_is_detected_by_next_request(tmp_
     monkeypatch.setattr(loader_module, "_read_disabled_skill_names", read_settings)
     await asyncio.to_thread(loader.discover_skills)
     assert loader.get_skill("demo") is not None
+    assert await asyncio.to_thread(loader.maybe_reload)
     request = await prepare(engine)
     assert "OLD_METHOD" not in str(request.messages)
     assert not request.references
@@ -550,6 +611,7 @@ async def test_caller_reader_refreshes_required_dependency_scope_before_returnin
     runtime.register_reference("demo", "CALLER_METHOD", persist=False)
     write_skill(tmp_path / "user", "leaf")
     write_skill(tmp_path / "user", required=["leaf"])
+    loader.discover_skills()
     tool = GetSkillTool(loader, allowed_skill_names=frozenset({"demo"}))
     result = await tool.invoke({"skill_name": "demo"},
                                context=ToolInvocationContext(skill_reader=SkillReferenceContext(runtime).read))
@@ -628,11 +690,13 @@ async def test_market_installation_change_revalidates_dependency_only_constraint
         marker.unlink()
     else:
         marker.write_text(json.dumps({"source": "hub", "skillId": "other-market-id"}))
+    assert loader.maybe_reload()
     rejected = await tool.execute("member-root")
     assert not rejected.success
     assert rejected.raw_output["code"] == "SKILL_DEPENDENCY_IDENTITY_MISMATCH"
     assert (await tool.execute("market-method")).success
     marker.write_text(json.dumps({"source": "hub", "skillId": "B"}))
+    assert loader.maybe_reload()
     assert (await tool.execute("member-root")).success
 
 

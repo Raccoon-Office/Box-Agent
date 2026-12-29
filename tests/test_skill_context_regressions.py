@@ -80,6 +80,7 @@ def test_transitive_required_invalidation_retires_previously_read_parent(tmp_pat
     else:
         leaf.write_text("---\nname: [invalid\n---\nBROKEN_LEAF\n", encoding="utf-8")
 
+    context.runtime.loader.discover_skills()
     projection = context.prepare_request(messages, budget_chars=50000)
 
     assert "parent" not in context.runtime.active_names
@@ -273,6 +274,7 @@ def test_selected_same_source_update_and_disable_use_current_status(tmp_path):
     old_revision = first.references[0]["revision"]
     path.write_text(path.read_text(encoding="utf-8") + "UPDATED_METHOD\n", encoding="utf-8")
 
+    context.runtime.loader.discover_skills()
     updated = context.prepare_request(messages, budget_chars=50000)
 
     assert "UPDATED_METHOD" in added_text(updated)
@@ -280,6 +282,7 @@ def test_selected_same_source_update_and_disable_use_current_status(tmp_path):
     assert any("demo" in diagnostic and "changed" in diagnostic for diagnostic in updated.diagnostics)
     assert context.runtime.log_records()[0]["sha256"] == updated.references[0]["revision"]
     settings.write_text('{"disabledSkillNames":["demo"]}', encoding="utf-8")
+    context.runtime.loader.discover_skills()
     disabled = context.prepare_request(messages, budget_chars=50000)
     assert not disabled.references
     assert "UPDATED_METHOD" not in added_text(disabled)

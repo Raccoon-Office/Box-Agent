@@ -447,7 +447,7 @@ async def test_expert_skill_survives_discovery_and_refresh(
 
 
 @pytest.mark.asyncio
-async def test_cloud_expert_preflight_uses_catalog_then_reads_current_body(host, tmp_path, monkeypatch):
+async def test_cloud_expert_reuses_catalog_until_refresh(host, tmp_path, monkeypatch):
     monkeypatch.setenv("BOX_AGENT_RUNTIME_LOCATION", "cloud")
     builtin = tmp_path / "builtin"
     path = write_skill(builtin, "review") / "SKILL.md"
@@ -457,6 +457,10 @@ async def test_cloud_expert_preflight_uses_catalog_then_reads_current_body(host,
     path.write_text(path.read_text() + "UPDATED_BODY")
     selected = expert(skillBindings=[{"slug": "review", "source": "BUILTIN"}])
     session = await host.new_session(cwd=str(tmp_path / "workspace"), expert=selected)
+    state = host._sessions[session.sessionId]
+    first = await state.agent.tools["get_skill"].execute("review")
+    assert first.success and "UPDATED_BODY" not in first.content
+    await state.skill_loader.areload()
     read = await host._sessions[session.sessionId].agent.tools["get_skill"].execute("review")
     assert read.success and "UPDATED_BODY" in read.content
 

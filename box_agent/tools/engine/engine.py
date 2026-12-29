@@ -132,7 +132,6 @@ class DefaultToolEngine:
         self._excluded_tools: frozenset[str] = frozenset()
         self._active_calls: AsyncIterator | None = None
         self._batch_token: object | None = None
-        self._pause_skill_read = False
         self._job_registry: BackgroundJobRegistry | None = None
 
     def prepare_tools(
@@ -143,7 +142,7 @@ class DefaultToolEngine:
         """Prepare the model's definitions without copying tool instances."""
         if self._tool_exposure is not None and getattr(self._tool_exposure, "stable_prefix", False):
             self._tool_exposure._live_candidates = lambda tools=self._tools: tools
-        prepared = prepare_tools(
+        return prepare_tools(
             self._tools.values(), excluded=self._excluded_tools,
             tool_exposure=self._tool_exposure,
             is_tool_visible=(
@@ -151,18 +150,6 @@ class DefaultToolEngine:
                 if is_tool_visible is not None
                 else None
             ),
-        )
-
-        # A request can be prepared twice. Filter only this request, including
-        # aliases, without mutating the cached definitions or the next request.
-        if (not self._pause_skill_read or len(prepared.definitions) < 2
-                or not isinstance(prepared.targets.get("get_skill"), GetSkillTool)):
-            return prepared
-        return replace(
-            prepared,
-            definitions=tuple(t for t in prepared.definitions if t.name != "get_skill"),
-            targets={k: v for k, v in prepared.targets.items() if k != "get_skill"},
-            call_names={k: v for k, v in prepared.call_names.items() if v != "get_skill"},
         )
 
     async def aconfigure_run(self, context: ToolRunContext, options: ToolExecutionOptions) -> None:
@@ -189,7 +176,6 @@ class DefaultToolEngine:
         if parent is not None and parent.hook_dispatch is not None:
             context = replace(context, hook_dispatch=parent.hook_dispatch, hook_context=parent.hook_context)
         self._context, self._options = context, options
-        self._pause_skill_read = False
         self._deletion_denials = DeletionDenials(context.workspace_dir) if context.workspace_dir else None
         self._ancestor_budgets = current_budgets()
         self._delegated_budget = (
@@ -283,13 +269,6 @@ class DefaultToolEngine:
         """Return original one-shot budget notices at the next request boundary."""
         budget, options = self._budget, self._options
         guidance = []
-        self._pause_skill_read = budget.take_skill_pause(self._context.messages, self._context.workspace_dir)
-        if self._pause_skill_read:
-            guidance.append(
-                "Repeated Skill requests made no progress. Use the last result or continue other "
-                "work this step. For missing pages use next_offset and the returned revision. "
-                "For a new read send only skill_name."
-            )
         for name, limit in options.tool_call_limits.items():
             if budget.tool_call_counts.get(name, 0) >= limit and name not in budget.tool_budget_wrapup_injected:
                 budget.tool_budget_wrapup_injected.add(name)
@@ -1335,7 +1314,6 @@ class DefaultToolEngine:
             self._budget.pending_deliverable_guidance.extend(await asyncio.to_thread(
                 self._budget.publication_drafts.flush, context.workspace_dir,
             ))
-        self._budget.observe_skill_step(unique)
         if summary.repair_guidance:
             self._placeholder_repairs += 1
         summary.search_guidance = self._search.guidance(search, self._budget.tool_call_counts.get("web_search", 0))

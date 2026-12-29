@@ -176,9 +176,24 @@ def test_final_request_checks_extra_material_even_without_selected_skills():
     assert request.blocked_reason
 
 
+def test_explicit_read_can_use_remaining_input_beyond_automatic_injection_budget(runtime):
+    path = runtime.loader.get_skill("demo").skill_path
+    path.write_text(path.read_text() + "method line\n" * 9000 + "LAST_RULE\n")
+    runtime.loader.discover_skills()
+    engine = DefaultContextEngine()
+    engine.configure_run(skill_engine=runtime)
+    tool = GetSkillTool(runtime.loader)
+    history = [Message(role="user", content="task")]
+    engine.prepare_request(history, prepared_tools=prepare_tools([tool]), token_limit=200000)
+    result = engine.tool_reader("demo")
+    assert result.success and "LAST_RULE" in result.content
+    assert result.raw_output["skill_reference"]["complete"]
+
+
 def test_consecutive_skill_pages_charge_schemas_images_overlays_and_pending_envelopes(runtime):
     runtime.loader.get_skill("demo").skill_path.write_text(
         "---\nname: demo\ndescription: example\n---\n" + ('"\\方法 ' * 10 + '\n') * 3000)
+    runtime.loader.discover_skills()
     tool = GetSkillTool(runtime.loader)
     engine = DefaultContextEngine()
     engine.configure_run(skill_engine=runtime)
@@ -475,6 +490,7 @@ async def test_loop_compaction_counts_only_the_final_offered_schemas(monkeypatch
 @pytest.mark.asyncio
 async def test_loop_unrecoverable_selection_compacts_at_most_once_and_never_delivers(runtime):
     runtime.loader.get_skill("demo").skill_path.write_text("---\nname: demo\ndescription: example\n---\n" + "oversized method\n" * 30000)
+    runtime.loader.discover_skills()
     runtime.select(["demo"])
     provider = Provider()
     hook = StepHook()

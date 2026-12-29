@@ -33,6 +33,8 @@ async def test_connector_name_reads_current_revision_when_a_regular_skill_shares
     receipt.write_text(json.dumps({"connectorId": "tencent-meeting", "entries": [
         {"scope": "connector", "directory": folder, "revision": revision}
     ]}))
+    assert "PACKAGE_V1" in (await reader.invoke({"skill_name": package})).content
+    await loader.areload()
     assert "PACKAGE_V2" in (await reader.invoke({"skill_name": package})).content
     assert "PERSONAL" in (await reader.invoke({"skill_name": personal})).content
     denied = GetSkillTool(loader, blocked_skill_names={"meeting-guide"})

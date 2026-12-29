@@ -659,6 +659,7 @@ async def test_expert_skill_rejects_external_symlink_without_blocking_other_skil
         )
     tool = GetSkillTool(loader)
     assert (await tool.execute("healthy")).success
+    await loader.areload()
     broken = await tool.execute("shared")
     assert not broken.success
     assert broken.raw_output["code"] == "SKILL_BROKEN"
@@ -700,6 +701,7 @@ async def test_expert_symlink_change_with_identical_stat_is_detected_and_keeps_i
         path.symlink_to(target)
     except OSError as exc:
         pytest.skip(f"Symlink creation is unavailable: {exc}")
+    await scoped.areload()
     result = await GetSkillTool(scoped).execute("actual-name")
     if outside_root:
         assert not result.success
@@ -767,6 +769,7 @@ async def test_bound_expert_overrides_protected_builtin_without_silent_fallback(
             package_file.parent.rmdir()
     else:
         package_file.write_text("invalid skill")
+    await scoped.areload()
     result = await tool.execute("pptx")
     assert not result.success
     assert scoped.get_skill("pptx").broken
@@ -937,6 +940,7 @@ async def test_lab_package_binding_selects_exact_key_and_team_inherits_snapshot(
     result = await state.agent.tools["get_skill"].execute("pptx")
     assert result.success and "selected content" in result.content
     (package / "selected/SKILL.md").unlink()
+    await state.skill_loader.areload()
     result = await state.agent.tools["get_skill"].execute("pptx")
     assert not result.success
     assert state.skill_loader.get_skill("pptx").broken

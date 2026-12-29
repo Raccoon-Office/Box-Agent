@@ -83,6 +83,7 @@ def test_guide_can_be_reused_only_while_visible(loader):
 async def test_restricted_guide_does_not_block_other_skill_reads(loader, tmp_path, restriction):
     if restriction == "disabled":
         (tmp_path / "settings.json").write_text('{"disabledSkillNames":["visual-design"]}')
+    await loader.prepare_turn(())
     blocked = {"visual-design"} if restriction == "blocked" else set()
     tool = GetSkillTool(loader, blocked_skill_names=blocked)
     denied = await tool.execute(skill_name="visual-design")

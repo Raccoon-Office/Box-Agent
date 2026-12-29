@@ -77,13 +77,19 @@ def test_long_body_is_complete_when_budget_allows_and_page_advances_when_not(tmp
     assert "budget" in exhausted.error.lower()
 
 
-def test_revision_change_rejects_stale_page(tmp_path):
+def test_revision_change_keeps_the_loaded_page(tmp_path):
     context, path = make_context(tmp_path)
     context.prepare_request([], budget_chars=50000)
     old = context.read("demo").raw_output["skill_reference"]["revision"]
     path.write_text(path.read_text() + "CHANGED_VERSION\n")
     result = context.read("demo", offset=1, revision=old)
-    assert not result.success and "changed" in result.error.lower()
+    assert result.success and "CHANGED_VERSION" not in result.content
+    assert result.raw_output["skill_reference"]["revision"] == old
+    context.runtime.loader.discover_skills()
+    restarted = context.read("demo", offset=999, revision=old)
+    assert restarted.success and restarted.raw_output["skill_reference"]["offset"] == 0
+    assert "CHANGED_VERSION" in restarted.content
+    assert not context.read("demo", offset=999).success
 
 
 def test_missing_required_returns_diagnostic_without_parent_body(tmp_path):

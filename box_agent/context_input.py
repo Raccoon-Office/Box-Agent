@@ -455,8 +455,7 @@ class DefaultContextEngine:
             if not isinstance(target, GetSkillTool) or self.prepared_tools.validate_call(name) is not None:
                 continue
             validation = getattr(self.references.runtime, "_reference_validation", None) if self.references else None
-            if all(target.check_access(skill_name, catalog=validation.catalog if validation else None,
-                                       refresh=validation is None) is None for skill_name in names):
+            if all(target.check_access(skill_name, catalog=validation.catalog if validation else None) is None for skill_name in names):
                 return True
         return False
 
@@ -484,7 +483,7 @@ class DefaultContextEngine:
         available = skill_reference_budget_chars(
             context_messages, definitions,
             self._token_limit - self._transient_reserve_tokens, self._output_tokens, llm=self.llm,
-            calibration=self.token_calibration,
+            calibration=self.token_calibration, explicit_read=True,
         )
         return self.references.read(name, **arguments, budget_chars=max(
             0, available - self._request_reference_tokens * 4,

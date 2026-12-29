@@ -548,17 +548,19 @@ class SkillReferenceContext:
         delivery = _delivery or self.runtime.record_delivery
         _cost = _cost or self._reference_cost
         if budget_chars is not None:
-            self._remaining = min(self._remaining, max(0, budget_chars))
+            # The caller has already subtracted committed tool results and reserved input.
+            self._remaining = max(0, budget_chars)
         name = name.strip()
         try:
             skill = self.runtime.resolve_reference(name)
         except SkillDependencyError as exc:
             return ToolResult(success=False, error=str(exc), raw_output={"code": exc.code, **exc.details})
         prompt = skill.to_prompt()
-        current_revision = sha256(prompt.encode()).hexdigest()
-        if revision is not None and revision != current_revision:
-            return ToolResult(success=False, error=f"Skill '{name}' changed; restart at offset=0 with revision={current_revision}.")
+        current_revision = skill.revision
         lines = prompt.splitlines(keepends=True)
+        if revision and revision != current_revision and type(offset) is int and offset >= len(lines):
+            # A page from an older, longer document no longer exists. Return the new start.
+            offset = 0
         if (isinstance(offset, bool) or not isinstance(offset, int) or not 0 <= offset < len(lines)
                 or (limit is not None and (isinstance(limit, bool) or not isinstance(limit, int) or limit < 1))):
             return ToolResult(success=False, error="Invalid Skill offset/limit; use a valid zero-based line offset and positive limit.")
@@ -590,12 +592,6 @@ class SkillReferenceContext:
                 excess -= self._reference_cost(lines[end])
         if end <= offset:
             metadata.update(end_offset=offset + 1, has_more=offset + 1 < len(lines), next_offset=offset + 1)
-            if budget_chars is not None and _cost(render_reference(metadata, lines[offset])) <= budget_chars:
-                # The context has room; other reads in this response used the shared allowance.
-                return ToolResult(success=False, error=(
-                    f"Other Skill reads in this response used the shared read budget. Skill '{name}' was not read; "
-                    f"call get_skill for it again with offset={offset} in the next response."),
-                    raw_output={"code": "SKILL_CONTEXT_BUDGET", "name": name, "revision": current_revision})
             return ToolResult(success=False, error="Skill reference budget cannot fit the next complete line. Compact context or allocate a larger budget; do not retry the same page unchanged.",
                               raw_output={"code": "SKILL_CONTEXT_BUDGET", "name": name, "revision": current_revision})
         if not allow_partial and end < len(lines):
@@ -726,7 +722,7 @@ class SkillReferenceContext:
                 if len(covered) == len(lines):
                     retained_skills.add(name)
                     continue
-            if (sha256(skill.to_prompt().encode()).hexdigest() != previous.revision
+            if (skill.revision != previous.revision
                     or previous.source != skill.source or previous.path != str(skill.skill_path or "")):
                 diagnostics.append(f"Skill '{name}' changed. Read its current revision before using it; previous text is historical.")
             elif (name not in self.runtime.selected_names and name not in self.runtime.restoring_names

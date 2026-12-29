@@ -300,6 +300,7 @@ async def test_optional_identity_cannot_replace_required_identity_after_catalog_
     original_body = path.read_text()
     marker.write_text(json.dumps({"source": "hub", "skillId": "other-id"}))
     path.write_text(original_body.replace("MARKET_BODY", "WRONG_OPTIONAL_BODY"))
+    await state.skill_loader.areload()
     read = await _read_session_skill(state, "market-method")
     assert not read.success and "WRONG_OPTIONAL_BODY" not in (read.content or "")
     state.agent.skill_runtime.select(["market-method"])
@@ -379,6 +380,7 @@ async def test_market_identity_change_blocks_restore_selection_and_recovers_afte
     marker.write_text(json.dumps({"source": "hub", "skillId": "market-id"}))
     assert (await _read_session_skill(state, "market-method")).success
     marker.unlink()
+    await state.skill_loader.areload()
     assert not (await _read_session_skill(state, "market-method")).success
     marker.write_text(json.dumps({"source": "hub", "skillId": "market-id"}))
     assert (await _read_session_skill(state, "market-method")).success
@@ -495,6 +497,7 @@ async def test_market_dependency_added_after_start_is_rechecked_and_recovers_aft
     assert (await reader.execute("member-root")).success
 
     path.write_text(dependent_body)
+    await state.skill_loader.areload()
     read = await _read_session_skill(state, "member-root")
     result = await reader.execute("member-root")
     assert not read.success and "identity" in str(read.error)

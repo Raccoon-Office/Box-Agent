@@ -53,12 +53,11 @@ def test_summary_reserves_headroom():
     assert "4096" not in _summary_request(1024)
 
 
-def test_recovery_reports_only_missing_method_and_exact_range(tmp_path):
-    runtime, _, _, gate = compacted(tmp_path)
-    issue = gate._issue()
-    record = next(item for item in runtime.read_facts if item.name == "analysis")
-    assert "analysis: offset=0, limit=" in issue.message
-    assert record.revision in issue.message and "slides:" not in issue.message
+def test_missing_method_keeps_a_locator_and_visible_method_is_reused(tmp_path):
+    _, references, history = compacted(tmp_path)
+    assert "### Skill: analysis" in str(history) and "Use get_skill" in str(history)
+    assert references.read("slides").raw_output["skill_reference"]["reused"]
+    assert "ANALYSIS_BODY" in references.read("analysis").content
 
 
 def test_argument_feedback_omits_actual_content():
