@@ -533,6 +533,99 @@ async def test_prompt_switches_model_and_level_together_without_catalog(tmp_path
         assert not hasattr(base._client, "raccoon_thinking_level")
 
 
+def _cloud_auto_binding(model, candidates=("fast", "advanced"), window=1000000):
+    return _builtin_binding(model, window, maxTokens=40000, autoRouting={"models": [
+        {"model": name, "tags": ["auto", "chat" if name == "fast" else "vision"],
+         "abilityLevel": 3, "contextWindow": window, "maxTokens": 40000}
+        for name in candidates
+    ]})
+
+
+@pytest.mark.parametrize("level", ["level_3", "off"])
+async def test_cloud_auto_level_follows_prompt_candidate_without_catalog(tmp_path, level):
+    async with wire_agent(tmp_path) as (rpc, _, requests, _):
+        fast = _cloud_auto_binding("fast")
+        advanced = _cloud_auto_binding("advanced")
+        sid = await new(rpc, tmp_path, llmBinding=fast, raccoonThinkingLevel=level)
+        for i, binding in enumerate((fast, advanced, fast)):
+            assert (await prompt(rpc, sid, turnId=f"auto-{i}", llmBinding=binding))["_meta"]["ok"]
+        assert [(b["model"], b.get("raccoon_thinking_level")) for b in _stream_bodies(requests)] == [
+            ("fast", level), ("advanced", level), ("fast", level),
+        ]
+
+        # Cloud resets the preference through resume before a manual selection.
+        await _restore(rpc, tmp_path, sid)
+        requests.clear()
+        assert (await prompt(rpc, sid, turnId="manual", llmBinding=_builtin_binding("advanced")))["_meta"]["ok"]
+        assert "raccoon_thinking_level" not in _stream_body(requests)
+
+
+async def test_cloud_auto_resume_level_applies_to_first_routed_prompt(tmp_path):
+    async with wire_agent(tmp_path) as (rpc, host, requests, _):
+        sid = await new(rpc, tmp_path, llmBinding=_builtin_binding("manual"), raccoonThinkingLevel="level_3")
+        # Resume picks the default candidate before the host can route the task.
+        await _restore(rpc, tmp_path, sid, llmBinding=_cloud_auto_binding("fast", window=180000),
+                       raccoonThinkingLevel="off")
+        assert host._sessions[sid].pending_model is not None
+        assert (await prompt(rpc, sid, turnId="first",
+                             llmBinding=_cloud_auto_binding("advanced", window=180000)))["_meta"]["ok"]
+        assert _stream_body(requests).get("raccoon_thinking_level") == "off"
+
+
+@pytest.mark.parametrize("with_catalog", [False, True])
+async def test_cloud_auto_rejected_candidate_preserves_resume_choice_on_retry(tmp_path, monkeypatch, with_catalog):
+    async with wire_agent(tmp_path) as (rpc, host, requests, _):
+        if with_catalog:
+            host._llm._client.raccoon_thinking_models = dict.fromkeys(("manual", "fast", "advanced"), CAPABILITY)
+        active = _builtin_binding("manual")
+        fast = _cloud_auto_binding("fast", window=180000)
+        advanced = _cloud_auto_binding("advanced", window=180000)
+        sid = await new(rpc, tmp_path, llmBinding=active, raccoonThinkingLevel="level_3")
+        await _restore(rpc, tmp_path, sid, llmBinding=fast, raccoonThinkingLevel="off")
+        state = host._sessions[sid]
+        assert state.pending_llm_binding == fast
+
+        with monkeypatch.context() as patch:
+            patch.setattr(DefaultContextEngine, "apreview_request", _blocked_preflight)
+            failed = await prompt(rpc, sid, turnId="switch", llmBinding=advanced)
+        assert failed["_meta"]["errorCode"] == "MODEL_SWITCH_CONTEXT_PREPARATION_FAILED"
+        assert not _stream_bodies(requests)
+        assert state.llm_binding == active and state.raccoon_thinking_level == "level_3"
+        assert state.pending_llm_binding == fast
+
+        # Cloud retries with just the routed binding, without repeating the level.
+        assert (await prompt(rpc, sid, turnId="retry", llmBinding=fast))["_meta"]["ok"]
+        body = _stream_body(requests)
+        assert (body["model"], body.get("raccoon_thinking_level")) == ("fast", "off")
+        assert state.pending_model is None
+
+
+@pytest.mark.parametrize("target", [
+    _builtin_binding("advanced"),
+    _cloud_auto_binding("other"),
+    _cloud_auto_binding("advanced", ("fast", "advanced", "other")),
+])
+async def test_cloud_auto_level_does_not_authorize_unrelated_model(tmp_path, target):
+    async with wire_agent(tmp_path) as (rpc, _, requests, _):
+        sid = await new(rpc, tmp_path, llmBinding=_cloud_auto_binding("fast"), raccoonThinkingLevel="level_3")
+        assert (await prompt(rpc, sid, turnId="change", llmBinding=target))["_meta"]["ok"]
+        assert "raccoon_thinking_level" not in _stream_body(requests)
+
+
+@pytest.mark.parametrize("changed_gateway,expected", [(True, None), (False, "level_1")])
+async def test_cloud_auto_level_respects_gateway_and_known_capability(tmp_path, changed_gateway, expected):
+    async with wire_agent(tmp_path) as (rpc, host, requests, _):
+        sid = await new(rpc, tmp_path, llmBinding=_cloud_auto_binding("fast"), raccoonThinkingLevel="off")
+        if changed_gateway:
+            host._llm.api_base = "https://other.xiaohuanxiong.com/v1"
+        else:
+            host._llm._client.raccoon_thinking_models = {
+                "advanced": {**CAPABILITY, "can_disable": False, "default_level": "level_1"},
+            }
+        assert (await prompt(rpc, sid, turnId="change", llmBinding=_cloud_auto_binding("advanced")))["_meta"]["ok"]
+        assert _stream_body(requests).get("raccoon_thinking_level") == expected
+
+
 async def test_missing_catalog_new_and_resume_use_explicit_hosted_level(tmp_path):
     async with wire_client(model="opaque") as (base, calls), protocol(tmp_path, base) as (request, state_for):
         base._client.raccoon_thinking_models = {}

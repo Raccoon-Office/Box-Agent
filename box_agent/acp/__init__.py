@@ -1249,6 +1249,23 @@ def _binding_model_key(binding: dict[str, Any]) -> tuple[str, ...]:
     return binding["source"], binding.get("profileId", ""), binding.get("profileRevision", ""), binding["model"]
 
 
+def _same_cloud_auto_choice(
+    previous: SessionState | _PendingModel, binding: dict[str, Any] | None,
+    target: tuple[LLMProvider, str, str] | None,
+) -> bool:
+    """Cloud binds the level before task routing picks a concrete builtin model."""
+    origin = previous.hosted_level_target
+    active = previous.llm_binding
+    if not origin or not target or origin[:2] != target[:2] or not active or not binding:
+        return False
+    if active["source"] != "builtin" or binding["source"] != "builtin" or active["model"] != origin[2]:
+        return False
+    pool = {item["model"] for item in active.get("autoRouting", {}).get("models", ())}
+    return origin[2] in pool and target[2] in pool and pool == {
+        item["model"] for item in binding.get("autoRouting", {}).get("models", ())
+    }
+
+
 def _prompt_preferences(
     preferences: SessionState | _DormantSession | _PendingModel, meta: dict[str, Any],
     target: tuple[LLMProvider, str, str] | None, utility: bool,
@@ -5514,8 +5531,9 @@ class BoxACPAgent:
             requested_target = prepared_model.hosted_target
             pending = state.pending_model
             if pending and not pending.matches_model(requested_llm_binding):
-                pending = None
-            if pending is not None:
+                if not _same_cloud_auto_choice(pending, requested_llm_binding, requested_target):
+                    pending = None
+            elif pending is not None:
                 active = state.llm_binding or {"source": "builtin", "model": state.session_llm.base_client.model}
                 # Budget and routing edits keep the pending choice, unless the host
                 # reselects the active model with its original effective limits.
@@ -5528,6 +5546,10 @@ class BoxACPAgent:
             effort, level, next_hosted_target, target_thinking = _prompt_preferences(
                 pending or state, prompt_meta, requested_target, state.utility_session,
             )
+            if level is not None and next_hosted_target != requested_target and _same_cloud_auto_choice(
+                pending or state, requested_llm_binding, requested_target,
+            ):
+                next_hosted_target = requested_target
             explicit_hosted = (
                 level is not None and requested_target is not None and next_hosted_target == requested_target
             )
@@ -5767,7 +5789,11 @@ class BoxACPAgent:
             )
 
             def reject_model_switch() -> None:
-                if pending is not None and state.pending_model is pending:
+                if (
+                    pending is not None
+                    and state.pending_model is pending
+                    and pending.matches_model(requested_llm_binding)
+                ):
                     state.pending_model = None
 
             # Keep the accepted choice available to cancellation snapshots until preflight decides.

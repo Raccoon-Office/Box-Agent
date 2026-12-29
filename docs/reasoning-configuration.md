@@ -57,8 +57,10 @@ through `level_5`). Native controls are filtered on managed and unknown gateway 
 - **Missing or invalid capability.** Only the main request can forward a level
   explicitly selected for this hosted provider, endpoint and model. Budget,
   routing pool and same-route revision changes preserve that selection.
-  Inherited levels from another model, child requests and auxiliary calls
-  cannot activate this fallback, even when sharing a client.
+  For cloud automatic selection, a level bound at session creation or resume
+  follows the selected builtin model within the same gateway and unchanged
+  set of candidates. Both models must belong to that set. Manual switches to
+  another model, child requests and auxiliary calls cannot use this fallback.
 
 A valid managed entry may omit `managed` for compatibility. A non-boolean value
 is invalid. Valid profile capabilities apply until refreshed. Profile credentials,
