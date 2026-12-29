@@ -498,6 +498,77 @@ async def test_no_progress_hint_without_a_matching_output_check(tmp_path, file_t
     assert not reminders
 
 
+@pytest.mark.parametrize("first,second", [("a.md", "b.md"), ("b.md", "a.md")])
+async def test_rewriting_one_file_preserves_other_checks_in_either_order(tmp_path, file_tools, first, second):
+    batch = tool_response("read_file", "r1", path=first)
+    batch.tool_calls.extend(tool_response("read_file", "r2", path=second).tool_calls)
+    batch.tool_calls.extend(tool_response("write_file", "w3", path="b.md", content="new").tool_calls)
+    _, _, reminders = await run_with_todos(tmp_path, [
+        todo_call("create", PLAN),
+        tool_response("write_file", "w1", path="a.md", content="a"),
+        tool_response("write_file", "w2", path="b.md", content="b"),
+        batch, LLMResponse(content="Checking.", finish_reason="stop"),
+    ], extra_tools=file_tools)
+    assert len(reminders) == 1
+
+
+@pytest.mark.parametrize("path", ["a.md", "sub/b.md"])
+async def test_readback_of_either_patched_file_prompts_for_progress(tmp_path, file_tools, path):
+    from box_agent.tools.file.apply_patch_tool import ApplyPatchTool
+
+    (tmp_path / "sub").mkdir()
+    for name in ("a.md", "sub/b.md"):
+        (tmp_path / name).write_text("old\n")
+    patch = ("*** Begin Patch\n*** Update File: a.md\n@@\n-old\n+first\n"
+             "*** Update File: sub/b.md\n@@\n-old\n+second\n*** End Patch")
+    _, _, reminders = await run_with_todos(tmp_path, [
+        todo_call("create", PLAN), tool_response("apply_patch", "p", patch=patch),
+        tool_response("read_file", "r", path=path), LLMResponse(content="Checking.", finish_reason="stop"),
+    ], extra_tools=[*file_tools, ApplyPatchTool(str(tmp_path))])
+    assert len(reminders) == 1
+
+
+@pytest.mark.parametrize("matches", [True, False])
+async def test_only_a_committed_patch_invalidates_a_readback(tmp_path, file_tools, matches):
+    from box_agent.tools.file.apply_patch_tool import ApplyPatchTool
+
+    original = "draft" if matches else "missing"
+    patch = f"*** Begin Patch\n*** Update File: draft.md\n@@\n-{original}\n+edited\n*** End Patch"
+    batch = tool_response("read_file", "r", path="draft.md")
+    batch.tool_calls.extend(tool_response("apply_patch", "p", patch=patch).tool_calls)
+    _, _, reminders = await run_with_todos(tmp_path, [
+        todo_call("create", PLAN), tool_response("write_file", "w", path="draft.md", content="draft\n"),
+        batch, LLMResponse(content="Checking.", finish_reason="stop"),
+    ], extra_tools=[*file_tools, ApplyPatchTool(str(tmp_path))], failed_tools=() if matches else ("apply_patch",))
+    assert len(reminders) == int(not matches)
+
+
+@pytest.mark.parametrize("same_batch", [True, False])
+async def test_checks_do_not_survive_plan_or_batch_changes(tmp_path, file_tools, same_batch):
+    from box_agent.tools.file.apply_patch_tool import ApplyPatchTool
+
+    first = tool_response("read_file", "r1", path="a.md")
+    if same_batch:
+        boundary = todo_call("update", [{"id": "2", "task": "Check both files"}], "t2")
+    else:
+        boundary = reply_with_receipt("", PARTIAL, "report")
+    first.tool_calls.extend(boundary.tool_calls)
+    second = tool_response("read_file", "r2", path="b.md")
+    patch = "*** Begin Patch\n*** Update File: b.md\n@@\n-old\n+new\n*** End Patch"
+    second.tool_calls.extend(tool_response("apply_patch", "p", patch=patch).tool_calls)
+    batches = [first, second]
+    if same_batch:
+        first.tool_calls.extend(second.tool_calls)
+        batches = [first]
+    _, _, reminders = await run_with_todos(tmp_path, [
+        todo_call("create", PLAN),
+        tool_response("write_file", "w1", path="a.md", content="draft"),
+        tool_response("write_file", "w2", path="b.md", content="old\n"),
+        *batches, LLMResponse(content="Checking.", finish_reason="stop"),
+    ], extra_tools=[*file_tools, ApplyPatchTool(str(tmp_path))])
+    assert not reminders
+
+
 @pytest.mark.parametrize("case", ["history", "single", "parallel", "same_batch", "steps", "calls"])
 async def test_progress_requires_a_pending_transition_and_budget(tmp_path, file_tools, case):
     tasks = PLAN[:1] if case == "single" else PLAN

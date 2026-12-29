@@ -57,6 +57,7 @@ from ..local_tool_exposure import PLANNING_TOOL_NAMES
 from ..sub_agent_capabilities import DELEGATION_TOOLS, MAX_DELEGATION_DEPTH, active_delegation, delegation_depth
 from ..bash_tool import BashTool
 from ..jupyter_tool import JupyterSandboxTool
+from ..file.apply_patch_tool import ApplyPatchTool
 from ..file_tools import AppendTool, EditTool, ReadTool, WriteTool
 from ..staged_file_write_tool import StagedFileWriteTool
 from ..image_generation_tool import GenerateImageTool
@@ -902,8 +903,10 @@ class DefaultToolEngine:
             content, error = text_resolution.text.content, text_resolution.text.error
         hook_text_modified = bool(text_resolution and text_resolution.modified)
         if (call.executed and result.success and not deferred and not hook_text_modified
-                and isinstance(call.target, (WriteTool, EditTool, AppendTool, StagedFileWriteTool, ReadTool))):
-            self._todo_review.observe(call.name, result, control.step)
+                and isinstance(call.target, (
+                    WriteTool, EditTool, AppendTool, StagedFileWriteTool, ApplyPatchTool, ReadTool,
+                ))):
+            self._todo_review.observe(call.name, result, control.step, workspace_dir=call.target.workspace_dir)
         outcome = await run_session_write(context.session_log, process_tool_result, ToolResultPipelineInput(
             messages=context.messages, tool_call_id=call.call_id, tool_name=call.name,
             arguments=call.arguments, result=result, visible_content=content, visible_error=error,

@@ -414,10 +414,11 @@ class TodoReview:
         self._final_sent = False
         self._checked_plan = self._initial
         self._written: dict[str, str] = {}
-        self._checked: tuple[int, str] | None = None
+        self._checked_step: int | None = None
+        self._checked_paths: set[str] = set()
         self._progress_sent = False
 
-    def observe(self, name: str, result: ToolResult, step: int) -> None:
+    def observe(self, name: str, result: ToolResult, step: int, *, workspace_dir: Path | None = None) -> None:
         """Pair a real workspace change with a later inspection of the same bytes."""
         if self._final_sent or self._store is None or self._store._items is self._initial:
             return
@@ -432,8 +433,22 @@ class TodoReview:
             if raw.get("valid") is not True or raw.get("dry_run"):
                 return
             path, version = raw.get("path"), raw.get("source_sha256")
+        elif name == "apply_patch":
+            # Patch receipts use paths relative to the tool's resolved workspace.
+            changes = raw.get("file_changes")
+            if workspace_dir is not None and raw.get("file_changes_version") == 2 and isinstance(changes, list):
+                for change in changes:
+                    match change:
+                        case {"path": str(relative), "after_sha256": str(digest)}:
+                            self._record_write(str(workspace_dir / relative), digest)
+            return
         else:
-            self._record_write(raw)
+            match raw:
+                case {"type": "artifact", "path": str(path), "file_changes_version": 2,
+                      "file_changes": [{"after_sha256": str(version)}]}:
+                    self._record_write(path, version)
+                case {"type": "intermediate_asset", "path": str(path)}:
+                    self._record_write(path, None)
             return
 
         if not isinstance(path, str) or not version or self._written.get(path) != version:
@@ -441,34 +456,28 @@ class TodoReview:
         # A handoff may start verification before the read. Check the plan as
         # of the read, and discard the hint if a later call already updated it.
         del self._written[path]
-        if self._checked_plan is not self._store._items:
+        plan_changed = self._checked_plan is not self._store._items
+        if self._checked_step != step or plan_changed:
+            self._checked_paths.clear()
+            self._checked_step = step
+        if plan_changed:
             self._checked_plan = self._store._items
             self._progress_sent = False
-        self._checked = (step, path)
+        self._checked_paths.add(path)
 
-    def _record_write(self, raw: dict) -> None:
-        path = raw.get("path")
-        if not isinstance(path, str):
-            return
-        # Only committed single-file changes have both an absolute target and a version.
-        match raw:
-            case {"type": "artifact", "file_changes_version": 2, "file_changes": [{"after_sha256": str(version)}]}:
-                self._written.pop(path, None)
-                if len(self._written) >= _MAX_TRACKED_OUTPUTS:
-                    self._written.pop(next(iter(self._written)))
-                self._written[path] = version
-            case {"type": "intermediate_asset"}:
-                self._written.pop(path, None)
-            case _:
-                return
-        if self._checked and self._checked[1] == path:
-            self._checked = None  # A later write in this batch superseded the inspection.
+    def _record_write(self, path: str, version: str | None) -> None:
+        self._checked_paths.discard(path)
+        self._written.pop(path, None)
+        if version:
+            if len(self._written) >= _MAX_TRACKED_OUTPUTS:
+                self._written.pop(next(iter(self._written)))
+            self._written[path] = version
 
     def reminder(self, *, progress_step: int | None = None) -> str | None:
         if self._final_sent or self._store is None or self._store._items is self._initial:
             return None
         if progress_step is not None and (
-            self._progress_sent or not self._checked or self._checked[0] != progress_step
+            self._progress_sent or not self._checked_paths or self._checked_step != progress_step
             or self._checked_plan is not self._store._items
         ):
             return None
