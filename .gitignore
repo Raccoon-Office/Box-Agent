@@ -64,6 +64,7 @@ Thumbs.db
 # Config (contains API keys)
 config.yaml
 mcp.json
+!/box_agent/skills/raccoon-plugin-dev/assets/sample-bar-chart/mcp.json
 
 # test file
 demo.py
