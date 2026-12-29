@@ -328,7 +328,9 @@ async def test_session_tool_guidance_matches_quickjs_schema(tmp_path, monkeypatc
 
         assert {"tool_search", "publish_artifact", "request_user_input"} <= outer
         assert {"read_file", "write_file", "search_files", "bash"} <= step.script_routes.keys()
-        assert ("todo_write" in step.script_routes) == (version >= 2)
+        for name in ("todo_read", "todo_write"):
+            assert name not in step.script_routes and f"tools.{name}(" not in help_text
+            assert (name in outer) == (version >= 2)
         assert ("await tools.call(ref, args)" in prompt) == (version == 2)
         assert ("await tools.call(name, args)" in prompt) == (version == 3)
         assert "call them via `call_tool`" not in prompt
@@ -445,7 +447,9 @@ async def test_hidden_prompt_follows_discovery_for_web_and_local_tools(tmp_path,
         route = step.script_routes["mcp__docs__lookup"]
         assert route == f"await tools.call({'name' if version == 3 else 'tool_ref'}, args)"
         code = runner.parameters["properties"]["code"]["description"]
-        assert route in result.content and route in code
+        assert route in result.content
+        assert runner.to_schema() == next(d for d in initial.definitions if d.name == "run_code").to_schema()
+        assert all(step.script_routes[name] in result.content for name in names)
         wrapper = next(d for d in step.definitions if d.name == "call_tool")
         if version == 3:
             assert set(wrapper.parameters["properties"]) == {"name", "arguments"}

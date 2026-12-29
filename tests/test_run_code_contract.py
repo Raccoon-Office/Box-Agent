@@ -435,10 +435,13 @@ async def test_host_mcp_surface_keeps_direct_event_while_plain_query_uses_script
     )
     docs.catalog.replace_server("docs", [panel, plain])
     hits, prepared = await _discover_hidden(docs, panel.name, plain.name)
+    assert hits[panel.name]["callable_function"] == "call_tool"
+    assert "tools.call(" not in hits[panel.name]["invocation"]
     if version == 3:
-        assert "callable_function" not in hits[panel.name] and "tool_ref" not in hits[panel.name]
+        assert "tool_ref" not in hits[panel.name]
+        assert "call_tool(name, arguments)" in hits[panel.name]["invocation"]
     else:
-        assert hits[panel.name]["callable_function"] == "call_tool"
+        assert "arguments_json" in hits[panel.name]["invocation"]
     assert hits[plain.name]["callable_function"] == "run_code"
     assert set(prepared.script_routes) == {plain.name}
     opts = dict(tools=docs.tools, tool_exposure_manager=docs.manager)

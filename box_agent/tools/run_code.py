@@ -145,7 +145,7 @@ def _object_type(
     return "{" + ", ".join(fields) + "}"
 
 
-# Describe the script's value after host filtering, not the native tool's UI receipt.
+# Return values after script projection and host filtering.
 _SCRIPT_RETURNS = {
     "inspect_images": "{images:object[]} | string",
     "read_file": ("string | {text:string, has_more:boolean|null, next_offset:number|null, "
@@ -169,6 +169,7 @@ _SCRIPT_RETURNS = {
                        "source_sha256:string, operation_ready?:boolean, records?:number, invalid_records?:number, "
                        "error_count?:number, errors?:object[], fields?:object} "
                        "| string"),
+    "verify_excel": "string /* JSON text. Parse it before reading status, acceptance or issues. */",
     "list_skills": ("{skills:Array<{skill_name:string, available:boolean}>, revision:string, total:number, "
                     "next_offset:number|null} | string"),
     "read_video": ("{frames:object[], visual:{status:string, text:string}, has_more:boolean, "
@@ -176,6 +177,18 @@ _SCRIPT_RETURNS = {
     "memory_managed_read": "{content?:string, version?:string, next_offset?:number|null, has_more?:boolean} | string",
     "memory_experience_search": "{observations?:Array<{observation_id:string, content:string}>, items?:unknown[]} | string",
 }
+_WEB_SEARCH_HELP = (
+    'Select Url, Title, Snippet from data.Result.WebResults. '
+    "Keep reference_tag for citations. Do not print the full response."
+)
+
+
+def script_return_help(name: str) -> str:
+    """Describe discovered methods without rewriting the run_code schema."""
+    result = _SCRIPT_RETURNS.get(name)
+    if not result:
+        return ""
+    return f" Returns {result}." + (f" {_WEB_SEARCH_HELP}" if name == "web_search" else "")
 
 
 def _script_fields(name: str, schema: dict[str, Any], description: str) -> tuple[dict[str, Any], str]:
@@ -249,16 +262,7 @@ def _signature(
         if spec.with_meta and "with_meta" not in optional:
             optional.append("with_meta")
     fields = {key: props.get(key, {}) for key in keys + optional}
-    result = {
-        "text": "string", "paths": "string[] | string", "json": "object | string",
-        "search": "object | string", "bash": "{stdout:string, stderr:string, exit_code:number|null} | string",
-    }[spec.result]
-    if spec is DEFAULT_SHORTCUT:
-        result = "unknown"
-    if spec.with_meta:
-        result += " | object"
-    if expanded:
-        result = _SCRIPT_RETURNS.get(name, result)
+    result = _SCRIPT_RETURNS.get(name, "unknown" if spec is DEFAULT_SHORTCUT else "string")
     signature = f"tools.{name}(args: {_object_type(fields, required, expanded=expanded)}): Promise<{result}>"
     return _documented_signature(signature, description, fields) if expanded else signature
 
@@ -266,9 +270,10 @@ def _signature(
 _WEB_EXAMPLE = """async function research(query) {
   const data = await tools.web_search({query});
   if (typeof data === "string") return data.slice(0, 120);
-  const urls = (data?.Result?.WebResults ?? []).map(hit => hit.Url).filter(Boolean).slice(0, 3);
-  const pages = await Promise.allSettled(urls.map(url => tools.web_extract({url})));
-  return pages.map((p, i) => [urls[i], p.status === "fulfilled" ? p.value.slice(0, 240) : p.reason.message.slice(0, 120)]);
+  const hits = (data?.Result?.WebResults ?? []).filter(hit => hit.Url).slice(0, 3);
+  const pages = await Promise.allSettled(hits.map(({Url}) => tools.web_extract({url: Url})));
+  return pages.map((p, i) => [hits[i].Url, hits[i].reference_tag,
+    p.status === "fulfilled" ? p.value.slice(0, 240) : p.reason.message.slice(0, 120)]);
 }
 const queries = ["solar capacity 2025", "wind production 2025"];
 const results = await Promise.allSettled(queries.map(research));
@@ -319,18 +324,18 @@ def _local_examples(names: tuple[str, ...]) -> list[str]:
 
 
 def describe_run_code(prepared: PreparedTools) -> PreparedTools:
-    """Render only the current step's admitted tools, without mutating shared targets."""
+    """Render the initial inventory separately from the live execution bindings."""
     target = prepared.targets.get("run_code")
     if type(target) is not RunCodeTool:
         return prepared
-    names = available_shortcuts(prepared)
+    shortcuts = available_shortcuts(prepared)
     full_hiding = target.exposure_mode == "hide_all_eligible"
     if full_hiding and prepared.route_visible is not None:
         # Stable sessions cache their direct prefix across turns. An eligible
         # method withheld this step must not reappear as an outer definition.
         withheld = {
             name for name, tool in prepared.targets.items()
-            if name not in names and script_route(tool, target.exposure_mode, routed=False)
+            if name not in shortcuts and script_route(tool, target.exposure_mode, routed=False)
         }
         if withheld:
             prepared = replace(
@@ -339,10 +344,27 @@ def describe_run_code(prepared: PreparedTools) -> PreparedTools:
                 targets={k: v for k, v in prepared.targets.items() if k not in withheld},
                 call_names={k: v for k, v in prepared.call_names.items() if v not in withheld},
             )
-    routes = _script_routes(prepared, names, target.exposure_mode)
+    live_routes = _script_routes(prepared, shortcuts, target.exposure_mode)
     allow_refs = "call_tool" in prepared.targets and not prepared.validate_call("call_tool")
+    # Discovery extends the executable methods, never the cached run_code schema.
+    names = tuple(name for name in shortcuts if name in prepared.targets)
     views = {view.name: view for view in prepared.definitions}
-    views.update(prepared.routed_definitions)
+    routes = {name: live_routes[name] for name in names if name in live_routes}
+    manager = prepared._tool_exposure
+    if manager is not None and manager.stable_prefix:
+        for tool in sorted(manager.bootstrap_tools(), key=lambda t: t.name):
+            name = tool.name
+            if name in prepared.targets:
+                continue
+            if script_method(tool, routed=True) == name:
+                names += (name,)
+            elif not allow_refs:
+                continue
+            if route := script_route(tool, target.exposure_mode, routed=True, by_name=prepared.routes_by_name):
+                routes[name] = route
+            elif name not in names:
+                continue
+            views[name] = ToolDefinitionView.from_tool(tool)
     description = target.description
     lines = []
     if full_hiding or routes:
@@ -367,6 +389,7 @@ def describe_run_code(prepared: PreparedTools) -> PreparedTools:
                 lines.extend([
                     "// For independent requests to one discovered script-enabled MCP tool",
                     f"const results = await Promise.allSettled(requests.map(args => tools.call({key}, args)));",
+                    "// For short text replies. For objects, select the fields you need instead of returning r.value.",
                     'return results.map(r => r.status === "fulfilled" ? r.value : r.reason.message);', "",
                 ])
         if "read_file" in names:
@@ -381,6 +404,8 @@ def describe_run_code(prepared: PreparedTools) -> PreparedTools:
         public = view.to_schema()
         lines.append(_signature(name, public["input_schema"], expanded=name in routes,
                                 description=view.script_description or public["description"]))
+    if "web_search" in names:
+        lines.append(_WEB_SEARCH_HELP)
     if not names:
         lines.append("No shortcuts.")
     if allow_refs:
@@ -389,7 +414,7 @@ def describe_run_code(prepared: PreparedTools) -> PreparedTools:
                      + script_call_signature(by_name=prepared.routes_by_name)
                      + f" with the returned {key} and an object matching input_schema.")
         for name in sorted(routes.keys() - set(names)):
-            view = prepared.routed_definitions[name]
+            view = views[name]
             public = view.to_schema()
             schema = public["input_schema"]
             params = _parameter_type({"type": "object", **schema}, expanded=True)
@@ -397,8 +422,6 @@ def describe_run_code(prepared: PreparedTools) -> PreparedTools:
                 f"tools.call({key}: string, args: {params}): Promise<object | string>",
                 f"{name}: {view.script_description or public['description']}", schema.get("properties", {}),
             ))
-    if "web_search" in names:
-        lines.append("data.Result.WebResults contains Url, Title, Snippet. Preserve filtered text.")
     if "read_file" in names:
         window = "" if "read_file" in routes else "read_file: 256 KiB plain text by default. "
         lines.append(window + "Set with_meta:true and follow next_offset or "
@@ -416,13 +439,13 @@ def describe_run_code(prepared: PreparedTools) -> PreparedTools:
     if "validate_table" in names:
         lines.append("Partial parse throws. Check data_valid on completed scans.")
     view = replace(_RunCodeDefinition.from_tool(target), description=description,
-                   shortcuts=names + (("call",) if allow_refs else ()), help_text="\n".join(lines) + "\n")
+                   shortcuts=shortcuts + (("call",) if allow_refs else ()), help_text="\n".join(lines) + "\n")
     return replace(
-        prepared, script_routes=routes, allow_direct_fallback=not full_hiding and target.direct_call_policy == "remind",
-        script_definitions=tuple(d for d in prepared.definitions if d.name in routes),
+        prepared, script_routes=live_routes, allow_direct_fallback=not full_hiding and target.direct_call_policy == "remind",
+        script_definitions=tuple(d for d in prepared.definitions if d.name in live_routes),
         definitions=tuple(
             view if d.name == "run_code" else _discovery_view(d, target.exposure_mode, by_name=prepared.routes_by_name)
-            for d in prepared.definitions if d.name not in routes
+            for d in prepared.definitions if d.name not in live_routes
         ),
     )
 
@@ -720,7 +743,10 @@ class RunCodeTool(EventEmittingTool):
         "Batch or chain calls, compare files, calculate totals or filter large results. "
         "Report only findings or totals via console.log or JSON return. "
     )
-    _access = "Await every tool. Use only listed tools. Never retry denied actions. See code for examples."
+    _access = (
+        "Await every tool. Use only methods listed here or explicitly enabled by tool_search. "
+        "Never retry denied actions. See code for examples."
+    )
     description = (
         _purpose + _usage + "Prefer direct tools for a single lookup or full output. " + _access
     )

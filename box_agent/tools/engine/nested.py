@@ -141,6 +141,10 @@ def script_route(target: Tool, mode: str | None, *, routed: bool, by_name: bool 
     """One routing decision for discovery, model schemas and dispatch."""
     if mode != "hide_all_eligible" and not (mode == "hide_readonly" and target.name in _HIDE_READONLY):
         return None
+    return script_signature(target, routed=routed, by_name=by_name)
+
+
+def script_signature(target: Tool, *, routed: bool, by_name: bool) -> str | None:
     method = script_method(target, routed=routed)
     if method == "call":
         return script_call_signature(by_name=by_name)

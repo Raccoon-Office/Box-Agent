@@ -143,6 +143,11 @@ or the returned `tool_ref` in V2 (`await tools.call(ref, args)`). In both cases,
 main loop's permissions, approvals, hooks and budgets. Approval resumes the
 pending call. A denial stops the script.
 
+The `run_code` schema includes the initial tool signatures and examples.
+Later discoveries give the calling convention in `tool_search`'s `invocation`
+without changing that schema. Follow the returned instructions on the next step.
+For web searches, keep the selected hits' `reference_tag` values for citations.
+
 When available, `write_file`, `edit_file`, `append_file`, `apply_patch` and Bash
 calls run serially. Completed writes survive later failures. Check the receipt
 before retrying. `await tools.bash({command})` returns `stdout`, `stderr` and
@@ -165,7 +170,7 @@ For exposure experiments, set `tools.run_code_exposure_mode`. If omitted,
 | `hide_readonly` | Route available `web_search`, `web_extract`, `read_file`, `search_files`, `glob` and `grep` through scripts. |
 | `hide_all_eligible` | Route available shortcuts and eligible discovered MCP tools through scripts. Keep discovery, control and other direct-only tools outside. |
 
-Hidden tools are listed in the script description. Full hiding always rejects direct calls
+Full hiding always rejects direct calls
 to script-only tools. In `hide_readonly`,
 `tools.run_code_direct_call_policy` defaults to `strict`, which rejects a direct
 call and shows the script syntax. `remind` allows normal execution, adds a

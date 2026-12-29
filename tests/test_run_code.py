@@ -319,6 +319,198 @@ for (const path of ["broken.csv", "invalid.csv"]) {
     assert [c["status"] for c in result.raw_output["calls"]] == ["failed", "ok"]
 
 
+@pytest.mark.parametrize("version", [2, 3])
+@pytest.mark.parametrize("mode", ["coexist", "hide_readonly", "hide_all_eligible"])
+def test_initial_schema_includes_bootstrap_tools_without_granting_access(version, mode):
+    docs = document_tools(version=version)
+    docs.tools["run_code"] = RunCodeTool(exposure_mode=mode)
+    web = web_tools()
+    for name in ("web_search", "web_extract"):
+        tool = web[name]
+        tool._always_load = True
+        docs.catalog.replace_server(tool.server_name, [tool])
+    engine = DefaultToolEngine(tools=docs.tools, tool_exposure=docs.manager)
+
+    def code_help():
+        runner = next(d for d in engine.prepare_tools().definitions if d.name == "run_code")
+        return runner.parameters["properties"]["code"]["description"]
+
+    initial = code_help()
+    assert "tools.web_search(" in initial and "tools.web_extract(" in initial
+    assert "reference_tag" in initial and "Do not print" in initial
+    assert not engine.prepare_tools().routed_targets
+    assert not docs.manager._stable_refs
+    assert "async function research(query)" in initial
+    descriptions = docs.manager.pending_bootstrap_descriptions()
+    hits = {item.get("name"): item for item in map(json.loads, descriptions)}
+    search = hits["web_search"]
+    assert ("tool_ref" in search) == (version == 2)
+    assert search["input_schema"] == web["web_search"].to_schema()["input_schema"]
+    assert search["callable_function"] == ("call_tool" if mode == "coexist" else "run_code")
+    assert "await tools.web_search(" in search["invocation"]
+    assert "script_return" not in search and "script_invocation" not in search
+    docs.manager.ack_bootstrap_descriptions(descriptions)
+    assert code_help() == initial
+    assert "web_search" in engine.prepare_tools().routed_targets
+
+
+@pytest.mark.parametrize("version", [2, 3])
+async def test_search_returns_invocation_without_changing_run_code_schema(version):
+    docs = document_tools(version=version)
+    docs.tools["run_code"] = RunCodeTool(exposure_mode="hide_all_eligible")
+    tool = docs.readers[0]
+    tool.script_description = "Use the cursor."
+    engine = DefaultToolEngine(tools=docs.tools, tool_exposure=docs.manager)
+
+    def runner_schema():
+        return next(d for d in engine.prepare_tools().definitions if d.name == "run_code").to_schema()
+
+    initial = runner_schema()
+    found = await docs.search.invoke(
+        {"tool_names": [tool.name]}, context=ToolInvocationContext(parent_tool_call_id="search"),
+    )
+    hit, = json.loads(found.content)["tools" if version == 3 else "activated"]
+    assert "script_return" not in hit and "script_invocation" not in hit
+    assert hit["description"] == "Use the cursor."
+    assert ("tool_ref" in hit) == (version == 2)
+    key = "name" if version == 3 else "tool_ref"
+    assert f"await tools.call({key}," in hit["invocation"]
+    docs.manager.record_search_result("search", found.content)
+    docs.manager.acknowledge_search_results([Message(
+        role="tool", name="tool_search", tool_call_id="search", content=found.content,
+    )])
+    assert tool.name in engine.prepare_tools().routed_targets
+    assert runner_schema() == initial
+    restored, = docs.manager.restore_compacted_descriptions([])
+    assert json.loads(restored.content) == hit
+    assert docs.manager.restore_compacted_descriptions([restored]) == [restored]
+    docs.allowed.clear()
+    assert not docs.manager.restore_compacted_descriptions([])
+    assert tool.name not in engine.prepare_tools().routed_targets
+
+
+@requires_quickjs
+@pytest.mark.parametrize("version", [2, 3])
+async def test_hidden_search_invocation_survives_compaction_without_native_promotion(tmp_path, version):
+    from tests.test_named_tool_discovery import CompactionModel, SummarizationEvent, call, fill_history
+
+    docs = document_tools(version=version)
+    docs.tools["run_code"] = RunCodeTool(exposure_mode="hide_all_eligible")
+    name = docs.readers[0].name
+    history = [Message(role="system", content="BASE"), Message(role="user", content="start")]
+    model = CompactionModel()
+
+    async def turn(request):
+        model.batches = [[request]]
+        return [event async for event in run_agent_loop(
+            llm=model, summary_llm=CompactionModel(reply="<summary>Earlier turns</summary>"),
+            messages=history, tools=docs.tools, tool_exposure_manager=docs.manager,
+            workspace_dir=str(tmp_path), max_steps=4, token_limit=16000, artifact_detection_enabled=False,
+        )]
+
+    await turn(call("find", "tool_search", {"tool_names": [name]}))
+    search = next(m for m in history if m.role == "tool" and m.name == "tool_search")
+    hit, = json.loads(search.content)["tools" if version == 3 else "activated"]
+    ref = hit["name" if version == 3 else "tool_ref"]
+    fill_history(history)
+    history[-2].usage.prompt_tokens = history[-2].usage.total_tokens = 16000
+    index = len(model.requests)
+    code = f'console.log((await tools.call({ref!r}, {{query: "docs"}}))[0].id)'
+    events = await turn(call("run", "run_code", {"code": code, "description": "Read document ID"}))
+    assert any(isinstance(event, SummarizationEvent) for event in events)
+    messages, outer = model.requests[index]
+    assert search not in messages and name not in outer
+    assert any(m.name == "tool_descriptions" and json.loads(m.content) == hit for m in messages)
+    result, = [event for event in events if isinstance(event, ToolCallResult)]
+    assert result.success and result.content.strip() == "42"
+
+
+@pytest.mark.parametrize("version", [2, 3])
+@pytest.mark.parametrize("over", [0, 1])
+def test_bootstrap_preview_counts_oversize_notice_before_next_signature(monkeypatch, over, version):
+    from box_agent.tools import mcp_tool_search
+    from tests.test_mcp_tool_search import FakeMCPTool
+
+    docs = document_tools(version=version)
+    docs.tools["run_code"] = RunCodeTool(exposure_mode="hide_all_eligible")
+    too_big = FakeMCPTool("aaa", "aaa", "x" * 50_000, always_load=True)
+    extract = web_tools()["web_extract"]
+    extract._always_load = True
+    docs.catalog.replace_server("aaa", [too_big])
+    docs.catalog.replace_server(extract.server_name, [extract])
+    manager = docs.manager
+    engine = DefaultToolEngine(tools=docs.tools, tool_exposure=manager)
+    engine.prepare_tools()
+
+    # Measure the actual serialized messages, including the protocol-specific reference.
+    messages = manager.pending_bootstrap_descriptions(visible_history=[])
+    notice, schema = [text for text in messages if json.loads(text).get("name") in {"aaa", "web_extract"}]
+    assert "error" in json.loads(notice) and json.loads(schema)["name"] == "web_extract"
+    limit = 1024 + len(notice) + len(schema) - over
+    monkeypatch.setattr(mcp_tool_search, "_DISCOVERY_ENTRY_BUDGET_CHARS", limit)
+    prepared = engine.prepare_tools()
+    runner = next(d for d in prepared.definitions if d.name == "run_code")
+    code = runner.parameters["properties"]["code"]["description"]
+    assert ("tools.web_extract(" in code) == (over == 0)
+    assert not prepared.routed_targets
+    actual = manager.pending_bootstrap_descriptions(visible_history=[])
+    assert notice in actual and (schema in actual) == (over == 0)
+    manager.ack_bootstrap_descriptions(actual)
+    assert ("web_extract" in engine.prepare_tools().routed_targets) == (over == 0)
+
+    # A retained notice takes no additional space on the next request.
+    retained = Message(role="user", source="runtime", name="tool_descriptions", content=notice)
+    following = manager.pending_bootstrap_descriptions(visible_history=[retained])
+    assert notice not in following and schema in following
+
+
+@pytest.mark.parametrize("mode", ["coexist", "hide_all_eligible"])
+def test_bash_return_type_is_complete_and_shown_once(tmp_path, mode):
+    bash = BashTool(str(tmp_path))
+    tools = {"run_code": RunCodeTool(exposure_mode=mode), "bash": bash}
+    prepared = DefaultToolEngine(tools=tools).prepare_tools()
+    runner = next(d for d in prepared.definitions if d.name == "run_code")
+    code = runner.parameters["properties"]["code"]["description"]
+    result = run_code._SCRIPT_RETURNS["bash"]
+    assert all(key in result for key in ("stdout", "stderr", "exit_code", "job_id", "status", "lifetime"))
+    assert code.count(result) == 1
+    assert f"Promise<{result}>" in code
+    assert result not in bash.description
+
+
+@pytest.mark.parametrize("absent", [False, True])
+def test_bootstrap_omits_script_contract_when_runner_is_unavailable(absent):
+    docs = document_tools()
+    if absent:
+        docs.tools.pop("run_code")
+    tool = docs.readers[0]
+    tool._always_load = True
+    docs.catalog.replace_server("docs", docs.readers)
+    engine = DefaultToolEngine(tools=docs.tools, tool_exposure=docs.manager)
+    engine.prepare_tools(is_tool_visible=lambda name: name != "run_code")
+    items = map(json.loads, docs.manager.pending_bootstrap_descriptions())
+    hit = next(d for d in items if d.get("name") == tool.name)
+    assert hit["callable_function"] == "call_tool"
+    assert "script_return" not in hit and "script_invocation" not in hit
+
+
+def test_file_script_returns_match_the_specialized_tool(tmp_path):
+    from box_agent.tools.file.verify_excel_tool import VerifyExcelTool
+    from box_agent.tools.video_tool import ReadVideoTool
+
+    root = str(tmp_path)
+    tools = [RunCodeTool(exposure_mode="hide_all_eligible"), JsonlQueryTool(root), ValidateTableTool(root), ReadEmailTool(root),
+             ReadVideoTool(workspace_dir=root), VerifyExcelTool(root)]
+    prepared = DefaultToolEngine(tools={t.name: t for t in tools}).prepare_tools()
+    runner = next(d for d in prepared.definitions if d.name == "run_code")
+    code = runner.parameters["properties"]["code"]["description"]
+    for tool, field in zip(tools[1:], ["next_cursor", "validation_complete", "attachments", "next_start_seconds"]):
+        assert field in run_code._SCRIPT_RETURNS[tool.name]
+        assert run_code._SCRIPT_RETURNS[tool.name] in code
+        assert tool.script_description is None
+    assert "JSON text. Parse it" in code
+
+
 def web_tools():
     session = SimpleNamespace(call_tool=AsyncMock(return_value=SimpleNamespace(
         content=[SimpleNamespace(text="article")], isError=False,
@@ -401,8 +593,9 @@ async def test_web_example_chains_each_search_and_keeps_siblings_after_a_page_fa
     assert [q for q, _ in results] == ["solar capacity 2025", "wind production 2025"]
     for query, pages in results:
         topic = query.split()[0]
-        assert [url for url, _ in pages] == [f"https://example.com/{topic}/{i}" for i in range(3)]
-        for url, text in pages:
+        assert [url for url, _, _ in pages] == [f"https://example.com/{topic}/{i}" for i in range(3)]
+        for url, tag, text in pages:
+            assert tag.startswith("ref_web_")
             if url.endswith("/solar/0"):
                 assert "page failed" in text and len(text) == 120
             else:
@@ -434,7 +627,9 @@ async def test_web_example_reports_failed_or_filtered_search_and_keeps_other_top
     assert result.success, result.error
     (_, message), (_, pages) = json.loads(result.content)
     assert message.startswith("filtered by hook" if filtered else "search failed") and len(message) == 120
-    assert pages == [["https://example.com/wind", "article"]]
+    (url, tag, text), = pages
+    assert (url, text) == ("https://example.com/wind", "article")
+    assert tag.startswith("ref_web_")
     assert result.raw_output["child_calls"] == 3
 
 
@@ -744,7 +939,10 @@ async def test_shortcut_requires_discovery_for_deferred_web_tools(tmp_path):
     manager.acknowledge_search_results([Message(
         role="tool", name="tool_search", tool_call_id="search", content=result.content,
     )])
-    assert offered()
+    hit = json.loads(result.content)["activated"][0]
+    assert "await tools.web_extract(" in hit["invocation"]
+    assert run_code._SCRIPT_RETURNS["web_extract"] in hit["invocation"]
+    assert not offered()
     allowed = await run(tmp_path, code, tools=tools, tool_exposure_manager=manager)
     assert allowed.success, allowed.error
     assert allowed.content == "article\n"
@@ -1432,7 +1630,7 @@ def test_shortcut_help_keeps_required_arguments_and_limits_optional_examples():
     }}
     signature = run_code._signature("search_files", schema)
     assert signature == ("tools.search_files(args: {pattern: unknown, scope: unknown, path?: unknown, "
-                         "file_glob?: unknown, limit?: unknown}): Promise<string>")
+                         "file_glob?: unknown, limit?: unknown}): Promise<" + run_code._SCRIPT_RETURNS["search_files"] + ">")
 
 
 def test_shortcut_help_matches_each_step_without_changing_shared_tool(tmp_path):
@@ -3175,20 +3373,18 @@ def test_expanded_script_signatures_follow_native_schemas(tmp_path):
     assert "fields?:" in run_code._signature("validate_table", tools[3].parameters)
 
 
-async def test_hidden_mcp_help_follows_acknowledgement_and_revocation():
+def test_hidden_mcp_bootstrap_help_follows_visibility():
     docs = document_tools()
     docs.tools["run_code"] = RunCodeTool(exposure_mode="hide_all_eligible")
     docs.readers[0].parameters["properties"]["query"].update(description="Find matching titles.", maxLength=64)
+    docs.readers[0]._always_load = True
+    docs.catalog.replace_server("docs", docs.readers)
     engine = DefaultToolEngine(tools=docs.tools, tool_exposure=docs.manager)
 
     def help_text():
         view = next(d for d in engine.prepare_tools().definitions if d.name == "run_code")
         return view.parameters["properties"]["code"]["description"]
 
-    assert "mcp__docs__find" not in help_text()
-    await document_reference(docs, acknowledge=False)
-    assert "Find matching titles." not in help_text()
-    await document_reference(docs)
     code = help_text()
     assert "mcp__docs__find: find" in code and "tools.mcp__docs__find(" not in code
     assert "tools.call(tool_ref: string, args: {query: string /* <=64 chars */})" in code

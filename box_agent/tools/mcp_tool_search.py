@@ -212,40 +212,50 @@ def _visible_server_instruction_keys(messages: Iterable[Message]) -> set[tuple[s
 
 
 def _script_invocation(tool: Tool, mode: str | None, *, routed: bool, by_name: bool = False) -> dict:
-    if mode not in {"hide_all_eligible", "hide_readonly"}:
+    if mode is None:
         return {}
     from .engine.nested import script_route
+    from .run_code import script_return_help
 
     route = script_route(tool, mode, routed=routed, by_name=by_name)
     if not route:
         return {}
-    return {
+    details = {
         "callable_function": "run_code",
-        "invocation": f"Next step: only inside run_code use {route}. Follow the JavaScript signature "
-                      "in run_code. Do not call the tool directly or via outer call_tool.",
+        "invocation": (f"Only inside run_code use {route}. Do not call directly or via outer call_tool."
+                       + script_return_help(tool.name)),
     }
+    if tool.script_description:
+        details["description"] = tool.script_description
+    return details
 
 
 def _tool_call_description(
     tool_ref: str | None, parameters: dict, *, tool: Tool, mode: str | None, by_name: bool,
 ) -> dict:
     """Pair a capability schema with its actual provider-facing entry point."""
-    if instruction := _script_invocation(tool, mode, routed=True, by_name=by_name):
-        if tool_ref is None:
-            return {"input_schema": parameters, **instruction}
-        return {"tool_ref": tool_ref, "input_schema": parameters, **instruction}
+    descriptor = {} if tool_ref is None else {"tool_ref": tool_ref}
+    descriptor["input_schema"] = parameters
+    descriptor.update(_script_invocation(tool, mode, routed=True, by_name=by_name))
+    if "callable_function" in descriptor:
+        return descriptor
+    optional = ""
+    if mode:
+        from .engine.nested import script_signature
+        from .run_code import script_return_help
+
+        if route := script_signature(tool, routed=True, by_name=by_name):
+            optional = f" In run_code use {route}." + script_return_help(tool.name)
     if tool_ref is None:
-        return {"input_schema": parameters}
+        if mode:
+            descriptor.update(callable_function="call_tool", invocation="Use call_tool(name, arguments)." + optional)
+        return descriptor
     example = getattr(tool, "call_example_arguments", None)
-    descriptor = {
-        "tool_ref": tool_ref,
-        "input_schema": parameters,
-        "callable_function": "call_tool",
-        "invocation": (
-            "This capability is available now. Call call_tool with tool_ref and "
-            "arguments_json matching input_schema. Do not call the display name directly."
-        ),
-    }
+    descriptor["callable_function"] = "call_tool"
+    descriptor["invocation"] = (
+        "This capability is available now. Call call_tool with tool_ref and "
+        "arguments_json matching input_schema. Do not call the display name directly."
+    ) + optional
     if example is not None:
         descriptor["call_example"] = {
             "tool_ref": tool_ref,
@@ -1307,12 +1317,11 @@ class MCPToolExposureManager:
 
     def _script_mode(self) -> str | None:
         runner = self._live_candidates().get("run_code")
-        mode = None
-        if runner is not None:
-            from .run_code import RunCodeTool
-            if type(runner) is RunCodeTool and self.is_model_tool_allowed(runner):
-                mode = runner.exposure_mode
-        return mode
+        if (runner is None or not self.is_model_tool_allowed(runner)
+                or (self._stable_visibility is not None and not self._stable_visibility(runner))):
+            return None
+        from .run_code import RunCodeTool
+        return runner.exposure_mode if type(runner) is RunCodeTool else None
 
     def script_definitions(self) -> tuple[ToolDefinitionView, ...]:
         """Support exact lookup outside an engine invocation, e.g. agent-side discovery."""
@@ -1465,6 +1474,103 @@ class MCPToolExposureManager:
                     and ("sub_agent" in (self._stable_direct or {}) or self._stable_candidates.get(name) is tool))
         return live.get(name) is tool
 
+    def _bootstrap_candidates(
+        self, entries: tuple[MCPToolEntry, ...], native_names: frozenset[str] = frozenset(),
+    ) -> Iterable[tuple[str, Tool, int]]:
+        from .local_tool_exposure import DISCOVERABLE_LOCAL_NAMES
+
+        if self._deferred_local_names_provider is not None:
+            deferred = self._deferred_local_names_provider()
+            for name, tool in self._stable_candidates.items():
+                # JSONL queries always use explicit search in v2, including inside Skills.
+                # A plugin can enable background delegation mid-turn. Deliver the
+                # current wait/read/cancel schema in history, keeping the prefix stable.
+                required = name in DISCOVERABLE_LOCAL_NAMES and name not in deferred
+                if (name == "query_jsonl" or not (required or getattr(tool, "turn_scoped_schema", False))
+                        or getattr(tool, "mcp_tool_id", None) is not None
+                        or not self.is_discoverable(tool) or not self.is_current_target(name, tool)):
+                    continue
+                yield name, tool, 0
+        for entry in entries:
+            if ((entry.model_name not in native_names and not self._is_eager_entry(entry)) or entry.name_conflict
+                    or not self._entry_is_allowed(entry) or not self.is_discoverable(entry.tool)):
+                continue
+            yield entry.model_name, entry.tool, entry.generation
+
+    def _bootstrap_batch(
+        self, entries: tuple[MCPToolEntry, ...], visible: set[str] | None = None,
+        seen_instructions: set[tuple[str, str]] | None = None,
+        native_names: frozenset[str] = frozenset(),
+    ) -> tuple[list[Tool], list[str]]:
+        """Use the same queue for the initial preview and actual delivery.
+
+        Without a history, price the payload with a same-length placeholder.
+        Only actual delivery may issue references or change acknowledgments.
+        """
+        selected = []
+        pending = []
+        remaining = _DISCOVERY_ENTRY_BUDGET_CHARS - 1024
+        omitted = 0
+
+        def queue(text: str) -> bool:
+            nonlocal remaining, omitted
+            if visible is not None and text in visible:
+                return True
+            if len(text) > remaining:
+                omitted += 1
+                return False
+            remaining -= len(text)
+            if visible is not None:
+                pending.append(text)
+            return True
+
+        placeholder = None if self.by_name else "tool:v1:" + "x" * 32
+        for name, tool, generation in self._bootstrap_candidates(entries, native_names):
+            if name in native_names:
+                selected.append(tool)
+                continue
+            details = self.call_description(placeholder, tool.to_schema()["input_schema"], tool)
+            text = json.dumps({"name": name, "description": tool.description, **details}, ensure_ascii=False)
+            if len(text) > _DISCOVERY_ENTRY_BUDGET_CHARS:
+                queue(json.dumps({
+                    "name": name[:256],
+                    "error": "Tool schema exceeds the discovery size limit and cannot be delivered.",
+                }, ensure_ascii=False))
+                continue
+            if visible is not None:
+                ref, details = self._describe(tool, generation)
+                text = json.dumps({"name": name, "description": tool.description, **details}, ensure_ascii=False)
+                if self._bootstrap_refs.get(text) != ref:
+                    # A replacement can have exactly the same model-facing description.
+                    self._bootstrap_acked.discard(text)
+                    visible.discard(text)
+                    self._bootstrap_refs[text] = ref
+            if queue(text):
+                selected.append(tool)
+
+        if visible is None:
+            return selected, pending
+        instructions = _server_instructions_payload(
+            (tool for tool in selected if getattr(tool, "mcp_tool_id", None) is not None),
+            seen_instructions or set(), max_chars=remaining,
+        )
+        if instructions:
+            queue(json.dumps(instructions, ensure_ascii=False))
+        if omitted:
+            notice = json.dumps({"error": "Some tool descriptions were omitted due to the bootstrap size limit. Search exact tool_names to obtain individual schemas.", "omitted_count": omitted}, ensure_ascii=False)
+            if notice not in visible:
+                pending.append(notice)
+        return selected, pending
+
+    def bootstrap_tools(self) -> Iterable[Tool]:
+        """Preview the initial inventory without issuing refs or acknowledging delivery."""
+        if not self.stable_prefix or self._scope_parent is not None:
+            return
+        selected, _ = self._bootstrap_batch(self._catalog.snapshot())
+        for tool in selected:
+            if not getattr(tool, "turn_scoped_schema", False):
+                yield tool
+
     def pending_bootstrap_descriptions(
         self,
         visible_history: Iterable[Message] | None = None,
@@ -1473,8 +1579,6 @@ class MCPToolExposureManager:
         native_names: frozenset[str] = frozenset(),
         preview: bool = False,
     ) -> tuple[str, ...]:
-        from .local_tool_exposure import DISCOVERABLE_LOCAL_NAMES
-
         if self._scope_parent is not None:
             return ()
         if visible_history is not None:
@@ -1500,76 +1604,9 @@ class MCPToolExposureManager:
             )
             return (json.dumps(instructions, ensure_ascii=False),) if instructions else ()
 
-        pending = []
-        pending_size = 0
-        described = set()
-        omitted = 0
-        description_budget = _DISCOVERY_ENTRY_BUDGET_CHARS - 1024
-
-        def queue(text: str) -> bool:
-            nonlocal pending_size, omitted
-            if text in visible:
-                return True
-            if pending_size + len(text) > description_budget:
-                omitted += 1
-                return False
-            pending.append(text)
-            pending_size += len(text)
-            return True
-
-        def queue_tool(name: str, description: str, tool: Tool, generation: int | None) -> bool:
-            if name in native_names:
-                return True
-            placeholder = None if self.by_name else "tool:v1:" + "x" * 32
-            preview = {"name": name, "description": description,
-                       **self.call_description(placeholder, tool.to_schema()["input_schema"], tool)}
-            if len(json.dumps(preview, ensure_ascii=False)) > _DISCOVERY_ENTRY_BUDGET_CHARS:
-                queue(json.dumps({
-                    "name": name[:256],
-                    "error": "Tool schema exceeds the discovery size limit and cannot be delivered.",
-                }, ensure_ascii=False))
-                return False
-            ref, details = self._describe(tool, generation)
-            text = json.dumps({"name": name, "description": description, **details}, ensure_ascii=False)
-            if self._bootstrap_refs.get(text) != ref:
-                # A replacement can have exactly the same model-facing description.
-                self._bootstrap_acked.discard(text)
-                visible.discard(text)
-                self._bootstrap_refs[text] = ref
-            if not queue(text):
-                return False
-            described.add(name)
-            return True
-
-        if self._deferred_local_names_provider is not None:
-            deferred = self._deferred_local_names_provider()
-            for name, tool in self._stable_candidates.items():
-                # JSONL queries always use explicit search in v2, including inside Skills.
-                # A plugin can enable background delegation mid-turn. Deliver the
-                # current wait/read/cancel schema in history, keeping the prefix stable.
-                required = name in DISCOVERABLE_LOCAL_NAMES and name not in deferred
-                if (name == "query_jsonl" or not (required or getattr(tool, "turn_scoped_schema", False))
-                        or getattr(tool, "mcp_tool_id", None) is not None
-                        or not self.is_discoverable(tool) or not self.is_current_target(name, tool)):
-                    continue
-                queue_tool(name, tool.description, tool, 0)
-        eager_tools = []
         entries = self._catalog.snapshot()
-        for entry in entries:
-            if ((entry.model_name not in native_names and not self._is_eager_entry(entry)) or entry.name_conflict
-                    or not self._entry_is_allowed(entry) or not self.is_discoverable(entry.tool)):
-                continue
-            if queue_tool(entry.model_name, entry.tool.description, entry.tool, entry.generation):
-                eager_tools.append(entry.tool)
-        instructions = _server_instructions_payload(
-            eager_tools, seen_instructions, max_chars=description_budget - pending_size,
-        )
-        if instructions:
-            queue(json.dumps(instructions, ensure_ascii=False))
-        if omitted:
-            notice = json.dumps({"error": "Some tool descriptions were omitted due to the bootstrap size limit. Search exact tool_names to obtain individual schemas.", "omitted_count": omitted}, ensure_ascii=False)
-            if notice not in visible:
-                pending.append(notice)
+        selected, pending = self._bootstrap_batch(entries, visible, seen_instructions, native_names)
+        described = {tool.name for tool in selected}
         self._bootstrap_issued.update(pending)
         if self.by_name and self._search_tool is not None:
             # A → B → A must publish A again even if both snapshots remain in history.
@@ -1609,7 +1646,8 @@ class MCPToolExposureManager:
         """Append in discovery order, never in the iteration order of the delivery set."""
         offered = {definition.name for definition in prepared.definitions}
         for ref, (tool, definition, _) in self._stable_refs.items():
-            if (tool.name not in offered and prepared.routed_definitions.get(tool.name) is definition
+            if (tool.name not in offered and tool.name not in prepared.script_routes
+                    and prepared.routed_definitions.get(tool.name) is definition
                     and self.is_discoverable(tool) and not getattr(tool, "turn_scoped_schema", False)
                     and prepared.validate_routed_call(tool.name) is None):
                 yield ref, definition
@@ -1624,7 +1662,9 @@ class MCPToolExposureManager:
             elif text in self._bootstrap_issued:
                 self._bootstrap_acked.add(text)
 
-    def restore_compacted_descriptions(self, messages: list[Message]) -> list[Message]:
+    def restore_compacted_descriptions(
+        self, messages: list[Message], *, names: Iterable[str] | None = None,
+    ) -> list[Message]:
         """Replay acknowledged, still-valid discoveries without issuing new refs."""
         from ..schema import Message
 
@@ -1639,6 +1679,8 @@ class MCPToolExposureManager:
         restored = list(messages)
         for ref, (tool, definition, generation) in self._stable_refs.items():
             mcp_generation = generation if getattr(tool, "mcp_tool_id", None) is not None else None
+            if names is not None and tool.name not in names:
+                continue
             if (ref not in self._search_refs or not self.is_current_target(tool.name, tool)
                     or not self.is_discoverable(tool) or not definition.matches_target(tool)
                     or definition.description != tool.description
