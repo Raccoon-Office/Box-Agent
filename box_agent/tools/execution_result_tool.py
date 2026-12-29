@@ -261,13 +261,7 @@ class ReportExecutionResultTool(Tool):
 
     @property
     def description(self) -> str:
-        return (
-            "Report observed results with the final reply (summary if no text). "
-            "completed requires changes, passed checks and criteria_evaluations with evidence. "
-            "Use partial for a usable draft with known_limitations, blocked for an external obstacle "
-            "preventing delivery, needs_input for questions. "
-            "This does not authorize or submit external work."
-        )
+        return "Report verified results. For completed, include changes, passed checks and criteria_evaluations with evidence."
 
     @property
     def parameters(self) -> dict[str, Any]:

@@ -901,14 +901,7 @@ def _workspace_tool_registrations(
     )
     _out(f"{Colors.GREEN}✅ Loaded user-decision request tool{Colors.RESET}")
 
-    def create_receipt():
-        receipt = ReportExecutionResultTool()
-        receipt._model_exposure_direct = (
-            process_owner_id is not None and not config.tools.on_demand_tool_exposure
-        )
-        return receipt
-
-    yield "report_execution_result", create_receipt
+    yield "report_execution_result", ReportExecutionResultTool
     _out(f"{Colors.GREEN}✅ Loaded execution result reporting tool{Colors.RESET}")
 
     if sandbox_mode:

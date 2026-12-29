@@ -5,7 +5,6 @@ from __future__ import annotations
 from collections.abc import Callable, Iterable, Mapping
 from typing import Any
 
-from ..events import ArtifactEvent, SubAgentEvent, ToolCallResult
 from .base import Tool, build_tool_name_index
 
 
@@ -15,7 +14,7 @@ _COMMON_DISCOVERABLE_LOCAL_NAMES = frozenset({
     # device_list stays direct and points to these operations by exact name.
     "session_list", "session_read", "session_start", "session_send",
     "session_get_turn", "session_wait", "session_cancel", "device_artifact_upload",
-    "mcp_config", "report_execution_result", "mcp_app_followup",
+    "mcp_config", "mcp_app_followup",
     "cua_repl_js", "cua_repl_reset", "browser_repl_js", "browser_repl_reset",
     "mcp__computer-use__list_apps", "mcp__computer-use__get_app", "mcp__computer-use__list_windows",
     "mcp__computer-use__get_state", "mcp__computer-use__click", "mcp__computer-use__drag",
@@ -52,7 +51,7 @@ V2_DISCOVERABLE_LOCAL_NAMES = _COMMON_DISCOVERABLE_LOCAL_NAMES | frozenset(V2_CA
     "search_connectors", "suggest_connectors",
 }
 
-_SPREADSHEET_TOOLS = frozenset({"query_jsonl", "report_execution_result", "verify_excel"})
+_SPREADSHEET_TOOLS = frozenset({"query_jsonl", "verify_excel"})
 
 # These audited method hints change schema visibility only. They never register
 # tools, enable configurations, or grant permission to resources or side effects.
@@ -61,9 +60,9 @@ SKILL_TOOL_HINTS: Mapping[str, frozenset[str]] = {
     "computer-use": frozenset({"cua_repl_js", "cua_repl_reset"}),
     "mcp-config": frozenset({"mcp_config"}),
     "memory-guide": frozenset({"memory_read", "memory_search", "memory_write", "memory_edit", "memory_list_corrections", "memory_write_correction", "memory_supersede_correction", "memory_delete_correction"}),
-    "ppt-fast": frozenset({"append_file", "query_jsonl", "report_execution_result"}),
-    "docx": frozenset({"append_file", "report_execution_result"}),
-    "pdf": frozenset({"append_file", "report_execution_result"}),
+    "ppt-fast": frozenset({"append_file", "query_jsonl"}),
+    "docx": frozenset({"append_file"}),
+    "pdf": frozenset({"append_file"}),
     "data-analysis-workflow": _SPREADSHEET_TOOLS,
     "xlsx": _SPREADSHEET_TOOLS,
     "hyperframes-video": frozenset({"append_file"}),
@@ -72,43 +71,11 @@ SKILL_TOOL_HINTS: Mapping[str, frozenset[str]] = {
 }
 
 
-# Tools that can change the workspace. After one runs (even if it fails), the turn may owe the
-# host an execution receipt (ArtifactEvent alone misses in-place shell edits).
-WORKSPACE_MUTATING_TOOLS = frozenset({"write_file", "edit_file", "apply_patch", "append_file", "bash", "execute_code"})
-
-
 def triggered_local_tools(targets: Iterable[Tool], available: Mapping[str, Tool]) -> tuple[str, ...]:
-    """Situational tools a completed step makes necessary for the next request.
-
-    ``targets`` are the tools that actually ran, whether or not they succeeded:
-    a failing command can still have changed files, and an App tool can return
-    an error together with a card the model must then follow up on.
-
-    Delivered through the normal required-tool path, so the model can call them
-    without a tool_search round and the request prefix stays stable.
-    """
-    names: list[str] = []
-    for tool in targets:
-        if getattr(tool, "mcp_ui_resource_uri", None):
-            # The call may have produced an App card; its workflow closes with
-            # stop and the execution receipt in one response.
-            names.extend(("mcp_app_followup", "report_execution_result"))
-        if getattr(tool, "name", None) in WORKSPACE_MUTATING_TOOLS:
-            names.append("report_execution_result")
-    return tuple(name for name in dict.fromkeys(names) if name in available)
-
-
-def event_reports_file_change(event: Any) -> bool:
-    """Whether a tool-step event shows the turn may now owe an execution receipt.
-
-    A child agent's work reaches the parent only as nested events, and its
-    summary need not name the files it changed. Read-only delegation does not count.
-    """
-    if isinstance(event, SubAgentEvent):
-        event = event.event
-        if isinstance(event, ToolCallResult):
-            return event.tool_name in WORKSPACE_MUTATING_TOOLS
-    return isinstance(event, ArtifactEvent)
+    """An App can return a card even on error. Offer follow-up after either outcome."""
+    if "mcp_app_followup" in available and any(getattr(tool, "mcp_ui_resource_uri", None) for tool in targets):
+        return ("mcp_app_followup",)
+    return ()
 
 
 def v2_capability_hints(tools: Mapping[str, Tool]) -> dict[str, str]:

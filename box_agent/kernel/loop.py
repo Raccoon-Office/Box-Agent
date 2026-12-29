@@ -29,7 +29,7 @@ from ..cache_fingerprint import build_cache_fingerprint
 from ..tool_interface import without_native_descriptions
 from ..tools.completion_checks import CompletionChecks, CompletionContext
 from ..tools.execution_result_tool import EXECUTION_RESULT_TOOL_NAME
-from ..tools.local_tool_exposure import event_reports_file_change, triggered_local_tools
+from ..tools.local_tool_exposure import triggered_local_tools
 from ..tools.web_search_preview import iter_signed_preview_images
 from ..config import AgentConfig, ToolLimitsConfig
 from ..llm.capabilities import bound_context_token_limit, model_context_window
@@ -1158,15 +1158,6 @@ async def _run_agent_loop_impl(
     if tool_run_context_sink is not None:
         tool_run_context_sink(tool_run_context)
     visible_tool_call_total = 0
-    receipt_tool_exposed = False
-
-    def expose_receipt_tool() -> None:
-        nonlocal receipt_tool_exposed
-        receipt_tool_exposed = True
-        require_receipt = getattr(tool_exposure_manager, "require_local_tools", None)
-        if callable(require_receipt) and EXECUTION_RESULT_TOOL_NAME in tools:
-            require_receipt((EXECUTION_RESULT_TOOL_NAME,))
-
     empty_final_answer_retry_injected = False
     textual_call_retried = False
     verified_evidence_urls: set[str] = set()
@@ -1370,7 +1361,7 @@ async def _run_agent_loop_impl(
                 preview = list(result.messages)
                 append_tool_descriptions(preview, compaction=True, prepared=proposed)
                 estimate = _calibrated_context_estimate(
-                    without_native_descriptions(preview, proposed.native_route_names),
+                    without_native_descriptions(preview, proposed),
                     {tool.name: tool for tool in proposed.definitions}, llm=llm, calibration=calibration,
                 )
                 if estimate <= limit or not count:
@@ -1634,8 +1625,6 @@ async def _run_agent_loop_impl(
                 yield injected_event
 
         if tool_run_context.background_artifacts:
-            if not receipt_tool_exposed:
-                expose_receipt_tool()
             for artifact in tool_run_context.background_artifacts:
                 yield artifact
             tool_run_context.background_artifacts.clear()
@@ -2048,7 +2037,7 @@ async def _run_agent_loop_impl(
             else:
                 request_messages = [*messages, *request_context_messages]
                 if named_tool_context:
-                    request_messages = without_native_descriptions(request_messages, prepared_tools.native_route_names)
+                    request_messages = without_native_descriptions(request_messages, prepared_tools)
                 provider_request_messages = ([*request_messages, transient_message]
                                              if transient_message is not None else request_messages)
 
@@ -3595,8 +3584,6 @@ async def _run_agent_loop_impl(
                 if isinstance(record, ToolStepSummary):
                     tool_summary = record
                 else:
-                    if not receipt_tool_exposed and event_reports_file_change(record):
-                        expose_receipt_tool()
                     yield record
         if cancelled():
             _cleanup_incomplete_messages(messages)
