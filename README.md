@@ -151,6 +151,10 @@ Use `run_in_background: true` for long commands. A foreground command can also
 move to the background if the Bash wait limit is reached before the script deadline.
 In either case, pass the returned `job_id` to `job_output` or `job_kill`.
 
+In `coexist` and `hide_all_eligible`, JavaScript execution has a 60-second limit.
+The overall `timeout` includes tool waits and defaults to 360 seconds, capped at 600.
+Waiting for permission approval pauses the overall timer.
+
 For exposure experiments, set `tools.run_code_exposure_mode`. If omitted,
 `tools.enable_run_code` retains its original behavior. An explicit mode overrides it.
 

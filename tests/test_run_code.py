@@ -54,8 +54,12 @@ from tests.test_video_tool import media as video_media
 requires_quickjs = pytest.mark.skipif(not quickjs_available(), reason="install the run-code extra")
 
 
-async def run(tmp_path, code, *, tools=None, specs=(), model_replies=None, emitted=None, timeout=60,
+async def run(tmp_path, code, *, tools=None, specs=(), model_replies=None, emitted=None, timeout=None,
               direct=None, artifact_detection_enabled=False, user_text="test", **kwargs):
+    arguments = {"description": "test", "code": code}
+    if timeout is not None:
+        arguments["timeout"] = timeout
+
     class Model:
         first = True
 
@@ -64,7 +68,7 @@ async def run(tmp_path, code, *, tools=None, specs=(), model_replies=None, emitt
                 self.first = False
                 yield StreamEvent(type="finish", finish_reason="tool_use", tool_calls=[
                     ToolCall(id="parent", type="function", function=direct or FunctionCall(
-                        name="run_code", arguments={"description": "test", "code": code, "timeout": timeout},
+                        name="run_code", arguments=arguments,
                     )),
                 ])
             else:
@@ -119,8 +123,8 @@ def test_script_guidance_preserves_native_contracts_and_file_tool_inheritance(tm
     assert "call this tool directly" in image.description and "call this tool directly" not in image.script_description
     assert "runtime handles billing confirmation" in image.script_description
     help_text = views["run_code"].parameters["properties"]["code"]["description"]
-    assert "Tool waits cannot extend the script deadline" in help_text
-    assert "default 60s" in help_text and "capped at 120s" in help_text
+    assert "Tool waits count only toward the overall timeout" in help_text
+    assert "default 360s" in help_text and "capped at 600s" in help_text
     assert "next chunk_index in the text receipt" not in help_text
 
 
@@ -1182,14 +1186,60 @@ async def test_serial_limit_stops_before_the_51st_read(tmp_path):
     assert not result.success and "child call limit" in result.error
 
 
+@pytest.mark.parametrize("mode", ["coexist", "hide_all_eligible", "hide_readonly"])
+def test_timeout_schema_matches_the_rendered_guidance(mode):
+    tool = RunCodeTool(exposure_mode=mode)
+    view, = DefaultToolEngine(tools={tool.name: tool}).prepare_tools().definitions
+    params = view.to_schema()["input_schema"]["properties"]
+    assert params == view.to_openai_schema()["function"]["parameters"]["properties"]
+    default, cap = (60, 120) if mode == "hide_readonly" else (360, 600)
+    assert params["timeout"]["default"] == default
+    assert f"capped at {cap}" in params["timeout"]["description"]
+    guidance = view.description + params["code"]["description"]
+    assert f"default {default}s, capped at {cap}s" in guidance
+    if mode != "hide_readonly":
+        assert "JS execution is limited to 60s" in guidance
+        assert "Tool waits count only toward the overall timeout" in guidance
+
+
 @requires_quickjs
-async def test_description_optional_and_timeout_capped(monkeypatch):
-    tool = RunCodeTool()
-    run_spy = AsyncMock(wraps=tool._run)
-    monkeypatch.setattr(tool, "_run", run_spy)
-    result = await tool.invoke({"code": 'console.log("ok")', "timeout": 121})
-    assert result.success and result.content == "ok\n"
-    assert run_spy.await_args.args[2] == 120
+@pytest.mark.parametrize("mode", ["coexist", "hide_all_eligible", "hide_readonly"])
+@pytest.mark.parametrize("requested", [None, 10, 540, 601])
+async def test_overall_timeout_does_not_raise_js_execution_limit(monkeypatch, mode, requested):
+    tool = RunCodeTool(exposure_mode=mode)
+    timer = Mock(wraps=asyncio.timeout)
+    monkeypatch.setattr(asyncio, "timeout", timer)
+    worker = AsyncMock(return_value=ToolResult(success=True, content="ok"))
+    monkeypatch.setattr(tool, "_run", worker)
+    args = {"code": 'return "ok";'}
+    if requested is not None:
+        args["timeout"] = requested
+    result = await tool.invoke(args)
+    assert result.success, result.error
+    legacy = mode == "hide_readonly"
+    overall = min(requested or 60, 120) if legacy else min(requested or 360, 600)
+    timer.assert_called_once_with(overall)
+    assert worker.await_args.args[2] == (overall if legacy else 60)
+
+
+@requires_quickjs
+@pytest.mark.parametrize("mode", ["coexist", "hide_all_eligible"])
+async def test_slow_child_wait_does_not_spend_js_execution_time(monkeypatch, mode):
+    monkeypatch.setattr(run_code, "_JS_TIMEOUT_SECONDS", 0.2)
+
+    async def dispatch(name, args):
+        await asyncio.sleep(0.4)
+        return ToolResult(success=True, content="done")
+
+    tool = RunCodeTool(exposure_mode=mode)
+    ctx = ToolInvocationContext(invoke_child_tool=dispatch)
+    code = 'const text = await tools.read_file({path: "slow"});'
+    async with asyncio.timeout(5):
+        result = await tool.invoke({"code": code + "return text;"}, context=ctx)
+        assert result.success and result.content == "done", result.error
+        loop = await tool.invoke({"code": code + "while (true) {}", "timeout": 600}, context=ctx)
+    assert not loop.success and "timed out during JavaScript execution" in loop.error
+    assert loop.raw_output["successful_child_calls"] == 1
 
 
 @requires_quickjs
@@ -3000,7 +3050,7 @@ def test_hidden_script_help_uses_tool_guidance_and_does_not_extend_waits(tmp_pat
     view, = DefaultToolEngine(tools={t.name: t for t in tools}).prepare_tools().definitions
     code = view.to_schema()["input_schema"]["properties"]["code"]["description"]
     assert code == view.to_openai_schema()["function"]["parameters"]["properties"]["code"]["description"]
-    assert "Tool waits cannot extend the script deadline" in view.description
+    assert "Tool waits count only toward the overall timeout" in view.description
     assert "300000" in code and "timeout_ms" in code
     assert "python-docx (from docx import Document) outside run_code" in code
     assert "Monty sandbox" not in code

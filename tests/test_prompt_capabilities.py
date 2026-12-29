@@ -340,8 +340,8 @@ async def test_session_tool_guidance_matches_quickjs_schema(tmp_path, monkeypatc
                        "开始一项工作前标记进行中", "拒绝后本轮不得重试或绕过", "有序分块",
                        "不要为了通过校验修改输入文件", "权限拒绝和访问限制不能靠切换绕过"):
             assert phrase in prompt
-        for phrase in ("plain loops", "Promise.allSettled", "default 60s", "capped at 120s",
-                       "cannot extend", "run_in_background: true", "native batch"):
+        for phrase in ("plain loops", "Promise.allSettled", "default 360s", "capped at 600s",
+                       "JS execution is limited to 60s", "run_in_background: true", "native batch"):
             assert phrase in runner.description
         assert "asyncio.gather" not in help_text and "RETURNED_REF" not in help_text
         assert "Prefer direct tools" not in runner.description

@@ -120,6 +120,9 @@ V2 用返回的 `tool_ref` 调用 `await tools.call(ref, args)`。两者的 `arg
 如果 Bash 的前台等待时间先于脚本到期，命令也可能自动转入后台。
 两种情况下都可用返回的 `job_id` 调用 `job_output` 或 `job_kill`。
 
+在 `coexist` 和 `hide_all_eligible` 模式下，JavaScript 累计执行时间上限为 60 秒。
+脚本总限时 `timeout` 默认 360 秒，最多 600 秒。等待工具返回只计入总限时，等待权限审批时暂停计时。
+
 通过 `tools.run_code_exposure_mode` 选择实验组。未配置时沿用 `tools.enable_run_code`，显式设置模式后以模式为准。
 
 | 模式 | 外层工具 |

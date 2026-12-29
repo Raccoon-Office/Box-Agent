@@ -23,6 +23,7 @@ from .process_cleanup import await_cleanup, start_cleanup
 
 _WORKER = Path(__file__).with_name("_quickjs_worker.py")
 MAX_CALLS = 50
+_JS_TIMEOUT_SECONDS = 60
 
 
 @dataclass(frozen=True)
@@ -317,11 +318,6 @@ def _local_examples(names: tuple[str, ...]) -> list[str]:
     return lines
 
 
-_TIMEOUT_HELP = (
-    "All steps share the timeout (default 60s, capped at 120s). Tool waits cannot extend the script deadline."
-)
-
-
 def describe_run_code(prepared: PreparedTools) -> PreparedTools:
     """Render only the current step's admitted tools, without mutating shared targets."""
     target = prepared.targets.get("run_code")
@@ -359,7 +355,7 @@ def describe_run_code(prepared: PreparedTools) -> PreparedTools:
     if example := _batch_example(example_names):
         lines.extend([example, ""])
     if full_hiding:
-        description += " Use native batch arguments when available. " + _TIMEOUT_HELP
+        description += " Use native batch arguments when available. " + target.timeout_help
         if "bash" in names:
             description += " For long commands use tools.bash({command, run_in_background: true})."
         if allow_refs or "web_search" in names or "web_extract" in names:
@@ -377,7 +373,7 @@ def describe_run_code(prepared: PreparedTools) -> PreparedTools:
             description += " Use plain loops for local files."
         lines.extend(_local_examples(names))
     else:
-        lines.append(_TIMEOUT_HELP)
+        lines.append(target.timeout_help)
     lines.append("Pass one object. Omit only for empty args. TypeScript signatures for reference "
                  "(? optional, common options shown):")
     for name in sorted(names, key=lambda key: key not in routes):
@@ -723,35 +719,49 @@ class RunCodeTool(EventEmittingTool):
     description = (
         _purpose + _usage + "Prefer direct tools for a single lookup or full output. " + _access
     )
-    parameters = {
-        "type": "object",
-        "properties": {
-            "description": {"type": "string", "default": "", "description": "Optional purpose of this program"},
-            "code": {
-                "type": "string", "minLength": 1,
-                "description": (
-                    "Top-level await. No Node, fs, fetch, process or direct external access. "
-                    "Chain dependent steps in the same script. "
-                    "Promise.all rejects on the first error. Use Promise.allSettled or try/catch per item "
-                    "for missing files, invalid arguments, duplicate queries, failed pages and MCP business errors. "
-                    "Report and skip verification challenges. Hooks may replace structured results with text. "
-                    "Use BigInt for integers outside the safe Number range. Tool results use BigInt for these. "
-                    "Non-finite numbers become null. Fresh state per run. Up to 50 calls share the task budget. "
-                    "Send only authorized data. "
-                    "Normal approvals resume pending calls. Denials, hook blocks and exhausted budgets stop the script. "
-                    "No rollback. Check receipts and never replay completed actions."
-                ),
-            },
-            "timeout": {"type": "integer", "minimum": 1, "default": 60, "description": "Seconds, capped at 120."},
-        },
-        "required": ["code"],
-        "additionalProperties": False,
-    }
 
     def __init__(self, *, exposure_mode: str = "coexist", direct_call_policy: str = "strict") -> None:
         super().__init__()
         self.exposure_mode = exposure_mode
         self.direct_call_policy = direct_call_policy
+        self._default_timeout, self._max_timeout = (60, 120) if exposure_mode == "hide_readonly" else (360, 600)
+
+    @property
+    def timeout_help(self) -> str:
+        total = f"All steps share the timeout (default {self._default_timeout}s, capped at {self._max_timeout}s). "
+        if self.exposure_mode == "hide_readonly":
+            return total + "Tool waits cannot extend the script deadline."
+        return total + f"JS execution is limited to {_JS_TIMEOUT_SECONDS}s. Tool waits count only toward the overall timeout."
+
+    @property
+    def parameters(self) -> dict[str, Any]:
+        return {
+            "type": "object",
+            "properties": {
+                "description": {"type": "string", "default": "", "description": "Optional purpose of this program"},
+                "code": {
+                    "type": "string", "minLength": 1,
+                    "description": (
+                        "Top-level await. No Node, fs, fetch, process or direct external access. "
+                        "Chain dependent steps in the same script. "
+                        "Promise.all rejects on the first error. Use Promise.allSettled or try/catch per item "
+                        "for missing files, invalid arguments, duplicate queries, failed pages and MCP business errors. "
+                        "Report and skip verification challenges. Hooks may replace structured results with text. "
+                        "Use BigInt for integers outside the safe Number range. Tool results use BigInt for these. "
+                        "Non-finite numbers become null. Fresh state per run. Up to 50 calls share the task budget. "
+                        "Send only authorized data. "
+                        "Normal approvals resume pending calls. Denials, hook blocks and exhausted budgets stop the script. "
+                        "No rollback. Check receipts and never replay completed actions."
+                    ),
+                },
+                "timeout": {
+                    "type": "integer", "minimum": 1, "default": self._default_timeout,
+                    "description": f"Overall seconds including tool waits, capped at {self._max_timeout}.",
+                },
+            },
+            "required": ["code"],
+            "additionalProperties": False,
+        }
 
     async def execute(self, **kwargs: Any) -> ToolResult:
         return await self.invoke(kwargs)
@@ -761,7 +771,7 @@ class RunCodeTool(EventEmittingTool):
     ) -> ToolResult:
         if not quickjs_available():
             return ToolResult(success=False, error="run_code requires the run-code extra on Python 3.11+")
-        timeout = min(arguments.get("timeout", 60), 120)
+        timeout = min(arguments.get("timeout", self._default_timeout), self._max_timeout)
         progress = _ChildProgress()
         code = _strip_code_fence(arguments["code"])
         dispatch = context.invoke_child_tool if context else None
@@ -770,7 +780,9 @@ class RunCodeTool(EventEmittingTool):
                 if isinstance(dispatch, ChildToolScope):
                     dispatch.script_timeout = timer
                     progress.file_changes = dispatch.file_changes
-                return await self._run(code, dispatch, timeout, progress)
+                # QuickJS excludes async host waits from its own execution timer.
+                js_timeout = timeout if self.exposure_mode == "hide_readonly" else _JS_TIMEOUT_SECONDS
+                return await self._run(code, dispatch, js_timeout, progress)
         except asyncio.TimeoutError:
             return progress.failure("run_code timed out", keep_output=True)
         except _ChildStopped as exc:
@@ -781,7 +793,7 @@ class RunCodeTool(EventEmittingTool):
             return progress.failure(f"run_code: {str(exc)[:1024]}")
 
     async def _run(
-        self, code: str, dispatch: _Dispatch | None, timeout: int, progress: _ChildProgress,
+        self, code: str, dispatch: _Dispatch | None, js_timeout: int, progress: _ChildProgress,
     ) -> ToolResult:
         prepared: PreparedTools | None = None
         if isinstance(dispatch, ChildToolScope):
@@ -794,10 +806,10 @@ class RunCodeTool(EventEmittingTool):
         # eval_async runs CPU-bound JS synchronously and JS can catch cancellation.
         # Keep the deadline and real tool tasks outside that event loop.
         async with _worker_process() as process:
-            return await self._drive(process, code, timeout, names, prepared, dispatch, progress)
+            return await self._drive(process, code, js_timeout, names, prepared, dispatch, progress)
 
     async def _drive(
-        self, process: asyncio.subprocess.Process, code: str, timeout: int, names: set[str],
+        self, process: asyncio.subprocess.Process, code: str, js_timeout: int, names: set[str],
         prepared: PreparedTools | None, dispatch: _Dispatch | None, progress: _ChildProgress,
     ) -> ToolResult:
         assert process.stdin and process.stdout
@@ -826,7 +838,7 @@ class RunCodeTool(EventEmittingTool):
 
         output_before_call = 0
         try:
-            await send(sorted(names), code, timeout)
+            await send(sorted(names), code, js_timeout)
             children = []
             async with asyncio.TaskGroup() as group:
                 while line := await process.stdout.readline():

@@ -100,7 +100,7 @@ def send(*items: object) -> None:
     _output.flush()
 
 
-async def evaluate(names: list[str], code: str, timeout: int, replies: BinaryIO) -> str:
+async def evaluate(names: list[str], code: str, js_timeout: int, replies: BinaryIO) -> str:
     loop = asyncio.get_running_loop()
     pending: dict[int, asyncio.Future] = {}
     sequence = 0
@@ -170,7 +170,7 @@ async def evaluate(names: list[str], code: str, timeout: int, replies: BinaryIO)
         ctx.register("__invoke", invoke)
         ctx.register("__finish", finish)
         try:
-            return await ctx.eval_async(_PROGRAM % (json.dumps(names), json.dumps(code)), timeout=timeout)
+            return await ctx.eval_async(_PROGRAM % (json.dumps(names), json.dumps(code)), timeout=js_timeout)
         finally:
             finish()
 
@@ -180,7 +180,7 @@ async def main() -> None:
     try:
         result = await evaluate(*json.loads(replies.readline()), replies)
     except js.TimeoutError:
-        send("error", "run_code timed out")
+        send("error", "run_code timed out during JavaScript execution")
     except Exception as exc:
         send("error", f"{type(exc).__name__}: {exc}")
     else:
