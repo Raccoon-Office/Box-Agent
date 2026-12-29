@@ -17,6 +17,7 @@ from time import perf_counter
 from typing import TYPE_CHECKING, Any
 
 from ...events import AgentEvent, ArtifactEvent, LLMActivityEvent, ToolCallResult, ToolCallStart
+from ...tool_result_storage import is_persisted_output
 from ...artifact_publication import apply_delivery_policy
 from ..chat_references import DeletionDenials
 from ...kernel.hook_types import HookContext, ResultText, ResultTextResolution, copy_data
@@ -91,7 +92,7 @@ from .execution import PermissionChainCompleted, _policy_decision_payload, strea
 from .preparation import prepare_tools
 from .results import (
     ToolResultPipelineInput, ToolResultPipelineOutcome, finish_tool_result,
-    prepare_tool_result, process_tool_result, save_child_web_result,
+    prepare_delivery, prepare_tool_result, process_tool_result, save_child_web_result,
 )
 from .scheduler import (
     ToolEngine, ToolEngineActivity, ToolEngineProgress, ToolInvocationRequest,
@@ -674,7 +675,8 @@ class DefaultToolEngine:
 
     def _request(self, call: ToolCallRecord, prepared: PreparedTools,
                  control: ToolStepControl | None = None, search: SearchBatch | None = None,
-                 summary: ToolStepSummary | None = None) -> ToolInvocationRequest:
+                 summary: ToolStepSummary | None = None,
+                 deliveries: list[str] | None = None) -> ToolInvocationRequest:
         error = call.rejection if not call.allowed else (prepared.validate_routed_call(call.name) if call.routed else prepared.validate_call(call.name))
         if call.allowed and call.target is None:
             error = f"Unknown tool: {call.name}"
@@ -703,7 +705,7 @@ class DefaultToolEngine:
 
                 assert summary is not None
                 invocation = replace(invocation, invoke_child_tool=ChildToolScope(
-                    call.call_id, prepared, partial(self._invoke_child_tool, control, search, summary),
+                    call.call_id, prepared, partial(self._invoke_child_tool, control, search, summary, deliveries),
                     asyncio.Semaphore(max(1, self._options.max_parallel_tools)),
                     asyncio.Semaphore(self._options.web_search_concurrency),
                     web_results=call.child_web_results, artifacts=call.child_artifacts,
@@ -749,7 +751,7 @@ class DefaultToolEngine:
 
     async def _invoke_child_tool(
         self, control: ToolStepControl, search: SearchBatch, parent_step: ToolStepSummary,
-        scope: ChildToolScope, name: str, arguments: dict[str, Any],
+        deliveries: list[str] | None, scope: ChildToolScope, name: str, arguments: dict[str, Any],
     ) -> ToolResult:
         """Run one tool against the parent's snapshot without opening a model step."""
         if self._active_calls is None or self._context.is_cancelled():
@@ -779,7 +781,7 @@ class DefaultToolEngine:
                 # parent emits public progress, including during a child retry.
                 async for _ in self._finish_call(
                     call, result, prepared, control, summary, search, set(), child_scope=scope,
-                    child_request=request,
+                    child_request=request, deliveries=deliveries,
                 ):
                     pass
         assert call.child_result is not None
@@ -885,6 +887,7 @@ class DefaultToolEngine:
         summary: ToolStepSummary, search: SearchBatch, emitted_paths: set,
         *, skip_result_hooks: bool = False, preserve_result_on_cancel: bool = False,
         child_scope: ChildToolScope | None = None, child_request: ToolInvocationRequest | None = None,
+        deliveries: list[str] | None = None,
     ) -> AsyncIterator[AgentEvent]:
         context = self._context
         if call.parent_tool_call_id is None:
@@ -1064,7 +1067,7 @@ class DefaultToolEngine:
         if child_scope is None:
             outcome = await run_session_write(context.session_log, process_tool_result, pipeline)
         else:
-            outcome = await self._deliver_child(call, child_scope, pipeline, suppressed)
+            outcome = await self._deliver_child(call, child_scope, pipeline, suppressed, deliveries)
 
         if outcome.correction_notice is not None:
             summary.correction_notices.append(outcome.correction_notice)
@@ -1099,8 +1102,7 @@ class DefaultToolEngine:
                 )
             for event in outcome.events:
                 yield event
-            # Children have no public cards. Retain the latest version per path,
-            # including when the parent has no successful result of its own.
+            # Retain the latest version per path even if the parent fails.
             if call.child_artifacts:
                 call.child_artifacts.update((item.abs_path, item) for item in artifacts)
                 artifacts = list(call.child_artifacts.values())
@@ -1122,24 +1124,30 @@ class DefaultToolEngine:
 
     async def _deliver_child(
         self, call: ToolCallRecord, scope: ChildToolScope, data: ToolResultPipelineInput, suppressed: bool,
+        deliveries: list[str] | None,
     ) -> ToolResultPipelineOutcome:
         from .nested import ChildReply, child_argument_summary, child_reply
 
         # Dedupe and bind without suspending between reading and updating seen keys.
         prepared = prepare_tool_result(data)
-        reply = child_reply(call, data.result, data.visible_content, data.visible_error,
-                            text_modified=prepared.modified)
+        reply = child_reply(call, data.result, data.visible_content, data.visible_error, prepared=prepared)
         call.child_result = reply
-        if reply.success and call.name == "web_search":
-            reply.content = prepared.content
 
-        # No raw payloads, persistence text or unfiltered arguments cross this boundary.
+        # Only approved values can cross into the script.
         modified = prepared.modified or suppressed or call.execution_result is None or (
             data.visible_content != call.execution_result.content or data.visible_error != call.execution_result.error
             or data.result.success != call.execution_result.success
         )
+        # Only explicit full captures need native storage before the parent commits.
+        capture = data.result.persistence_content is not None or data.result._model_context_stream is not None
+        if deliveries is not None and call.executed and not modified and capture:
+            message, _ = await run_session_io(prepare_delivery, data, prepared)
+            if is_persisted_output(message.content):
+                deliveries.append(f"{call.name}: {message.content.splitlines()[1]}")
+            else:
+                deliveries.append(f"{call.name}: Full output unavailable. Only a preview was retained.")
         arguments = {} if modified else call.arguments
-        if call.executed and isinstance(reply, ChildReply) and reply.success:
+        if call.executed and isinstance(reply, ChildReply):
             scope.collect_result(reply, data.result, arguments, modified=modified)
         if (call.name in {"web_search", "web_extract"} and call.executed
                 and reply.success and reply.content and not suppressed):
@@ -1367,6 +1375,7 @@ class DefaultToolEngine:
         async def finish_serial(
             call: ToolCallRecord, *, cancelled_before_invocation: bool = False,
         ) -> AsyncIterator[AgentEvent]:
+            deliveries: list[str] = []
             if cancelled_before_invocation:
                 result = ToolResult(success=False, error="Tool execution cancelled before invocation.")
             else:
@@ -1375,12 +1384,18 @@ class DefaultToolEngine:
                         and call.user_visible and context.workspace_dir and _needs_workspace_diff(call)):
                     call.before_files = await _discover_files(_snapshot_workspace_signatures, context.workspace_dir)
                 result = ToolResult(success=False, error="Tool execution interrupted — no result returned.")
-                async with aclosing(self._scheduler.invoke_serial(self._request(call, prepared, control, search, summary))) as records:
+                request = self._request(call, prepared, control, search, summary, deliveries)
+                async with aclosing(self._scheduler.invoke_serial(request)) as records:
                     async for record in records:
                         if isinstance(record, ToolInvocationCompleted):
                             result = record.result
                         else:
                             yield self._event(record, control.step)
+            if deliveries:
+                receipt = "\n".join(deliveries)
+                result.content = f"{result.content}\n{receipt}" if result.content else receipt
+                if result.model_context is not None:
+                    result.model_context += "\n" + receipt
             skip_result_hooks = cancelled_before_invocation
             if not cancelled_before_invocation and (
                 allow_hosted_image_approval and context.is_cancelled() and not result.success
@@ -1389,7 +1404,7 @@ class DefaultToolEngine:
                 result = ToolResult(success=False, error="Tool execution cancelled before completion.")
                 skip_result_hooks = True
             async with aclosing(self._finish_call(
-                call, result, prepared, control, summary, search, set(), skip_result_hooks=skip_result_hooks,
+                call, result, prepared, control, summary, search, set(), skip_result_hooks=skip_result_hooks, deliveries=deliveries,
                 preserve_result_on_cancel=allow_hosted_image_approval,
             )) as events:
                 async for event in events:

@@ -188,8 +188,10 @@ def test_read_only_tools_retain_parallel_admission_for_all_backends():
     from box_agent.agent import _GoalReadTool
     from box_agent.desktop_memory.tools import DesktopMemoryTool
 
-    checks = {"goal_read": [_GoalReadTool]}
-    for name in ("validate_table", "list_skills", "todo_read", "sandbox_status", "memory_read",
+    from box_agent.tools.todo_tool import TodoReadTool
+
+    checks = {"goal_read": [_GoalReadTool], "todo_read": [TodoReadTool]}
+    for name in ("validate_table", "list_skills", "sandbox_status", "memory_read",
                  "memory_search", "memory_list_corrections", "memory_managed_read", "memory_experience_search"):
         checks[name] = [DesktopMemoryTool(None, name.removeprefix("memory_")) if cls is DesktopMemoryTool else cls
                         for cls in SHORTCUTS[name].targets]

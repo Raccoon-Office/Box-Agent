@@ -661,8 +661,8 @@ class ToolResultStorage:
 
         declared_limit = getattr(tool, "max_result_size_chars", None)
         if isinstance(declared_limit, (int, float)) and math.isinf(declared_limit):
-            # An unbounded output page does not imply an unbounded diagnostic.
-            if not require_budget:
+            # Unlimited inline pages still honor an explicit full capture stream.
+            if not require_budget and stream is None:
                 return message
             declared_limit = None
         threshold = self.default_result_limit

@@ -492,18 +492,18 @@ class SearchFilesTool(EventEmittingTool):
         """Execute a bounded file-name or content search."""
         try:
             if not isinstance(pattern, str) or not pattern:
-                return ToolResult(success=False, error="search_files requires a non-empty pattern")
+                return ToolResult(success=False, error_kind="business", error="search_files requires a non-empty pattern")
             if target not in {"content", "files"}:
-                return ToolResult(success=False, error="target must be 'content' or 'files'")
+                return ToolResult(success=False, error_kind="business", error="target must be 'content' or 'files'")
             if output_mode not in {"content", "files_only", "count"}:
-                return ToolResult(success=False, error="Invalid output_mode")
+                return ToolResult(success=False, error_kind="business", error="Invalid output_mode")
             if (
                 isinstance(offset, int)
                 and not isinstance(offset, bool)
                 and offset > MAX_SEARCH_OFFSET
             ):
                 return ToolResult(
-                    success=False,
+                    success=False, error_kind="business",
                     error=(
                         f"offset must be at most {MAX_SEARCH_OFFSET:,}; narrow the path or "
                         "pattern instead of skipping an unbounded result set"
@@ -551,7 +551,7 @@ class SearchFilesTool(EventEmittingTool):
                         "with this absolute path. Permissions will be checked on that call."
                     )
                 return ToolResult(
-                    success=False,
+                    success=False, error_kind="business",
                     error=error,
                     raw_output={
                         "code": "PATH_NOT_FOUND",
@@ -564,7 +564,7 @@ class SearchFilesTool(EventEmittingTool):
                 try:
                     re.compile(pattern)
                 except re.error as exc:
-                    return ToolResult(success=False, error=f"Invalid search regex: {exc}")
+                    return ToolResult(success=False, error_kind="business", error=f"Invalid search regex: {exc}")
 
             stop_event = threading.Event()
             deadline = time.monotonic() + self.search_timeout_seconds

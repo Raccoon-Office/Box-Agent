@@ -1658,9 +1658,22 @@ class MCPTool(Tool):
                     and not self._connector_id and not self._server_url
                     and isinstance(meta, dict) and meta.get("box_agent/error_kind") == "business"
                 )
+                if page_failure:
+                    detail = err_msg.removeprefix(f"Error executing tool {self._remote_name}: ")
+                    if not detail.startswith("WEB_VERIFICATION_REQUIRED:"):
+                        detail = f"WEB_EXTRACT_FAILED: {detail}"
+                    failure_context = f"Error: {detail}"
+                # Legacy MCP servers can return a denial as plain isError text.
+                # Managed extraction requires an authenticated page-failure tag.
+                denied = err_msg.strip().casefold().startswith((
+                    "access denied", "permission denied", "operation not permitted",
+                ))
+                recoverable = page_failure or (
+                    not is_web_extract and not denied and bool(public_content or structured_error)
+                )
                 return ToolResult(
                     success=False,
-                    error_kind="business" if page_failure else None,
+                    error_kind="business" if recoverable else "internal",
                     content=public_content,
                     error=err_msg,
                     model_context=failure_context,

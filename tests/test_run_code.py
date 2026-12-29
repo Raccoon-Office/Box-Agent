@@ -291,16 +291,15 @@ async def test_local_shortcuts_use_real_readers(tmp_path):
     (tmp_path / "data.csv").write_text("amount\n10\n20\n")
     tools = [
         RunCodeTool(), SearchFilesTool(str(tmp_path), False), ReadEmailTool(str(tmp_path), False),
-        ValidateTableTool(str(tmp_path), False), TodoReadTool(TodoStore()),
+        ValidateTableTool(str(tmp_path), False),
     ]
     reply = await run(tmp_path, """
 console.log((await tools.search_files({pattern: "Monday"})).includes("message.eml"));
 console.log((await tools.read_email({path: "message.eml"})).body.trim());
 console.log((await tools.validate_table({path: "data.csv", fields: {amount: {type: "integer"}}})).records);
-console.log(Boolean(await tools.todo_read({})));
 """, tools={t.name: t for t in tools})
     assert reply.success, reply.error
-    assert reply.content.splitlines() == ["true", "Monday", "2", "true"]
+    assert reply.content.splitlines() == ["true", "Monday", "2"]
 
 
 @requires_quickjs
@@ -2704,14 +2703,17 @@ await tools.append_file({path: "last.txt", content: "continued"});
 async def test_background_job_is_owned_and_can_be_read_and_stopped(tmp_path, write_tools, explicit):
     registry = write_tools["job_output"].job_registry
     write_tools["bash"].default_timeout_seconds = 1
+    replies = []
     try:
         result = await run(tmp_path, f"""
 const job = await tools.bash({{command: "echo started; sleep 30", run_in_background: {json.dumps(explicit)}}});
 console.log(job.job_id, job.lifetime, job.stdout);
 console.log(await tools.job_output({{job_id: job.job_id, wait: true, timeout_ms: 500}}));
 await tools.job_kill({{job_id: job.job_id}});
-""", tools=write_tools)
+""", tools=write_tools, model_replies=replies)
         assert result.success, result.error
+        first = replies[0].splitlines()[0]
+        assert "started background task" in first and result.raw_output["calls"][0]["job_id"] in first
         receipt = result.raw_output["calls"][0]
         assert receipt["job_id"] in result.content and "bash_id" not in receipt
         assert "started" in result.content and "turn" in result.content
@@ -2846,21 +2848,17 @@ throw Error("boom");
 @requires_quickjs
 async def test_state_shortcuts_use_registered_stores_without_enabling_control_tools(tmp_path):
     from box_agent.tools.memory_tool import MemoryWriteTool
-    from box_agent.tools.todo_tool import TodoWriteTool
 
-    store, memory = TodoStore(), Mock()
+    memory = Mock()
     memory.read_context.return_value = "saved"
-    tools = {t.name: t for t in (RunCodeTool(), TodoWriteTool(store), TodoReadTool(store), MemoryWriteTool(memory))}
+    tools = {t.name: t for t in (RunCodeTool(), MemoryWriteTool(memory))}
     result = await run(tmp_path, """
-await tools.todo_write({action: "create", todos: [{task: "check", status: "pending"}]});
 await tools.memory_write({content: "note", category: "context", topic: "project"});
-console.log(await tools.todo_read({}));
 await tools.goal_write({});
 """, tools=tools)
     assert not result.success and "TypeError: not a function" in result.error
     assert "CHILD_TOOL_UNAVAILABLE" not in result.error
-    assert "Completed writes before failure: 1 todo_write, 2 memory_write" in result.error
-    assert store.list()[0]["task"] == "check"
+    assert "Completed writes before failure: 1 memory_write" in result.error
     memory.append_context.assert_called_once_with("note", topic="project")
     assert not {"execute_code", "goal_write", "tool_search", "get_skill", "sub_agent",
                 "request_user_input", "run_code"}.intersection(SHORTCUTS)
@@ -2945,7 +2943,7 @@ def test_exposure_mode_projects_only_available_shortcuts_in_both_provider_schema
     if mode == "hide_readonly":
         hidden = {"read_file", "glob", "grep", "search_files", "web_search", "web_extract"}
     if mode == "hide_all_eligible":
-        hidden = set(tools) - {"call_tool", "run_code"}
+        hidden = set(tools) - {"call_tool", "run_code", "todo_read"}
     assert visible == set(tools) - hidden
     assert set(prepared.script_routes) == hidden
     assert all(prepared.validate_call(name) is None for name in hidden)
@@ -3078,12 +3076,15 @@ def test_hidden_tool_help_includes_bounds_defaults_and_action_rules_without_chan
     assert "chunk_index?: number /* integer, >=0, default 0 */" in signatures["tools.write_file"]
     assert "final:false" in code and "final:true" in code and "final=false" not in code
     assert "unique unless replace_all is true" in code and "replace_all:true" in code
-    assert "space (context)" in code and ">=1 items" in signatures["tools.todo_write"]
+    assert "space (context)" in code and "tools.todo_write" not in signatures
     assert r"*** Begin Patch\n*** Update File: orders.md\n@@\n " in code
-    assert "todos[].id: Omit on create. Required on update." in code
-    assert "todos[].task: Required for create." in code
-    assert "todos[].reason: Required for blocked or cancelled." in code
-    assert "Tasks running concurrently can all be in_progress" in code
+    schema = tools["todo_write"].parameters["properties"]["todos"]
+    assert schema["minItems"] == 1
+    props = schema["items"]["properties"]
+    assert "Omit on create. Required on update." in props["id"]["description"]
+    assert "Required for create." in props["task"]["description"]
+    assert "Required for blocked or cancelled." in props["reason"]["description"]
+    assert "Tasks running concurrently can all be in_progress" in tools["todo_write"].description
     assert "8000-character limit" not in code and "in separate programs" not in code
     assert "next chunk_index in the text receipt" in code and "next_chunk_index" not in code
     assert "Discard an uncommitted transaction" in code and "up to 16 KiB" in code
@@ -3112,8 +3113,8 @@ def test_only_hidden_tools_inherit_current_descriptions_in_both_provider_schemas
     assert ("1–5 for image" in code) == hidden
     assert ("YYYY-MM-DD..YYYY-MM-DD" in code) == hidden
     assert ("longer pages are summarized" in code) == hidden
-    assert ("todos[].id" in code) == (mode == "hide_all_eligible")
-    assert ("todo_write" in {d.name for d in step.definitions}) == (mode != "hide_all_eligible")
+    assert "todos[].id" not in code
+    assert "todo_write" in {d.name for d in step.definitions}
     limited = engine.prepare_tools(is_tool_visible=lambda n: n != "search_files")
     current = next(d for d in limited.definitions if d.name == "run_code")
     assert search.description not in current.parameters["properties"]["code"]["description"]
@@ -3527,7 +3528,6 @@ async def test_omitted_object_passes_empty_args_to_shortcuts_and_mcp():
     dispatch = AsyncMock(return_value=ToolResult(success=True, content="ok"))
     result = await RunCodeTool().invoke(
         {"code": """
-await tools.todo_read();
 await tools.goal_read();
 await tools.sandbox_status();
 await tools.call("ref");
@@ -3535,7 +3535,7 @@ await tools.call("ref");
     )
     assert result.success, result.error
     assert [call.args for call in dispatch.await_args_list] == [
-        ("todo_read", {}), ("goal_read", {}), ("sandbox_status", {}),
+        ("goal_read", {}), ("sandbox_status", {}),
         ("call_tool", {"tool_ref": "ref", "arguments_json": "{}"}),
     ]
 

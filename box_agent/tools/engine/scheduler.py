@@ -188,6 +188,7 @@ class ToolEngine:
         return ToolResult(
             success=False,
             content="",
+            error_kind="internal",
             error=f"Tool execution failed: {detail}\n\nTraceback:\n{trace}",
         )
 

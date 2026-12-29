@@ -209,10 +209,12 @@ class PreparedResult:
 
 def _model_projection(
     pipeline_input: ToolResultPipelineInput, visible_content: str, hook_text_source: Literal["explicit", "legacy"] | None,
-) -> tuple[_ContextResourceHistoryDecision, str, bool]:
+) -> tuple[_ContextResourceHistoryDecision | None, str, bool]:
     result, visible_error = pipeline_input.result, pipeline_input.visible_error
     hook_text_modified = hook_text_source is not None
-    resource_decision = _context_resource_history_decision(
+    # Children share the tool's approved text, but never consume history budgets.
+    child = pipeline_input.parent_tool_call_id is not None
+    resource_decision = None if child else _context_resource_history_decision(
         tool_name=pipeline_input.tool_name,
         arguments=pipeline_input.arguments,
         result=result,
@@ -225,9 +227,12 @@ def _model_projection(
         result=result,
         visible_content=visible_content,
         visible_error=visible_error,
-        resource_receipt=resource_decision.receipt,
+        resource_receipt=resource_decision.receipt if resource_decision else None,
         hook_text_source=hook_text_source,
+        diagnostic_first=child,
     )
+    if child:
+        return None, model_content, False
     if not hook_text_modified and result.success and pipeline_input.server_name == "playwright":
         model_content = _playwright_model_content(
             model_content, explicit_filename=bool(pipeline_input.arguments.get("filename")),
@@ -290,15 +295,9 @@ def prepare_tool_result(pipeline_input: ToolResultPipelineInput) -> PreparedResu
             pipeline_input.arguments,
         )
 
-    # Only the model has a history projection. Keep the pre-citation size
-    # check and any existing model-only summary exactly as for direct calls.
-    resource_decision = None
-    model_content = visible_content
-    bounded_checks = False
-    if pipeline_input.parent_tool_call_id is None:
-        resource_decision, model_content, bounded_checks = _model_projection(
-            pipeline_input, visible_content, hook_text_source,
-        )
+    resource_decision, model_content, bounded_checks = _model_projection(
+        pipeline_input, visible_content, hook_text_source,
+    )
     web_search_payload = None
     if result.success and pipeline_input.tool_name == "web_search":
         visible_content, model_content = _bind_web_search_citations(
@@ -319,6 +318,21 @@ def process_tool_result(
     """Commit one stored tool reply before exposing its result-derived events."""
 
     prepared = prepare_tool_result(pipeline_input)
+    tool_message, result_event = prepare_delivery(pipeline_input, prepared)
+    if pipeline_input.commit_result is None:
+        pipeline_input.messages.append(tool_message)
+    else:
+        pipeline_input.commit_result(tool_message, result_event, pipeline_input.step)
+    commit_browser_target(tool_message, result_event.success)
+    return finish_tool_result(
+        pipeline_input, prepared, tool_message=tool_message, model_content=tool_message.content, event=result_event,
+    )
+
+
+def prepare_delivery(
+    pipeline_input: ToolResultPipelineInput, prepared: PreparedResult,
+) -> tuple[Message, ToolCallResult]:
+    """Apply native storage and event budgets without committing a history entry."""
     result = pipeline_input.result
     visible_content, visible_error = prepared.content, pipeline_input.visible_error
     model_content = prepared.model_content
@@ -385,6 +399,7 @@ def process_tool_result(
             content_already_processed=(
                 is_persisted_output(model_content)
                 or (not needs_budget and not hook_text_modified and result.model_context is not None
+                    and not (result.raw_output or {}).get("child_calls")
                     and model_content == result.model_context)
             ),
             **options,
@@ -494,14 +509,7 @@ def process_tool_result(
         image_source=source,
         image_context_eligible=result.image_context_eligible,
     )
-    if pipeline_input.commit_result is None:
-        pipeline_input.messages.append(tool_message)
-    else:
-        pipeline_input.commit_result(tool_message, result_event, pipeline_input.step)
-    commit_browser_target(tool_message, result_event.success)
-    return finish_tool_result(
-        pipeline_input, prepared, tool_message=tool_message, model_content=model_content, event=result_event,
-    )
+    return tool_message, result_event
 
 
 def finish_tool_result(

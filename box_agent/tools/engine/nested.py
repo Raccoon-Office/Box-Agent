@@ -34,11 +34,11 @@ from ..memory_tool import (
 from ..obsidian_tool import ObsidianCreateNoteTool, ObsidianDailyNoteTool, ObsidianUpdateNoteTool
 from ..ripgrep_tool import GlobTool, GrepTool
 from ..skill_catalog_tool import ListSkillsTool
-from ..todo_tool import TodoReadTool, TodoWriteTool
 from ..video_tool import ReadVideoTool
 from ..web_tools import FirstPartyWebTool
 from .call_contracts import ToolCallRecord
 from .contracts import PreparedTools
+from .results import PreparedResult
 
 
 FILE_BODY_FIELDS = {
@@ -87,12 +87,10 @@ SHORTCUTS = {
     "inspect_images": Shortcut("image_paths", (ImageInspectionTool,)),
     "read_video": Shortcut("path", (ReadVideoTool,), "json"),
     "list_skills": Shortcut("query", (ListSkillsTool,), "json"),
-    "todo_write": Shortcut("action", (TodoWriteTool,)),
     "memory_write": Shortcut("content", (MemoryWriteTool, MemsenseMemoryMutationTool)),
     "obsidian_create_note": Shortcut("title", (ObsidianCreateNoteTool,)),
     "obsidian_update_note": Shortcut("path", (ObsidianUpdateNoteTool,)),
     "obsidian_daily_note": Shortcut("action", (ObsidianDailyNoteTool,)),
-    "todo_read": Shortcut("todo_id", (TodoReadTool,)),
     "goal_read": Shortcut(None, ()),  # The owning Agent loads tools during startup.
     "sandbox_status": Shortcut(None, (SandboxStatusTool,)),
     "bash": Shortcut("command", (BashTool,), "bash"),
@@ -228,7 +226,7 @@ class ChildToolScope:
         )
         if modified:
             return
-        if result.image_context_eligible and result.image_content:
+        if result.success and result.image_context_eligible and result.image_content:
             self.native_images.append((result.image_source or "tool", result.image_content))
         reply.write_paths = []
         if isinstance(changes, list):
@@ -340,61 +338,33 @@ def _read_page(result: ToolResult, content: str) -> ChildReply:
     return ChildReply(success=True, content=data["text"], result_kind="text", page=page)
 
 
-def _ordinary_failure(call: ToolCallRecord, result: ToolResult) -> bool:
-    """Classify a failed execution only after the host has admitted the call."""
-    if result.error_kind == "business":
-        return True
-    if call.name == "bash":
-        # Pre-launch denials can have no permission_request. Actual process
-        # exits have a separate structured channel in child_reply.
-        return False
-    if call.name == "web_extract":
-        # URL policy rejections share the MCP error channel. Only tagged page
-        # failures from the managed extractor are recoverable.
-        return False
-    # Some readers return a plain ToolResult on a non-escalatable
-    # denial, without permission_request or an engine policy decision.
-    detail = (result.error or "").casefold()
-    if any(marker in detail for marker in (
-        "access denied", "permission denied", "operation not permitted", "path validation error:",
-        "cannot read device file:", "cannot read windows device path:",
-        "broad_home_search_blocked:", "searching git metadata (.git)",
-    )):
-        return False
-    if isinstance(call.target, MCPTool):
-        # Returned MCP errors carry the remote payload. A transport failure
-        # has no remote result and may leave the operation unconfirmed.
-        return bool(result.content or "mcp_structured_content" in (result.raw_output or {}))
-    return True
-
-
 def child_reply(
     call: ToolCallRecord, result: ToolResult, content: str, error: str | None,
-    *, text_modified: bool,
+    *, prepared: PreparedResult,
 ) -> ToolResult:
     """Use only approved program data or the final, filtered text."""
     decision = (call.policy_decision or {}).get("decision")
+    detail = prepared.model_content.removeprefix("Error: ").partition("\n\nTraceback:")[0]
     if result.permission_request:
         if decision == "denied":
-            return ToolResult(success=False, error=f"Permission denied for {call.name}.")
+            return ToolResult(success=False, error=f"Permission denied for {call.name}.\n{detail}".rstrip())
         if decision == "error":
-            return ToolResult(success=False, error=f"Approval failed for {call.name}.")
+            return ToolResult(success=False, error=f"Approval failed for {call.name}.\n{detail}".rstrip())
         return ToolResult(
             success=False, permission_request=result.permission_request,
-            error=f"APPROVAL_REQUIRED: {call.name} requires approval.",
+            error=f"APPROVAL_REQUIRED: {call.name} requires approval.\n{detail}".rstrip(),
         )
     original = call.execution_result
     # Explicit replacement (even with identical text) and legacy text changes
     # invalidate the out-of-band result, including page offsets and warnings.
     unchanged = (
-        not text_modified and original is not None
+        not prepared.modified and original is not None
         and content == result.content == original.content
         and error == result.error == original.error
         and result.success == original.success
     )
     if not result.success:
-        detail = (error or "").partition("\n\nTraceback:")[0]
-        if (unchanged and result.error_kind == original.error_kind
+        if (unchanged and result.error_kind == original.error_kind and original.error_kind != "internal"
                 and not call.hook_rejection and decision in (None, "approved")
                 and not original._invocation_rejected and not original.permission_request):
             # Schema validation happens before execution. Only the host's
@@ -403,37 +373,29 @@ def child_reply(
             if (call.allowed and raw.get("code") == "INVALID_TOOL_ARGUMENTS"
                     and raw.get("tool") == call.name and raw.get("issues")):
                 return ChildReply(success=False, error_kind="business", result_kind="text", error=detail)
-            if call.duplicate_query and call.name == "web_search" and original.error_kind == "business":
+            if call.duplicate_query and original.error_kind == "business":
                 return ChildReply(success=False, error_kind="business", result_kind="text",
                                   error=f"DUPLICATE_QUERY: {detail}")
             # Only a completed process supplies program_data. A launch failure or
             # policy rejection can also carry a synthetic exit code.
-            if call.executed and call.allowed and call.name == "bash" and original.program_data is not None:
+            shortcut = SHORTCUTS.get(call.name)
+            if (call.executed and call.allowed and shortcut and shortcut.result == "bash"
+                    and original.program_data is not None):
                 return ChildReply(success=False, error=detail, result_kind="bash",
                                   program_data=original.program_data)
-            if call.executed and call.allowed and _ordinary_failure(call, original):
-                missing = call.name == "read_file" and type(original) is MissingFileResult
-                if call.name == "web_extract":
-                    # Classification comes from the trusted server, never the message.
-                    detail = detail.removeprefix("Error executing tool web_extract: ")
-                    if not detail.startswith("WEB_VERIFICATION_REQUIRED:"):
-                        detail = f"WEB_EXTRACT_FAILED: {detail}"
-                # Keep catchable error codes first. A tool-owned model reply
-                # replaces both host fields unless it just wraps the same error.
-                if result.model_context is not None:
-                    if result.model_context != f"Error: {error}":
-                        detail = result.model_context
-                elif content and content != error:
-                    detail = f"{detail}\n\n{content}" if detail else content
+            # Untagged partial results can still carry useful output. Bare
+            # errors (including non-escalatable denials) must stop the script.
+            if call.executed and call.allowed and (original.error_kind == "business" or original.content):
+                missing = isinstance(original, MissingFileResult)
                 return ChildReply(success=False, error_kind="business", error=detail,
                                   result_kind="missing_file" if missing else "text")
-        return ToolResult(success=False, error=detail or f"{call.name} failed")
+        return ChildReply(success=False, result_kind="text", error=detail or f"{call.name} failed")
     if result.transient_followup_content:
         # Request-only followups need their own model turn. Such tools must
         # declare transient_followup_allowed so they stay outside programs.
         return ToolResult(success=False, error=f"{call.name} completed with a transient followup. Do not replay it.")
     if not unchanged:
-        return ChildReply(success=True, content=content, result_kind="text")
+        return ChildReply(success=True, content=prepared.content, result_kind="text")
     if call.name == "glob" and call.requested_name == "glob":
         raw = result.raw_output or {}
         # Incomplete glob pages keep the returned paths only in raw_output.
@@ -448,5 +410,5 @@ def child_reply(
     if call.requested_name == "call_tool" and spec:
         kind = "text"
     # Keep host-facing text separate from the tool's model-only projection.
-    return ChildReply(success=True, content=content, result_kind=kind,
-                      program_data=result.program_data, model_context=result.model_context)
+    return ChildReply(success=True, content=prepared.content, result_kind=kind,
+                      program_data=result.program_data, model_context=prepared.model_content)

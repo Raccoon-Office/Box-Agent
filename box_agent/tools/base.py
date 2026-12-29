@@ -68,7 +68,7 @@ class ToolResult(BaseModel):
     # Successful durable state changes, including non-file writes. Private receipt
     # for the host if a later operation in the same program fails.
     state_changed: bool = Field(default=False, exclude=True, repr=False)
-    error_kind: Literal["business"] | None = Field(default=None, exclude=True, repr=False)
+    error_kind: Literal["business", "internal"] | None = Field(default=None, exclude=True, repr=False)
     # Complete persistable text when ``content`` is intentionally bounded by
     # the tool. The shared result-storage seam consumes it before the
     # object leaves the execution loop; excluding it avoids duplicating a large

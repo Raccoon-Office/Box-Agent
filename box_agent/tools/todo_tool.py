@@ -291,6 +291,7 @@ class TodoStore:
 class TodoWriteTool(Tool):
     """Append tasks or update existing tasks by ID in one validated batch."""
 
+    allow_in_run_code = False
 
     def __init__(self, store: TodoStore):
         self._store = store
@@ -512,6 +513,7 @@ class TodoReview:
 class TodoReadTool(Tool):
     """Read the current todo list."""
 
+    allow_in_run_code = False
     parallel_safe = True
 
     def __init__(self, store: TodoStore):

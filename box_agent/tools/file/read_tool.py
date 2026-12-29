@@ -326,7 +326,7 @@ class ReadTool(Tool):
         if not file_path.is_file():
             return ToolResult(
                 success=False,
-                content="",
+                content="", error_kind="business",
                 error=(
                     f"Path is not a file: {requested_path}. Use search_files with "
                     "target='files' to inspect a directory."
@@ -335,7 +335,7 @@ class ReadTool(Tool):
         if text_only:
             binary_error = _binary_file_error(file_path)
             if binary_error:
-                return ToolResult(success=False, content="", error=binary_error)
+                return ToolResult(success=False, content="", error=binary_error, error_kind="business")
         return None
 
     @property

@@ -586,7 +586,7 @@ def _bash_failure(
 ) -> BashOutputResult:
     """Report a tool failure without treating synthetic stderr as process output."""
     return BashOutputResult(
-        success=False, error=error, model_context=f"Error: {error}",
+        success=False, error=error, error_kind="internal", model_context=f"Error: {error}",
         stdout="", stderr=error if stderr is None else stderr, exit_code=exit_code,
         permission_request=permission_request, raw_output=raw_output,
     )

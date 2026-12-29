@@ -466,9 +466,6 @@ class _ChildProgress:
             for i, call in enumerate(self.calls, 1) if call.get("write_completed")
         ]
         error = f"{message}\n{status}"
-        jobs = [c["job_id"] for c in self.calls if "job_id" in c]
-        if jobs:
-            error = f"Background Bash jobs (job_id): {', '.join(jobs)}.\n{error}"
         if writes:
             error = f"Completed writes before failure: {', '.join(writes)}.\n{error}"
         # Failed tool messages use the post-hook error channel. Never put guest output
@@ -600,18 +597,31 @@ def _outer_call_hint(prepared: PreparedTools, args: dict[str, Any]) -> str | Non
 
 async def _dispatch_child(
     dispatch: _Dispatch, tool: str, args: dict[str, Any], with_meta: bool,
-    record: dict[str, Any], index: int,
+    record: dict[str, Any], index: int, notes: dict[int, str],
 ) -> tuple[str | None, Any]:
     try:
         result = await dispatch(tool, args)
     except ToolInvocationRejected as exc:
         result = exc.to_result()
+    label = record["name"]
+    if isinstance(result, ChildReply) and result.result_kind == "bash" and result.program_data:
+        if exit_code := result.program_data.get("exit_code"):
+            notes[index] = f"{label} exited with exit code {exit_code}."
+        if job_id := result.program_data.get("job_id"):
+            record["job_id"] = job_id
+            notes[index] = f"{label} started background task (job_id={job_id}). Script completion does not imply job completion."
+    if isinstance(result, ChildReply) and result.write_completed:
+        record["write_completed"] = True
+        if result.write_paths:
+            record["paths"] = result.write_paths
     if not result.success:
         record["status"] = "failed"
         if isinstance(result, ChildReply) and result.result_kind == "bash":
             # Preserve the native failed receipt even when the script handles the exit code.
             return None, result.program_data
         if isinstance(result, ChildReply) and result.error_kind == "business":
+            reason = json.dumps((result.error or "")[:200], ensure_ascii=False)
+            notes[index] = f"{label} failed: {reason}"
             missing = result.result_kind == "missing_file"
             if missing:
                 record["status"] = "missing"
@@ -627,16 +637,11 @@ async def _dispatch_child(
                 message += " Changing arguments cannot enable this tool. Use an available alternative."
         raise _ChildStopped(message, result.permission_request)
     record["status"] = "ok"
-    if isinstance(result, ChildReply) and result.write_completed:
-        record["write_completed"] = True
-        if result.write_paths:
-            record["paths"] = result.write_paths
-    if isinstance(result, ChildReply) and result.result_kind == "bash" and result.program_data:
-        if job_id := result.program_data.get("job_id"):
-            record["job_id"] = job_id
     if isinstance(result, ChildReply) and result.page:
         if result.page.get("has_more") or result.page.get("truncated"):
             record["truncated"] = True
+            offsets = ", ".join(f"{k}={v}" for k, v in result.page.items() if k.startswith("next_") and v is not None)
+            notes[index] = f"{label} output was truncated." + (f" Continue with {offsets}." if offsets else "")
     return None, _child_value(result, with_meta, tool)
 
 
@@ -769,6 +774,19 @@ class RunCodeTool(EventEmittingTool):
     async def _invoke_validated(
         self, arguments: dict[str, Any], *, context: ToolInvocationContext | None,
     ) -> ToolResult:
+        notes: dict[int, str] = {}
+        result = await self._execute_program(arguments, context, notes)
+        if notes:
+            summary = "\n".join(f"[Host] Child {i} {notes[i]}" for i in sorted(notes))
+            if result.success:
+                result.model_context = f"{summary}\n{result.content}"
+            else:
+                result.error = f"{summary}\n{result.error}"
+        return result
+
+    async def _execute_program(
+        self, arguments: dict[str, Any], context: ToolInvocationContext | None, notes: dict[int, str],
+    ) -> ToolResult:
         if not quickjs_available():
             return ToolResult(success=False, error="run_code requires the run-code extra on Python 3.11+")
         timeout = min(arguments.get("timeout", self._default_timeout), self._max_timeout)
@@ -782,7 +800,7 @@ class RunCodeTool(EventEmittingTool):
                     progress.file_changes = dispatch.file_changes
                 # QuickJS excludes async host waits from its own execution timer.
                 js_timeout = timeout if self.exposure_mode == "hide_readonly" else _JS_TIMEOUT_SECONDS
-                return await self._run(code, dispatch, js_timeout, progress)
+                return await self._run(code, dispatch, js_timeout, progress, notes)
         except asyncio.TimeoutError:
             return progress.failure("run_code timed out", keep_output=True)
         except _ChildStopped as exc:
@@ -793,7 +811,7 @@ class RunCodeTool(EventEmittingTool):
             return progress.failure(f"run_code: {str(exc)[:1024]}")
 
     async def _run(
-        self, code: str, dispatch: _Dispatch | None, js_timeout: int, progress: _ChildProgress,
+        self, code: str, dispatch: _Dispatch | None, js_timeout: int, progress: _ChildProgress, notes: dict[int, str],
     ) -> ToolResult:
         prepared: PreparedTools | None = None
         if isinstance(dispatch, ChildToolScope):
@@ -806,12 +824,15 @@ class RunCodeTool(EventEmittingTool):
         # eval_async runs CPU-bound JS synchronously and JS can catch cancellation.
         # Keep the deadline and real tool tasks outside that event loop.
         async with _worker_process() as process:
-            return await self._drive(process, code, js_timeout, names, prepared, dispatch, progress)
+            return await self._drive(process, code, js_timeout, names, prepared, dispatch, progress, notes)
 
     async def _drive(
         self, process: asyncio.subprocess.Process, code: str, js_timeout: int, names: set[str],
         prepared: PreparedTools | None, dispatch: _Dispatch | None, progress: _ChildProgress,
+        notes: dict[int, str] | None = None,
     ) -> ToolResult:
+        if notes is None:
+            notes = {}
         assert process.stdin and process.stdout
         writer = process.stdin
 
@@ -826,9 +847,10 @@ class RunCodeTool(EventEmittingTool):
             except (ValueError, RecursionError) as exc:
                 record["status"] = "failed"
                 error, value = "TypeError", f"INVALID_TOOL_ARGUMENTS: {exc}"
+                notes[index] = f"{name} failed: INVALID_TOOL_ARGUMENTS"
             else:
                 record["name"] = label
-                error, value = await _dispatch_child(dispatch, tool, args, meta, record, index)
+                error, value = await _dispatch_child(dispatch, tool, args, meta, record, index, notes)
                 if not error:
                     value = _encode_result(value)
             # The worker can finish while a sibling reply is in transit. Its
