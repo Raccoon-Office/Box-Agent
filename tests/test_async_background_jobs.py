@@ -754,6 +754,8 @@ async def test_steering_wakes_parked_turn_without_killing_job_and_releases_job_o
         done = [e for e in events if isinstance(e, DoneEvent)][-1]
         assert done.stop_reason == StopReason.END_TURN
         assert len(llm.calls) == 4
+        steer = next(e for e in events if isinstance(e, InjectedMessageEvent) and e.injection_id == "steer-1")
+        assert not steer.after_answer
 
         # Also verify job_output(wait=true) returns early on user steer without killing job.
         q2 = InjectionManager()

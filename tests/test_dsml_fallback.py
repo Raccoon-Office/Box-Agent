@@ -747,6 +747,31 @@ async def test_child_recovery_when_sibling_spends_last_tool_call(tmp_path, prefi
 
 
 @pytest.mark.asyncio
+async def test_supplement_after_repeated_unexecuted_text_call_keeps_original_task():
+    from box_agent.acp.message_display import MessageDisplay
+    from box_agent.injections import InjectionManager
+    from box_agent.loop_guards import format_injected_message
+
+    echo, queue, display = CountingEchoTool(), InjectionManager(), MessageDisplay()
+    text = _TEXT_CALL.replace("</｜DSML｜invoke>", '<｜DSML｜invoke name="echo">')
+    llm = MockLLM([LLMResponse(content=text, finish_reason="stop")] * 2 + [
+        LLMResponse(content="Resolved.", finish_reason="stop"),
+    ])
+    messages, ids = _msgs(), []
+    async for event in run_agent_loop(
+        llm=llm, messages=messages, tools={"echo": echo}, max_steps=5, inject_queue=queue,
+    ):
+        meta = display.observe(event)
+        if isinstance(event, LLMOutputEvent):
+            ids.append(meta["messageId"])
+            if event.step == 2:
+                queue.submit("Next question")
+    assert len(ids) == 3 and not echo.calls
+    assert [m.content for m in messages if m.role == "user"][-1] == format_injected_message("Next question")
+    assert display.receipt(completed=True, duration_ms=1)["finalMessageIds"] == ids[-1:]
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("steps,tool_limit,expected", [(1, None, 1), (4, 0, 1), (4, None, 2)])
 async def test_repeated_malformed_text_calls_are_unverified_and_never_run(steps, tool_limit, expected):
     errors = []

@@ -4,6 +4,7 @@ import asyncio
 
 import pytest
 
+from box_agent.acp.message_display import MessageDisplay
 from box_agent.core import run_agent_loop
 from box_agent.events import (
     ContentEvent,
@@ -16,8 +17,12 @@ from box_agent.events import (
     ToolCallResult,
     ToolCallStart,
 )
-from box_agent.schema import FunctionCall, LLMResponse, Message, StreamEvent, ToolCall
+from box_agent.injections import InjectionManager
+from box_agent.loop_guards import format_injected_message
+from box_agent.schema import FunctionCall, LLMResponse, Message, StreamEvent, TokenUsage, ToolCall
 from box_agent.tools.base import Tool, ToolResult
+from box_agent.tools.completion_checks import CompletionIssue
+from box_agent.tools.file_tools import WriteTool, _WriteCompletionCheck
 
 
 # ── Helpers ─────────────────────────────────────────────────────
@@ -300,6 +305,132 @@ async def test_supplements_queued_after_stop_request_only_new_content():
 
     supplements = [m.content for m in msgs if m.role == "user" and "Question " in m.content]
     assert supplements == ["Question two", "Question three"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("arrival", ["before", "during", "after"])
+@pytest.mark.parametrize("committed", [False, True])
+async def test_follow_up_preserves_reply_and_rechecks_writes_at_closeout(tmp_path, monkeypatch, arrival, committed):
+    from box_agent.tools.completion_checks import CompletionContext
+
+    queue = InjectionManager()
+    tool = WriteTool(str(tmp_path))
+    checks = []
+    original = _WriteCompletionCheck.check
+
+    async def check(self):
+        issue = await original(self)
+        if arrival == "during" and not checks:
+            queue.submit("Next question")
+        checks.append(issue.code if issue else None)
+        return issue
+
+    monkeypatch.setattr(_WriteCompletionCheck, "check", check)
+    record = CompletionContext.arecord
+
+    async def after_check(self, kind, data):
+        await record(self, kind, data)
+        if arrival == "after" and kind == "completion.check" and len(checks) == 1:
+            queue.submit("Next question")
+
+    monkeypatch.setattr(CompletionContext, "arecord", after_check)
+
+    def write(index, final):
+        return LLMResponse(content="", finish_reason="tool_calls", tool_calls=[ToolCall(
+            id=f"write{index}", type="function",
+            function=FunctionCall(name="write_file", arguments={
+                "path": "report.txt", "content": "part", "chunk_index": index, "final": final,
+            }),
+        )])
+
+    responses = [write(0, committed), LLMResponse(content="First answer.", finish_reason="stop")]
+    if not committed:
+        # The follow-up itself leaves the file open. Only the final check
+        # should ask the model to finish writing it.
+        responses.extend([LLMResponse(content="Draft.", finish_reason="stop"), write(1, True)])
+    llm = MockLLM([*responses, LLMResponse(content="Done.", finish_reason="stop")])
+    messages, display, answers, injections = _msgs(), MessageDisplay(), [], []
+    async for event in run_agent_loop(
+        llm=llm, messages=messages, tools={tool.name: tool}, max_steps=6,
+        workspace_dir=str(tmp_path), inject_queue=queue,
+    ):
+        meta = display.observe(event)
+        if isinstance(event, InjectedMessageEvent):
+            injections.append(event.kind)
+        if isinstance(event, LLMOutputEvent) and event.content:
+            answers.append(meta["messageId"])
+            if arrival == "before" and event.step == 2:
+                queue.submit("Next question")
+    initial = [] if arrival == "before" else [None if committed else "WRITE_FILE_UNCOMMITTED"]
+    assert checks == initial + ([None] if committed else ["WRITE_FILE_UNCOMMITTED", None])
+    assert (tmp_path / "report.txt").read_text() == ("part" if committed else "partpart")
+    assert injections == (["user_supplement"] if committed else ["user_supplement", "task_continuation"])
+    assert [m.content for m in messages if m.role == "user"][1] == "Next question"
+    assert len(answers) == (2 if committed else 3)
+    assert display.receipt(completed=True, duration_ms=1)["finalMessageIds"] == [answers[0], answers[-1]]
+
+
+@pytest.mark.asyncio
+async def test_steering_during_check_defers_remaining_gates_until_next_closeout():
+    queue, calls = InjectionManager(), []
+
+    class CheckedTool(EchoTool):
+        def __init__(self, label):
+            self.label = label
+
+        @property
+        def name(self):
+            return self.label
+
+        async def create_completion_gate(self, context):
+            return self
+
+        async def check(self):
+            calls.append(self.name)
+            if len(calls) == 1:
+                queue.submit("Change the report")
+                return CompletionIssue("OBSOLETE", "Old requirements", repairable=False)
+
+    llm = MockLLM([LLMResponse(content="Old.", finish_reason="stop"),
+                   LLMResponse(content="New.", finish_reason="stop")])
+    events = await collect(run_agent_loop(
+        llm=llm, messages=_msgs(), tools={name: CheckedTool(name) for name in ("first", "second")},
+        max_steps=4, inject_queue=queue,
+    ))
+    assert calls == ["first", "first", "second"]
+    assert [(e.kind, e.after_answer) for e in events if isinstance(e, InjectedMessageEvent)] == [
+        ("user_supplement", True),
+    ]
+    assert events[-1] == DoneEvent(stop_reason=StopReason.END_TURN, final_content="New.")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("enabled", [False, True])
+async def test_queued_user_input_takes_priority_over_optional_continuation(enabled):
+    queue = InjectionManager()
+    messages, display, answers = _msgs(), MessageDisplay(), []
+    llm = MockLLM([
+        LLMResponse(content="The first part contains all the figures and the last part depends on",
+                    finish_reason="stop", usage=TokenUsage(completion_tokens=100)),
+        LLMResponse(content="Complete answer.", finish_reason="stop"),
+    ])
+    async for event in run_agent_loop(
+        llm=llm, messages=messages, tools={}, max_steps=4, inject_queue=queue,
+        truncation_continuation_enabled=enabled,
+    ):
+        meta = display.observe(event)
+        if isinstance(event, LLMOutputEvent):
+            answers.append(meta["messageId"])
+            if event.step == 1:
+                queue.submit("Next question")
+        if isinstance(event, InjectedMessageEvent):
+            assert event.kind == "user_supplement" and event.after_answer is not enabled
+    assert llm._idx == 2
+    expected = format_injected_message("Next question") if enabled else "Next question"
+    assert [m.content for m in messages if m.role == "user"][-1] == expected
+    assert display.receipt(completed=True, duration_ms=1)["finalMessageIds"] == (
+        answers[1:] if enabled else answers
+    )
 
 
 @pytest.mark.asyncio

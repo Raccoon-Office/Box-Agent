@@ -8,7 +8,7 @@ outputId 标识单次模型输出；最外层请求结束后才发布最终回�
 from uuid import uuid4
 
 from box_agent.events import (
-    ContentEvent, DoneEvent, InjectedMessageEvent, LLMOutputEvent, StopReason,
+    ContentEvent, DoneEvent, InjectedMessageEvent, LLMOutputEvent, StepEnd, StopReason,
 )
 from box_agent.injections import InjectionKind
 
@@ -33,6 +33,7 @@ class MessageDisplay:
         self.output_id: str | None = None
         self.text_parts: list[str] = []
         self.last_text = ""
+        self.tool_output: tuple[int, str] | None = None
         self.answer_ids: list[str] = []
         self.answer_parts: list[str] = []
         self.previous_answer_ids: list[str] = []
@@ -50,6 +51,7 @@ class MessageDisplay:
         if isinstance(event, LLMOutputEvent):
             identifier = self.message_id or uuid4().hex
             output_id = self.output_id or uuid4().hex
+            self.tool_output = (event.step, identifier) if event.tool_calls else None
             # A no-tool output is only a candidate, never a final-answer signal.
             if event.tool_calls or not event.content:
                 self.answer_ids = []
@@ -66,6 +68,15 @@ class MessageDisplay:
             self.output_id = None
             self.text_parts = []
             return {"version": 1, "messageId": identifier, "outputId": output_id}
+        if isinstance(event, StepEnd) and event.accepted_receipt:
+            # Reuse the original stream or the kernel's summary fallback. A
+            # successful tool call alone cannot promote a tool preamble.
+            if self.tool_output and self.tool_output[0] == event.step:
+                if self.last_text.strip():
+                    self.answer_ids = [self.tool_output[1]]
+                    self.answer_parts = [self.last_text]
+                elif self.message_id:
+                    self.answer_ids = [self.message_id]
         if isinstance(event, InjectedMessageEvent):
             # Capture the answer once even when several supplements arrive together.
             # Later tool calls may replace the candidate, but not the earlier answer.

@@ -22,12 +22,23 @@ Budget and no-progress advice preserve a pending explicit text continuation;
 these runtime nudges do not guarantee that the model will rewrite the full answer.
 A model-call `finish_reason=stop` alone never establishes finality.
 
-When the loop consumes a user follow-up after a nonblank, tool-free answer
-ending in `stop` or `end_turn`, the follow-up is sent as an ordinary user
-message. On successful completion, `finalMessageIds` lists earlier completed
-answers in order, followed by the last answer. Several follow-ups queued at
-the same boundary retain that answer only once. Input consumed during tool
-work still steers the unfinished task and does not promote tool commentary.
+Queued user input takes priority over optional text continuation and completion
+checks. If a check is running, finish the current check and discard the stale
+result. The next closeout checks the whole task again. An earlier reply can
+be retained before those checks run. Its ID identifies the reply and does
+not certify any claim about tool results. Blocking background work, pending
+text continuation and unexecuted textual tool calls keep the previous output
+in the work trace.
+
+On success, `finalMessageIds` lists earlier answers in order, followed by the
+last answer. A batch of follow-ups retains the previous answer only once.
+A sole `execution_result` may supply an answer when the loop accepts the
+receipt. Reuse the streamed body or its fallback summary exactly once.
+Cloud handoff selects only the logical message containing the validated JSON.
+
+Automatic continuation on a suspected mid-sentence normal stop is off by
+default (`retry_on_suspected_truncation`). Explicit output limits still
+trigger the existing bounded continuation behavior.
 
 Failures, cancellations, waiting and exhausted budgets have no final IDs. Missing,
 unknown-version or incomplete metadata must not hide partial answers. Legacy
