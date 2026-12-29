@@ -31,8 +31,6 @@ _INVOKED_SKILLS_HEADER = (
     "IMPORTANT: Do NOT re-execute these skills or perform their one-time setup actions again. "
     "Use them as reference for continuing the current work."
 )
-_COMPACTED_SKILL_TOKEN_LIMIT = 5_000
-_COMPACTED_SKILLS_TOKEN_LIMIT = 25_000
 
 
 def effective_system_prompt(prompt: str, suffix: str | tuple[str, ...]) -> str:
@@ -188,11 +186,13 @@ def _contiguous_lines(covered: set[int]) -> Iterable[tuple[int, int]]:
         yield start, end
 
 
-def _compacted_skill_body(record: Any, header: str, count_tokens: Callable[[str], int]) -> tuple[str, list[tuple[int, int, int, int]]]:
-    """Render only delivered source ranges and track exact complete lines in the excerpt."""
+def _compacted_skill_body(record: Any, header: str) -> tuple[str, list[tuple[int, int, int, int]]]:
+    """Keep delivered ranges intact so a retained page can be reused verbatim."""
     lines = record.prompt.splitlines(keepends=True)
-    covered = (set(range(len(lines))) if record.delivered_complete else
-               {line for start, end in record.delivered_ranges for line in range(start, min(end, len(lines)))})
+    if record.delivered_complete and lines:
+        text = header + record.prompt
+        return text, [(0, len(lines), len(header), len(text))]
+    covered = {line for start, end in record.delivered_ranges for line in range(start, min(end, len(lines)))}
     segments = []
     spans = []
     length = len(header)
@@ -206,36 +206,7 @@ def _compacted_skill_body(record: Any, header: str, count_tokens: Callable[[str]
         spans.append((start, end, length, length + len(text)))
         length += len(text)
     body = "".join(segments)
-    if not body:
-        return "", []
-    if count_tokens(header + body) <= _COMPACTED_SKILL_TOKEN_LIMIT:
-        return header + body, spans
-
-    notice = f"\n[... skill content truncated for compaction; use get_skill on '{record.name}' if you need the full text]"
-    low, high = 0, len(body)
-    while low < high:
-        middle = (low + high + 1) // 2
-        if count_tokens(header + body[:middle] + notice) <= _COMPACTED_SKILL_TOKEN_LIMIT:
-            low = middle
-        else:
-            high = middle - 1
-    if low == 0:
-        return "", []
-    cutoff = len(header) + low
-    visible_spans = []
-    for start, end, text_start, text_end in spans:
-        if text_end <= cutoff:
-            visible_spans.append((start, end, text_start, text_end))
-        elif text_start < cutoff:
-            index = start
-            visible_end = text_start
-            while index < end and visible_end + len(lines[index]) <= cutoff:
-                visible_end += len(lines[index])
-                index += 1
-            if index > start:
-                visible_spans.append((start, index, text_start, visible_end))
-            break
-    return header + body[:low] + notice, visible_spans
+    return (header + body, spans) if body else ("", [])
 
 
 def append_reference(message: Message, text: str) -> Message:
@@ -353,11 +324,11 @@ class SkillReferenceContext:
 
     def compact_history(
         self, original: list[Message], compacted: list[Message], *,
-        budget_tokens: int | Callable[[list[Message]], int] = _COMPACTED_SKILLS_TOKEN_LIMIT,
+        budget_tokens: int | Callable[[list[Message]], int] | None = None,
         count_text_tokens: Callable[[str], int] = estimate_text_tokens,
-        max_skill_bodies: int | None = None,
+        max_skill_bodies: int | None = None, keep_locators_on_zero: bool = True,
     ) -> list[Message]:
-        """Restore only verified pages, newest invocation first, in one runtime message."""
+        """Prioritize current methods and their dependencies, then the latest delivered pages."""
         self.observe_history(original)
         pending = {id(message) for message in getattr(self.runtime, "_pending_materialized_messages", ())}
         candidates = {}
@@ -373,7 +344,7 @@ class SkillReferenceContext:
         suffixes = verified_system_suffixes(self.runtime)
         restore_diagnostics = self.runtime.restore_diagnostics
         sections = []
-        active = set(self.runtime.turn_deliveries) | set(self.runtime.selected_names) | set(self.runtime.restoring_names)
+        active = self.runtime.active_skill_names
         for record in sorted(self.runtime.read_facts, key=lambda item: (item.name in active, item.order), reverse=True):
             historical = candidates.pop(record.name, None)
             identity = {key: getattr(record, key) for key in ("name", "revision", "source", "path")}
@@ -415,36 +386,40 @@ class SkillReferenceContext:
                 message = message.model_copy(update={"content": self._compaction_receipt(parsed[0])})
             rebuilt.append(message)
 
+        if not sections:
+            return rebuilt
+
+        # A standalone body budget can be zero while still requesting locators.
+        # The kernel's remaining input budget also has to fit the message itself.
+        if callable(budget_tokens):
+            envelope = Message(role="user", source="runtime", name=_INVOKED_SKILLS, content="")
+            budget_tokens = budget_tokens([*rebuilt, envelope])
+        body_limit = budget_tokens if budget_tokens is not None else float("inf")
+        locator_only = keep_locators_on_zero and body_limit == 0
         chunks = [_INVOKED_SKILLS_HEADER]
         entries = []
         length = len(chunks[0])
-        # Reserve room for locator-only sections before adding bodies. Locator
-        # instructions still remain available if the input budget is exhausted.
         used_tokens = count_text_tokens(chunks[0])
-        locator_sections = []
-        for identity, locator, record in sections:
-            # Separate rounded section counts can each undercount by a token.
-            locator_cost = count_text_tokens("\n\n" + locator) + 1
-            if used_tokens + locator_cost > _COMPACTED_SKILLS_TOKEN_LIMIT:
-                continue
-            used_tokens += locator_cost
-            locator_sections.append((identity, locator, record, locator_cost))
-        available = budget_tokens(rebuilt) if callable(budget_tokens) else budget_tokens
-        body_limit = min(available, _COMPACTED_SKILLS_TOKEN_LIMIT)
         body_count = 0
-        for identity, locator, record, locator_cost in locator_sections:
+        for identity, locator, record in sections:
+            # Price each method in priority order. Even a long list of old
+            # paths should not displace the current method or a recent round.
             section, spans = "", []
-            if (record is not None and used_tokens - locator_cost < body_limit
+            if (record is not None and used_tokens < body_limit
                     and (max_skill_bodies is None or body_count < max_skill_bodies)):
                 header = f"### Skill: {record.name}\nPath: {record.path or '(caller reference)'}\n\n"
-                section, spans = _compacted_skill_body(record, header, count_text_tokens)
+                section, spans = _compacted_skill_body(record, header)
+            # Separate rounded section counts can each undercount by a token.
             section_cost = count_text_tokens("\n\n" + section) + 1 if section else 0
-            has_body = bool(section and used_tokens - locator_cost + section_cost <= body_limit)
+            has_body = bool(section and used_tokens + section_cost <= body_limit)
             if has_body:
-                used_tokens += section_cost - locator_cost
                 body_count += 1
             else:
                 section, spans = locator, []
+                section_cost = count_text_tokens("\n\n" + locator) + 1
+                if not locator_only and used_tokens + section_cost > body_limit:
+                    continue
+            used_tokens += section_cost
             offset = length + 2
             chunks.extend(("\n\n", section))
             length = offset + len(section)
@@ -586,8 +561,12 @@ class SkillReferenceContext:
             content = render_reference(metadata, "".join(lines[offset:end]))
             if _cost(content) <= self._remaining:
                 break
+            if end == offset + 1:
+                end = offset
+                break
+            # Always price the real one-line page before reporting exhaustion.
             excess = _cost(content) - self._remaining
-            while end > offset and excess > 0:
+            while end > offset + 1 and excess > 0:
                 end -= 1
                 excess -= self._reference_cost(lines[end])
         if end <= offset:

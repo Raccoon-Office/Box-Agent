@@ -232,12 +232,13 @@ def test_reused_tool_read_updates_compaction_order(tmp_path):
     assert invoked.content.index('### Skill: analysis') < invoked.content.index('### Skill: slides')
 
 
-def test_skills_compaction_limits_each_body_and_leaves_older_locators(tmp_path):
+def test_skills_compaction_uses_spare_input_and_prioritizes_current_dependencies(tmp_path):
     names = [f'method-{index}' for index in range(6)]
     for name in names:
         path = tmp_path / 'skills' / name / 'SKILL.md'
         path.parent.mkdir(parents=True)
-        path.write_text(f'---\nname: {name}\ndescription: Compaction budget test\n---\n'
+        required = 'required_skills: [method-0]\n' if name == 'method-1' else ''
+        path.write_text(f'---\nname: {name}\ndescription: Compaction budget test\n{required}---\n'
                         + f'BEGIN_{name}\n' + ('汉' * 1000 + '\n') * 8 + f'TAIL_{name}\n', encoding='utf-8')
     loader = SkillLoader(sources=[(tmp_path / 'skills', 'user')], skill_settings_path=tmp_path / 'settings.json')
     loader.discover_skills()
@@ -247,21 +248,32 @@ def test_skills_compaction_limits_each_body_and_leaves_older_locators(tmp_path):
     for name in names:
         assert read(context, history, name).raw_output['skill_reference']['complete']
 
-    compacted = context.compact_history(history, history[:2])
+    compacted = context.compact_history(history, history[:2], budget_tokens=60_000)
     payload = compacted[-1].content
     sections = payload.split('### Skill: ')[1:]
     assert [section.splitlines()[0] for section in sections] == list(reversed(names))
-    assert estimate_text_tokens(payload) <= 25000
-    for section in sections:
-        assert estimate_text_tokens('### Skill: ' + section.rstrip()) <= 5000
-    assert 'BEGIN_method-5' in sections[0] and 'TAIL_method-5' not in sections[0]
-    assert "[... skill content truncated for compaction; use get_skill on 'method-5'" in sections[0]
-    assert 'BEGIN_method-0' not in sections[-1] and 'Use get_skill' in sections[-1]
-    assert str(tmp_path / 'skills/method-0/SKILL.md') in sections[-1]
+    assert 25_000 < estimate_text_tokens(payload) <= 60_000
+    for name, section in zip(reversed(names), sections):
+        assert f'BEGIN_{name}' in section and f'TAIL_{name}' in section
+    context.prepare_request(compacted, budget_chars=50000)
+    assert context.read(names[-1]).raw_output['skill_reference']['reused']
 
-    runtime.select([names[-1], names[0]])
-    projection = context.prepare_request(compacted, budget_chars=50000)
-    assert projection.messages == compacted
+    runtime.begin_turn()
+    runtime.select(['missing', 'method-1'])
+    tight = context.compact_history(history, history[:2], budget_tokens=20_000)
+    assert estimate_text_tokens(tight[-1].content) <= 20_000
+    entries = tight[-1].skill_compaction_ranges
+    assert [e['name'] for e in entries if e['has_body']] == ['method-1', 'method-0']
+    for name in names[2:]:
+        assert f'BEGIN_{name}' not in tight[-1].content
+        assert str(tmp_path / 'skills' / name / 'SKILL.md') in tight[-1].content
+    assert 'Use get_skill' in tight[-1].content
+    # Even the historical paths would crowd out a current body at this boundary.
+    one_body = estimate_text_tokens(tight[-1].content.split('\n\n### Skill: method-0')[0]) + 8
+    single = context.compact_history(history, history[:2], budget_tokens=one_body)
+    assert 'TAIL_method-1' in single[-1].content
+    assert estimate_text_tokens(single[-1].content) <= one_body
+    context.prepare_request(tight, budget_chars=50000)
     reread = context.read(names[-1])
     assert not reread.raw_output['skill_reference'].get('reused')
     assert 'TAIL_method-5' in reread.model_context

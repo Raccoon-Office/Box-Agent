@@ -86,18 +86,32 @@ class SkillRuntime:
         # them across retries until a complete read or explicit removal.
         self._restoring = self._restore_pending
 
+    def _active_skills(self, *, strict: bool) -> set[str]:
+        active = set(self.selected_names) | set(self.restoring_names) | set(self.turn_deliveries)
+        catalog = self._reference_validation.catalog if self._reference_validation else self.loader
+        if catalog is not None:
+            for name in sorted(active):
+                if name in self.state.reads and self.state.reads[name].source == "caller":
+                    continue
+                try:
+                    active.update(skill.name for skill in resolve_required_skills(catalog, [name]))
+                except SkillDependencyError:
+                    # An unavailable root must not demote other roots' dependencies.
+                    if strict:
+                        raise
+        return active
+
+    @property
+    def active_skill_names(self) -> set[str]:
+        return self._active_skills(strict=False)
+
     @property
     def reclaimable_after_compaction(self) -> frozenset[str]:
-        active = set(self.selected_names) | set(self.restoring_names) | set(self.turn_deliveries)
-        if self.loader is not None and active:
-            names = sorted(name for name in active
-                           if name not in self.state.reads or self.state.reads[name].source != "caller")
-            try:
-                active.update(skill.name for skill in resolve_required_skills(self.loader, names))
-            except SkillDependencyError:
-                # A failed selection is not evidence that older methods can
-                # be discarded. Normal request validation reports the error.
-                return frozenset()
+        try:
+            active = self._active_skills(strict=True)
+        except SkillDependencyError:
+            # A failed selection is not evidence that older methods can be discarded.
+            return frozenset()
         # A new turn alone does not establish a task switch. Without a current
         # method selection/read, conservatively preserve possible continuation.
         return frozenset(self._compaction_candidates - active) if active else frozenset()

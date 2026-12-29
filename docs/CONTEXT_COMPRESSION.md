@@ -562,7 +562,7 @@ input by the local estimate of that request and uses the resulting ratio directl
 Each local estimate used for a window, threshold, output allowance or rebuilt history is
 `ceil(local_tokens × route_ratio)`. Measured usage is already in provider tokens.
 The summary route supplies its own ratio. The 15,000-token recent window, the
-2,000/10,000-token user archive quotas, the 5,000/25,000-token Skill quotas and
+2,000/10,000-token user archive quotas and
 the 12,000-token fallback allowance use local counts. A provider's
 context-length rejection can also supply an actual input count for calibration.
 The ratio starts at `1.0` and is held in memory for the session.
@@ -638,16 +638,18 @@ Goal, Plan, and Todo contribute through their side-effect-free `compaction_state
 contract. The runtime shares the 12,000-character budget across the blocks in that
 order, leaving room for later blocks and passing along unused capacity.
 
-Compaction restores Skill text that the model actually received, newest delivery
-first. The live Skill's revision, source, and path must still match. The
-`[Invoked Skills]` message tells the model to treat these Skills as reference and
-avoid repeating one-time setup. Each section is capped at 5,000 tokens and the
-message at 25,000. A truncated body directs the model to `get_skill` for the rest.
-Stale Skills and Skills whose bodies do not fit retain name and path locators.
+Compaction prioritizes Skills selected, pending restoration, read or reused in
+this turn and their required dependencies, then considers other historical Skills.
+Within each group the most recent delivery comes first. Dependencies affect order
+only. Compaction retains delivered ranges intact when they fit the space left
+after headroom and calibrated history usage. When a body cannot fit or its
+revision, source or path differs from the loaded catalog, keep the name and path
+for optional `get_skill` reads if space permits. Compaction does not poll for updates.
+The `[Invoked Skills]` message reminds the model to avoid repeating one-time setup.
 The delivery ledger credits only visible ranges, in both append-only and ordinary
 contexts. A Skill already in an effective system suffix needs no duplicate
 attachment. Shared-prefix summaries preserve historical Skill tool results. Runtime-injected Skill bodies
-can become receipts. Ordinary request delivery retains its 100,000-character reference budget. [Skill Engine](design/skill-engine.md)
+can become receipts. Automatic injection retains its 100,000-character budget. [Skill Engine](design/skill-engine.md)
 
 ### Fitting the compacted request
 
@@ -656,8 +658,8 @@ rebuilt request. After each removal it rebuilds the projection, including Skill
 restoration, tool instructions, and the date, then re-estimates input tokens and
 stops as soon as the request fits the target.
 
-1. Drop the oldest complete assistant round. Move the cut forward and archive the task inputs that leave the recent window.
-2. Remove restored Skill bodies, oldest invocation first. Each locator retains its name, path and reread instructions.
+1. Remove the lowest-priority restored Skill bodies first. Keep names, paths and reread instructions where space permits.
+2. Drop the oldest complete assistant round. Move the cut forward and archive the task inputs that leave the recent window.
 3. Remove ordinary visible user entries, oldest first. The newest task input and the model’s complete summary remain protected.
 4. Remove Todo, Plan and Goal in that order.
 
