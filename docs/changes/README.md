@@ -488,7 +488,9 @@ Linux are unchanged. Rollback is a runtime revert. See the
   model switches, child clones, and smaller-window restores; derive each
   request's supported value without mutating process defaults or the saved
   choice. Read with the [context compression contract](../CONTEXT_COMPRESSION.md):
-  deferred model binding uses the new session preference, not the old client's.
+  under the current contract, a deferred switch keeps the committed model and
+  thinking preference active until context preflight succeeds. The target
+  model and its preference then take effect together.
   Utilities and summaries do not inherit main-request thinking controls;
   utility runs also keep memory disabled instead of restoring a process backend.
 - **Deployment and rollback:** `raccoon-lab` owns UI/persistence and authenticated

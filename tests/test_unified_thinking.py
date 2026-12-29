@@ -1470,9 +1470,9 @@ async def profile_agent(tmp_path, monkeypatch):
     registry = tmp_path / "profiles.json"
     monkeypatch.setenv("BOX_AGENT_MODEL_PROFILES_FILE", str(registry))
 
-    def publish(*routes, windows=None):
+    def publish(*routes, windows=None, default_model="large"):
         profiles = {rev: {"profileId": key, "profileRevision": rev, "provider": provider,
-                          "apiBase": url, "apiKey": "test", "defaultModel": "large"}
+                          "apiBase": url, "apiKey": "test", "defaultModel": default_model}
                     for key, rev, url, provider in routes}
         for revision, window in (windows or {}).items():
             profiles[revision]["contextWindow"] = window
@@ -1757,6 +1757,69 @@ async def test_reselect_active_binding_after_pending_revision_change(tmp_path, m
         ]
 
 
+@pytest.mark.parametrize("window,expected_limit", [(8000, 3200), (24000, 16000), (96000, 35200)])
+async def test_rotated_pending_profile_preflights_before_commit(tmp_path, monkeypatch, window, expected_limit):
+    async with profile_agent(tmp_path, monkeypatch) as (rpc, host, requests, publish):
+        endpoint = "https://target.invalid/v1"
+        publish(("target", "old", endpoint, "openai"), windows={"old": 48000})
+        active = _builtin_binding("original", maxTokens=4000)
+        target = _profile_binding("large", "old", profile_id="target", window=48000, maxTokens=4000)
+        sid = await new(rpc, tmp_path, llmBinding=active)
+        await _local_reply(rpc, host, sid, llmBinding=target)
+        state = host._sessions[sid]
+        assert state.pending_llm_binding == target and not requests
+        publish(("target", "new", endpoint, "openai"), windows={"new": window})
+
+        previews = []
+        preview = DefaultContextEngine.apreview_request
+
+        async def observe(self, *args, **kwargs):
+            previews.append((state.llm_binding, kwargs["token_limit"]))
+            return await preview(self, *args, **kwargs)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(DefaultContextEngine, "apreview_request", observe)
+            reply = await rpc("session/prompt", {
+                "sessionId": sid, "prompt": [{"type": "text", "text": " word" * 5000}],
+                "_meta": {"turnId": "switch"},
+            })
+        assert previews and previews[0] == (active, expected_limit)
+        if window == 8000:
+            assert reply["_meta"]["errorCode"] == "MODEL_SWITCH_CONTEXT_PREPARATION_FAILED"
+            assert state.llm_binding == active and state.pending_model is None
+            assert not _stream_bodies(requests)
+            expected_model = "original"
+        else:
+            assert reply["_meta"]["ok"] and state.llm_binding == target
+            assert state.agent.token_limit == expected_limit
+            assert state.session_llm.context_window == min(48000, window)
+            assert _stream_body(requests)["model"] == "large"
+            expected_model = "large"
+        requests.clear()
+        assert (await prompt(rpc, sid, turnId="again"))["_meta"]["ok"]
+        assert _stream_body(requests)["model"] == expected_model
+
+
+@pytest.mark.parametrize("default_model,windows", [("large", {}), ("other", {"new": 8000})])
+async def test_rotated_pending_profile_requires_known_model_window(tmp_path, monkeypatch, default_model, windows):
+    async with profile_agent(tmp_path, monkeypatch) as (rpc, host, requests, publish):
+        endpoint = "https://target.invalid/v1"
+        publish(("target", "old", endpoint, "openai"), windows={"old": 48000})
+        active = _builtin_binding("original", maxTokens=4000)
+        target = _profile_binding("large", "old", profile_id="target", window=48000, maxTokens=4000)
+        sid = await new(rpc, tmp_path, llmBinding=active)
+        await _local_reply(rpc, host, sid, llmBinding=target)
+        publish(("target", "new", endpoint, "openai"), windows=windows, default_model=default_model)
+        with pytest.raises(RequestError) as rejected:
+            await prompt(rpc, sid, turnId="retry")
+        assert rejected.value.code == -32602 and "profileRevision" in rejected.value.data["detail"]
+        state = host._sessions[sid]
+        assert not requests and state.llm_binding == active and state.pending_llm_binding == target
+        updated = {**target, "profileRevision": "new"}
+        assert (await prompt(rpc, sid, turnId="retry", llmBinding=updated))["_meta"]["ok"]
+        assert state.llm_binding == updated and _stream_body(requests)["model"] == "large"
+
+
 @pytest.mark.parametrize("source,attempt,change", [
     ("session/resume", "omitted", "endpoint"),
     ("session/load", "repeat", "endpoint"),
@@ -1798,7 +1861,10 @@ async def test_pending_profile_rechecks_target_before_sending_history(tmp_path, 
 
         retry = {}
         if change == "same_route":
-            publish(("target", "rotated", original + "/", "openai"))
+            publish(
+                ("target", "rotated", original + "/", "openai"),
+                windows={"rotated": 48000}, default_model="gpt-5",
+            )
             if attempt == "failed_replay":
                 await _restore(rpc, tmp_path, sid, reasoningEffort="high")
                 state = host._sessions[sid]

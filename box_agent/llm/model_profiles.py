@@ -197,6 +197,13 @@ def client_for_model_profile(
     max_tokens = binding.get("maxTokens", profile["maxTokens"])
     max_output_tokens = _positive_int(max_tokens, field="maxTokens")
     provider = LLMProvider(profile["provider"])
+    window = binding.get("contextWindow", profile["contextWindow"])
+    recovered = profile["profileRevision"] != binding["profileRevision"]
+    # A replacement revision describes its default model only. Neither another
+    # model's window nor the registry default proves the selected model's limit.
+    recovered_window = profile.get("recoveredContextWindow") if model == profile["defaultModel"] else None
+    if recovered_window is not None:
+        window = min(window, recovered_window)
     client = LLMClient(
         api_key=profile["apiKey"],
         provider=provider,
@@ -204,7 +211,7 @@ def client_for_model_profile(
         model=model,
         retry_config=getattr(fallback_client, "retry_config", None),
         max_output_tokens=max_output_tokens,
-        context_window=binding.get("contextWindow", profile["contextWindow"]),
+        context_window=window,
         max_request_body_bytes=profile["maxRequestBodyBytes"],
         auth_file=profile["authFile"],
         timeout=profile["timeout"],
@@ -216,10 +223,9 @@ def client_for_model_profile(
         ),
     )
 
-    # Keep the recovered revision's capacity for old-route compaction checks.
-    # Normal requests still use the host's explicit window above.
-    if "recoveredContextWindow" in profile:
-        client.recovered_profile_context_window = profile["recoveredContextWindow"]
+    if recovered:
+        # None distinguishes an unverified recovery from an exact revision.
+        client.recovered_profile_context_window = recovered_window
 
     # The native host freezes catalog metadata in the credential profile. Never
     # trust a renderer/ACP flag or infer hosted routing from the model's name.

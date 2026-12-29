@@ -105,6 +105,12 @@ profile must match the requested ID and revision exactly. Initial binding,
 including a log reopened after process restart without a snapshot, allows legacy
 recovery on a single unambiguous route.
 
+When a pending profile revision is replaced on the same route, preflight uses
+the smaller of the host window and the replacement's explicit window for the
+selected model. If the replacement omits the window or declares it for another
+model, supply an updated `llmBinding` with the current `profileRevision`.
+The rejected request leaves the active and pending choices unchanged.
+
 If the original route is unavailable, an ordinary prompt may restore directly
 onto an explicit target or, when omitted, a verified pending target. That target
 stays bound if ordinary preflight fails or is cancelled. Cancelling lookup preserves

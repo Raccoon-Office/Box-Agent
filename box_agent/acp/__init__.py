@@ -2059,6 +2059,15 @@ class BoxACPAgent:
                 raise RequestError(-32602, "Invalid params", {
                     "detail": "Model route changed. Supply llmBinding with an updated profileRevision.",
                 })
+            if (
+                isinstance(expected_route, _PendingModel)
+                and hasattr(client, "recovered_profile_context_window")
+                and client.recovered_profile_context_window is None
+            ):
+                await client.aclose()
+                raise RequestError(-32602, "Invalid params", {
+                    "detail": "Cannot verify the pending model window. Supply llmBinding with an updated profileRevision.",
+                })
         return client
 
     async def _reopen_committed_client(self, sleeping: _DormantSession) -> LLMClient | None:
@@ -2073,8 +2082,6 @@ class BoxACPAgent:
             # to resume a cancelled switch. Use the verified target in that case.
             if profile and sleeping.pending_after_cancel is not None:
                 window, output = self._context_capabilities_for_binding(sleeping.llm_binding, llm=client)
-                # An explicit window on the saved binding can exceed the replacement revision.
-                window = min(window, getattr(client, "recovered_profile_context_window", window))
                 if derive_context_token_limit(window, output) < sleeping.token_limit:
                     raise ValueError("Previous profile input budget decreased")
             return client
@@ -2122,6 +2129,10 @@ class BoxACPAgent:
             if not windows and model not in configured_models:
                 raise ValueError("llm_binding.contextWindow is required for the selected model")
             context_window = min(windows, default=config.llm.context_window)
+        # A frozen host binding may predate a smaller window on the same route.
+        recovered_window = getattr(llm, "recovered_profile_context_window", None)
+        if recovered_window is not None:
+            context_window = min(context_window, recovered_window)
         output_limits = [value for value in (
             binding.get("maxTokens"), getattr(llm, "max_output_tokens", None),
         ) if type(value) is int and value > 0]
