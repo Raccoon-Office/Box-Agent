@@ -171,7 +171,9 @@ class GetSkillTool(Tool):
         callers = runtime._caller_references((name,)) if isinstance(runtime, SkillRuntime) else {}
         validation = (SkillValidation(callers, self.skill_loader._catalog) if callers
                       else self.skill_loader.loaded_references((name,)))
-        if validation is None:
+        if validation is None or self.skill_loader.requires_activation(
+            validation.references, catalog=validation.catalog,
+        ):
             validation = await self.skill_loader.avalidate_references((name,), allow_stale=False)
         if validation.timed_out and self.skill_loader.defer_external:
             return ToolResult(success=False, error=f"Skill '{name}' discovery did not finish; retry later.",

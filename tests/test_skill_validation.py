@@ -67,6 +67,30 @@ async def finish_worker(loader, release):
 
 
 @pytest.mark.asyncio
+async def test_stalled_settings_probe_is_shared_and_does_not_occupy_default_executor(tmp_path, monkeypatch):
+    _, loader, _, _ = make_context(tmp_path)
+    loader.validation_timeout_seconds = 0.05
+    release = threading.Event()
+    probes = []
+
+    def blocked(path):
+        probes.append(threading.current_thread())
+        release.wait(3)
+        return None
+
+    monkeypatch.setattr(loader, "_file_signature", blocked)
+    try:
+        await loader.prepare_turn(())
+        await loader.prepare_turn(())
+        assert len(probes) == 1
+        assert probes[0].daemon
+        assert await asyncio.wait_for(asyncio.to_thread(threading.current_thread), 1) is not probes[0]
+        assert (await GetSkillTool(loader).execute("demo")).success
+    finally:
+        release.set()
+
+
+@pytest.mark.asyncio
 async def test_turn_reuses_known_skills_but_applies_settings_and_discovers_uploads(tmp_path, monkeypatch):
     from box_agent.tools.skill_preload import prepare_skill_invocation
 

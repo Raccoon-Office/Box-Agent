@@ -456,6 +456,7 @@ class SkillLoader:
         self._reload_lock = threading.RLock()
         self._validation_local = threading.local()
         self._validation_task: asyncio.Task[SkillValidation] | None = None
+        self._settings_probe: asyncio.Task | None = None
         self.validation_timeout_seconds = SKILL_VALIDATION_TIMEOUT_SECONDS
         self._last_validated: dict[str, SkillReferenceSnapshot | SkillDependencyError] = {}
         self._force_reload = False
@@ -877,32 +878,41 @@ class SkillLoader:
             if task is not prior_task and all(name in result.references for name in names):
                 return result
 
-    async def prepare_turn(self, requested: tuple[str, ...]) -> None:
-        """Honor enable/disable changes without polling Skill files on each turn."""
-        if self._skill_settings_path is not None:
-            try:
-                signature = await asyncio.wait_for(
-                    asyncio.to_thread(self._file_signature, self._skill_settings_path),
-                    self.validation_timeout_seconds,
-                )
-            except asyncio.TimeoutError:
-                # Keep the published catalog usable when the settings volume stalls.
-                return
-            if signature != self._skill_settings_signature:
-                await self.areload()
-                return
-        if not requested:
-            return
-        # Selecting a managed plugin also requires its current activation grant.
-        for name in requested:
-            skill = self.get_skill(name)
+    def requires_activation(self, names: Collection[str], *, catalog: _SkillCatalog | None = None) -> bool:
+        """A cached plugin body is not proof of a current activation grant."""
+        for name in names:
+            skill = (catalog or self._catalog).get_skill(name)
             if skill and skill.skill_path and (
                 skill.source == "plugin" or skill.skill_path in self._desktop_files
                 or (self._standard_plugin_skills and skill.skill_path.is_relative_to(self._standard_plugin_skills))
             ):
-                await self.avalidate_references((), allow_stale=False)
-                return
-        if self.loaded_references(requested) is None:
+                return True
+        return False
+
+    async def prepare_turn(self, requested: tuple[str, ...]) -> None:
+        """Honor enable/disable changes without polling Skill files on each turn."""
+        if self._skill_settings_path is not None:
+            # A stalled stat can outlive its waiter. Share one isolated worker until it returns.
+            probe = self._settings_probe
+            if probe is None or probe.done():
+                probe = asyncio.create_task(self._run_catalog_worker(
+                    lambda: self._file_signature(self._skill_settings_path),
+                ))
+                probe.add_done_callback(lambda done: done.exception() if not done.cancelled() else None)
+                self._settings_probe = probe
+            try:
+                signature = await asyncio.wait_for(asyncio.shield(probe), self.validation_timeout_seconds)
+            except asyncio.TimeoutError:
+                # Continue with the published settings, still checking plugin activation below.
+                pass
+            else:
+                if signature != self._skill_settings_signature:
+                    await self.areload()
+        if not requested:
+            return
+        if self.requires_activation(requested):
+            await self.avalidate_references((), allow_stale=False)
+        elif self.loaded_references(requested) is None:
             await self.areload()
 
     async def areload(self) -> None:

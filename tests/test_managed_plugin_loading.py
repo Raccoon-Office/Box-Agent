@@ -143,6 +143,24 @@ async def test_same_acp_instance_tracks_activation_and_withdrawal(home, monkeypa
         await mcp_loader.cleanup_mcp_connections()
 
 
+@pytest.mark.parametrize("already_read", [False, True])
+async def test_ordinary_turn_cannot_read_a_withdrawn_plugin(home, already_read):
+    from box_agent.tools.skill_tool import GetSkillTool
+
+    row = enable(home, install(home, servers=[]))
+    _, loader, _, _ = await initialize_base_tools(config(home), output=lambda *_: None)
+    reader = GetSkillTool(loader)
+    assert loader.get_skill("standard-echo") is not None
+    if already_read:
+        assert (await reader.execute("standard-echo")).success
+    disable(home, row)
+    await loader.prepare_turn(())
+    denied = await reader.execute("standard-echo")
+    assert not denied.success and not denied.content
+    enable(home, row)
+    assert (await reader.execute("standard-echo")).success
+
+
 async def test_only_enabled_declared_resources_are_loaded(home, monkeypatch):
     monkeypatch.setenv("BOX_AGENT_PLUGIN_SKILLS_DIR", str(home / "plugins/skills"))
     row = install(home, servers=[])
