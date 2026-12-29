@@ -196,7 +196,7 @@ def test_background_examples_keep_foreground_defaults_and_kernel_order():
     assert "separate calls" in bash.description
     background = bash.parameters["properties"]["run_in_background"]["description"]
     assert "all but the last" in background
-    assert "Omitting" in background
+    assert "explicitly sequential" in background
     assert "Wait for completion before using its output or this kernel again" in python.description
 
 

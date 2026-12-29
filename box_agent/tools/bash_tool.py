@@ -1402,7 +1402,7 @@ class BashTool(JobAwareTool):
         listing = "Get-ChildItem -Name" if powershell else "find . -mindepth 1 -maxdepth 1 -print"
         python = managed_python_shell_command(self.shell_name)
         description = f"""Execute {shell} commands for builds, tests, git, scripts and processes. Commands still running after {self.default_timeout_seconds}s move to a background job. The shell's exit code determines the result. Output is collected for up to 500ms after shell exit. Use wait explicitly to wait for child processes.
-Parallel execution requires run_in_background=true. For independent slow commands use separate calls in one response, e.g. first {{"command":"...","run_in_background":true}} then {{"command":"..."}}. Wait for each result before using its output.
+For independent slow commands use separate calls in one response: first {{"run_in_background":true,"command":"..."}}, then {{"run_in_background":false,"command":"..."}}. Keep commands unchanged. Wait for each result before using its output.
 Call directly once the command and target are clear, including an explicit request to continue. The runtime handles permission and dangerous-command confirmation.
 Use only application-managed Python, Node and Git. Follow local_environment shell changes. If missing, prepare the managed Python through local_environment or request the needed capability with local_environment(action="ensure"); join an active installation. Do not use or install alternate runtimes. Preview example (run_in_background=true, service=true): {python} -u -m http.server 0 --bind 127.0.0.1.
 If the user forbids installation, avoid provisioning, including automatic downloads by npx/uvx. Read-only version/import/location probes remain allowed. Use existing capabilities or report the blocker.
@@ -1422,6 +1422,15 @@ Use && for dependent steps. grep/rg exit 1 means no matches; diff exit 1 means d
         return {
             "type": "object",
             "properties": {
+                "run_in_background": {
+                    "type": "boolean",
+                    "description": (
+                        "Set true on all but the last independent slow command to run them in parallel. "
+                        "Use false for short, dependent or explicitly sequential work. "
+                        "True returns job_id for job_output or job_kill."
+                    ),
+                    "default": False,
+                },
                 "command": {
                     "type": "string",
                     "maxLength": MAX_BASH_COMMAND_CHARS,
@@ -1429,11 +1438,6 @@ Use && for dependent steps. grep/rg exit 1 means no matches; diff exit 1 means d
                         "Command in the active shell's syntax. "
                         "Quote file paths with spaces using double quotes."
                     ),
-                },
-                "run_in_background": {
-                    "type": "boolean",
-                    "description": "Set true on all but the last independent slow command to run them in parallel. Omitting this blocks the next call even in the same response. Returns job_id for job_output or job_kill.",
-                    "default": False,
                 },
                 "service": {
                     "type": "boolean",
@@ -1457,6 +1461,23 @@ Use && for dependent steps. grep/rg exit 1 means no matches; diff exit 1 means d
             "required": ["command"],
             "additionalProperties": False,
         }
+
+    @staticmethod
+    def _require_background_choice(schema: dict[str, Any]) -> None:
+        # Ask new model calls to decide up front. Historical calls without the
+        # flag still validate against parameters and execute in the foreground.
+        schema["required"] = ["run_in_background", "command"]
+        schema["properties"]["run_in_background"].pop("default")
+
+    def to_schema(self) -> dict[str, Any]:
+        schema = super().to_schema()
+        self._require_background_choice(schema["input_schema"])
+        return schema
+
+    def to_openai_schema(self) -> dict[str, Any]:
+        schema = super().to_openai_schema()
+        self._require_background_choice(schema["function"]["parameters"])
+        return schema
 
     async def execute(
         self,

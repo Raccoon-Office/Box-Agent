@@ -31,6 +31,8 @@ async def test_native_background_calls_are_declared_and_execute_without_discover
         assert body["stream"] is True
         schemas = {t["function"]["name"]: t["function"]["parameters"] for t in body["tools"]}
         assert set(schemas["bash"]["properties"]) == {"command", "run_in_background", "service", "lifetime"}
+        assert schemas["bash"]["required"] == ["run_in_background", "command"]
+        assert "default" not in schemas["bash"]["properties"]["run_in_background"]
         assert schemas["bash"]["properties"]["service"]["default"] is False
         assert set(schemas["job_output"]["properties"]) == {"job_id", "wait", "timeout_ms"}
         assert schemas["job_list"]["properties"] == {}
@@ -108,3 +110,17 @@ async def test_native_background_calls_are_declared_and_execute_without_discover
     finally:
         await bash.cleanup_background_processes()
         await client.client.close()
+
+
+def test_bash_requires_model_choice_but_accepts_legacy_foreground_calls():
+    bash = BashTool()
+    schema = bash.to_schema()["input_schema"]
+    assert bash.to_openai_schema()["function"]["parameters"] == schema
+    assert list(schema["properties"])[0] == "run_in_background"
+    assert schema["required"] == ["run_in_background", "command"]
+    assert "default" not in schema["properties"]["run_in_background"]
+    legacy = {"command": "echo hello"}
+    assert bash.prepare_arguments(legacy) == (legacy, None)
+    assert not bash.is_concurrency_safe(legacy)
+    assert bash.parameters["properties"]["run_in_background"]["default"] is False
+    assert bash.prepare_arguments({**legacy, "run_in_background": "true"})[1] is not None

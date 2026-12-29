@@ -73,8 +73,7 @@
     "bash": {
       "run_in_background": {
         "type": "boolean",
-        "description": "Set true on all but the last independent slow command to run them in parallel. Omitting this blocks the next call even in the same response. Returns job_id for job_output or job_kill.",
-        "default": false
+        "description": "Set true on all but the last independent slow command to run them in parallel. Use false for short, dependent or explicitly sequential work. True returns job_id for job_output or job_kill."
       },
       "service": {
         "type": "boolean",

@@ -632,6 +632,7 @@ def _assert_schema_contract(tools, profile):
                 ),
             }
         if tool.name == "bash":
+            entry["schema"]["input_schema"]["required"] = ["run_in_background", "command"]
             properties = entry["schema"]["input_schema"]["properties"]
             del properties["timeout"], properties["lifetime"]
             properties["command"]["description"] = (
