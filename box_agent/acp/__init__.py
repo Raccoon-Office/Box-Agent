@@ -3226,6 +3226,7 @@ class BoxACPAgent:
                     self._config, sandbox_mode=session_sandbox_mode,
                     session_mode=session_mode, llm=session_llm,
                     runtime_env=runtime_context.env(), process_owner_id=process_owner_id,
+                    bypass_dangerous_command_approval=permission_mode == "full_access",
                 ))
                 # Restored logs pin the same interface used by Agent registration.
                 tool_version = self._config.agent.tool_interface_version

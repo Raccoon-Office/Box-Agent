@@ -182,6 +182,8 @@ tools:
   # Basic tool switches
   enable_file_tools: true # File read/write/append/edit tools (ReadTool, WriteTool, AppendTool, EditTool)
   enable_bash: true # Bash command execution tool
+  # Optional trusted Codex ACP executable. Only offered in full_access code sessions.
+  # codex_acp_path: "/absolute/path/to/codex-acp"
   bash_default_timeout_seconds: 300 # Seconds before a foreground command moves to the background
   enable_todo: true # Task tracking tool (TodoWriteTool, TodoReadTool)
   # Offer mcp_app_followup on trigger, device operations

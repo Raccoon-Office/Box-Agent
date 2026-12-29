@@ -394,6 +394,8 @@ class ToolsConfig(BaseModel):
     enable_bash: bool = True
     enable_todo: bool = True  # Task tracking for multi-step workflows
     enable_sub_agent: bool = True  # Sub-agent for isolated context execution
+    codex_acp_path: str | None = None  # Explicit opt-in to a trusted local adapter
+
     # Offer MCP App follow-ups on trigger, device operations beyond
     # device_list on search, and image generation and delegation on demand in v2.
     # False always offers these tools.
@@ -411,6 +413,14 @@ class ToolsConfig(BaseModel):
     enable_mcp: bool = True
     mcp_config_path: str = "mcp.json"
     mcp: MCPConfig = Field(default_factory=MCPConfig)
+
+    @field_validator("codex_acp_path", mode="before")
+    @classmethod
+    def _absolute_codex_adapter(cls, value: Any) -> str | None:
+        # An invalid optional adapter must not prevent ordinary sessions from starting.
+        if isinstance(value, str) and "\0" not in value and Path(value).is_absolute():
+            return value
+        return None
 
 
 class FilesystemPermissions(BaseModel):

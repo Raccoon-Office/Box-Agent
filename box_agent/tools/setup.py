@@ -696,11 +696,13 @@ def resolve_workspace_tool_availability(
     llm: Any | None = None,
     runtime_env: Mapping[str, str] | None = None,
     process_owner_id: str | None = None,
+    bypass_dangerous_command_approval: bool = False,
 ) -> frozenset[str]:
     """List the selected registrations without constructing their tools."""
     return frozenset(name for name, _ in _workspace_tool_registrations(
         config, sandbox_mode=sandbox_mode, session_mode=session_mode, llm=llm,
         runtime_env=runtime_env, process_owner_id=process_owner_id,
+        bypass_dangerous_command_approval=bypass_dangerous_command_approval,
     ))
 
 
@@ -880,6 +882,18 @@ def _workspace_tool_registrations(
                 _out(f"{Colors.GREEN}✅ Loaded code search tools (grep, glob){Colors.RESET}")
             else:
                 _out(f"{Colors.DIM}⏭️  ripgrep unavailable; using search_files fallback{Colors.RESET}")
+
+    # Codex runs its own commands. Only explicit full_access waives per-command
+    # approval. An unrestricted filesystem alone is insufficient.
+    if (
+        session_mode == "code_agent" and bypass_dangerous_command_approval
+        and allow_full_access and permission_engine is None
+        and config.tools.enable_bash and config.tools.enable_file_tools
+        and config.tools.enable_sub_agent and config.tools.codex_acp_path
+    ):
+        from .codex_tool import CodexTool
+
+        yield CodexTool.name, lambda: CodexTool(workspace_dir, config.tools.codex_acp_path, builtin_skills_dir)
 
     if config.tools.enable_todo:
         todo_store = None

@@ -429,6 +429,7 @@ def _config_summary(config: Config, config_path: Path, show_secrets: bool = Fals
             "enable_bash": config.tools.enable_bash,
             "enable_todo": config.tools.enable_todo,
             "enable_sub_agent": config.tools.enable_sub_agent,
+            "codex_acp_path": config.tools.codex_acp_path,
             "bash_default_timeout_seconds": config.tools.bash_default_timeout_seconds,
             "allow_full_access": config.tools.allow_full_access,
             "enable_skills": config.tools.enable_skills,
@@ -502,6 +503,8 @@ def _print_config_summary(summary: dict[str, Any]) -> None:
     )
     print(f"  todo              : {tools['enable_todo']}")
     print(f"  sub_agent         : {tools['enable_sub_agent']}")
+    if tools["codex_acp_path"]:
+        print(f"  codex_acp_path    : {tools['codex_acp_path']}")
     print(f"  skills            : {tools['enable_skills']} ({tools['skills_dir']})")
     print(f"  mcp               : {tools['enable_mcp']} ({tools['mcp_config_path']})")
     print(f"  allow_full_access : {tools['allow_full_access']}")
@@ -1457,6 +1460,8 @@ def cmd_config(
                 encoding="utf-8",
             )
             updated = Config.from_yaml(config_path)
+            if yaml_parts == ["tools", "codex_acp_path"] and value is not None and not updated.tools.codex_acp_path:
+                raise ValueError("Use an absolute path to codex-acp, or null to disable it.")
             if yaml_parts[:2] == ["plugins", "self_evolve"]:
                 self_evolve_defaults(updated)
         except Exception as e:

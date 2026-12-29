@@ -56,6 +56,36 @@ SDK 0.12.1 与配套 Lab 的接口、生命周期约束和回归矩阵见
 
 ## 典型对接场景
 
+### 委托本机 Codex
+
+Box-Agent 可以作为 ACP 客户端，向本机 Codex 发出一次独立的代码任务，等它结束后把回复交给主模型。
+这项能力默认关闭。请只为可信项目启用，先确认允许把任务和相关代码发给 Codex 服务。
+Codex 使用自己的账号、额度和本机配置，包括已配置的工具。Box-Agent 无法逐条审批或备份它执行的命令。
+
+1. 安装 [Codex ACP 适配器](https://github.com/agentclientprotocol/codex-acp)，确认本机 Codex 已登录。以下是 macOS 和 Linux 的配置示例，实测适配器版本为 2.18.0。
+2. 在实际启动 Box-Agent 的配置中指定可信可执行文件的绝对路径。桌面端和命令行可能使用不同的配置目录。确保启动进程的 `PATH` 能找到 Node.js。
+3. 重启 Box-Agent，打开已授权完整权限的代码工作区。宿主在 `session/new` 的 `_meta` 中传入 `{"sessionMode":"code_agent","permissionMode":"full_access"}`。仅放开文件访问范围仍然需要逐条审批危险命令，因此不会提供此工具。文件、Bash 和子任务工具开关都需开启。
+
+```sh
+npm install -g @agentclientprotocol/codex-acp@2.18.0
+codex-acp --version
+codex login status
+box-agent config --set tools.codex_acp_path "$(command -v codex-acp)"
+box-agent config --get tools.codex_acp_path
+```
+
+例如，告诉 Box-Agent「请让本机 Codex 修复当前项目里求和函数漏算最后一项的问题，允许修改 calc.py，跑完测试把结果告诉我。」
+主模型可直接调用 `delegate_to_codex`，参数示例如下。
+
+```json
+{"task":"只修改 calc.py 修复求和遗漏最后一项的问题，运行 python3 test_calc.py 并报告结果。","mode":"workspace-write"}
+```
+
+- `task` 是必填的独立任务描述。每次都请求新建临时会话，工作目录固定为当前项目。不会自动转发聊天历史、Box-Agent 的模型密钥或 MCP 列表。不要在任务中传入敏感内容。
+- `mode` 默认是 `read-only`。仅在允许改动时选 `workspace-write`。适配器必须确认相同模式，额外权限请求一律拒绝。有受版本保护的附件时请用原有文件工具修改。Box-Agent 子任务不能继续委托。
+- 前台调用最多等待 Codex 回复 15 分钟。主模型收到最后一条文本回复（最多 10 万字符），工具的 `rawOutput` 标记 `stopReason`、`permissionDenied` 和 `truncated`。正常结束只表示收到了回复，仍须核对文件和测试。失败会返回原因和已有文本，不自动重放。取消会停止本次委托，已经写入的文件会保留。
+- 删除配置项或运行 `box-agent config --set tools.codex_acp_path null`，重启后即可关闭。相对路径、空值或无效类型不会启用该工具。
+
 ### 宿主产品身份
 
 宿主通过 `initialize._meta` 传入公开身份及输入策略，两项独立可选：

@@ -73,6 +73,21 @@ def test_cmd_config_set_bootstraps_and_updates_raw_yaml(
     assert data["api_key"] == "sk-new-key"
 
 
+def test_codex_adapter_config_requires_an_absolute_path(tmp_path, monkeypatch, capsys):
+    path = tmp_path / "config.yaml"
+    _write_config(path)
+    monkeypatch.setattr(cli.Config, "find_config_file", lambda _name: path)
+    key = "tools.codex_acp_path"
+    adapter = str(tmp_path / "Codex Tools" / "codex-acp")
+    assert cli.cmd_config(set_pair=(key, adapter)) == 0
+    assert cli.cmd_config(set_pair=(key, "npx codex-acp")) != 0
+    capsys.readouterr()
+    assert cli.cmd_config(get_key=key) == 0
+    assert capsys.readouterr().out.strip() == adapter
+    assert cli.cmd_config(set_pair=(key, "null")) == 0
+    assert cli.Config.from_yaml(path).tools.codex_acp_path is None
+
+
 def test_config_exposes_self_evolve_switches_and_rejects_invalid_updates(tmp_path, monkeypatch, capsys):
     path = tmp_path / "config.yaml"
     _write_config(path)
