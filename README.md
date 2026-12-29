@@ -521,6 +521,27 @@ Hosts can explicitly inspect one standard package with `box-agent-acp --inspect-
 }
 ```
 
+**Alma on macOS**
+
+If Alma reports missing tool results for progress or usage notifications, use
+the [Alma launcher](examples/alma_acp.py). It filters five Box-Agent display
+notifications and preserves messages, tool results, errors and permission
+requests. Other clients can keep launching `box-agent-acp` directly.
+
+1. Install `商汤小浣熊.app` in `/Applications`, sign in and check that
+   `/usr/bin/python3` works. Run this command from the repository root to print both absolute paths.
+
+   ```sh
+   printf '%s\n' "$PWD/examples/alma_acp.py" "$HOME/Library/Application Support/office-raccoon/agent"
+   ```
+
+2. In Alma's provider settings, add a custom ACP provider named `Box-Agent (ACP)`.
+   Use the first path as the command and leave arguments empty. Set the provider's
+   `BOX_AGENT_HOME` environment variable to the second path. This shares the desktop
+   app's sign-in, model settings and local session storage without copying keys into Alma.
+3. Refresh models and enable `default`. Select this provider in a new chat and
+   ask it to run `pwd` once. Check for the tool result and the reply.
+
 **Standalone Runtime** — for Electron apps and other hosts:
 
 ```bash

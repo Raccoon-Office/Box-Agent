@@ -354,6 +354,20 @@ Box Agent 支持 [Agent Communication Protocol](https://github.com/nichochar/age
 }
 ```
 
+**Alma（macOS）**
+
+如果 Alma 把进度或用量通知显示成没有返回结果的工具，可用 [Alma 启动脚本](examples/alma_acp.py)。
+脚本只过滤五类小浣熊专用的显示通知，保留正文、工具结果、错误和权限请求。其他客户端仍可直接启动 `box-agent-acp`。
+
+1. 将商汤小浣熊安装在 `/Applications` 并登录。确认 `/usr/bin/python3` 可用，在仓库根目录运行以下命令，复制输出的两个绝对路径。
+
+   ```sh
+   printf '%s\n' "$PWD/examples/alma_acp.py" "$HOME/Library/Application Support/office-raccoon/agent"
+   ```
+
+2. 在 Alma 的服务提供商设置中添加自定义 ACP，命名为 `Box-Agent (ACP)`。命令填第一个路径，参数留空。把该服务的环境变量 `BOX_AGENT_HOME` 设为第二个路径。这样启动的 Agent 会共用小浣熊的登录状态、模型配置和本地会话存储，无需向 Alma 复制密钥。
+3. 重新获取模型并启用 `default`。新建对话选中这个服务，让它执行一次 `pwd`，检查是否显示了真实的工具结果和回复。
+
 **独立运行时** — 用于 Electron 应用和其他宿主：
 
 ```bash
