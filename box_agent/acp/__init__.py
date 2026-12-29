@@ -5537,9 +5537,17 @@ class BoxACPAgent:
                 state.reasoning_effort = effort
                 state.raccoon_thinking_level = level
 
-            if requested_llm_binding is None:
-                apply_preferences()
-                state.remember_thinking_preferences()
+        # Keep preference-only changes local through attachment, skill and
+        # memory preparation. Model switches have their own commit path.
+        control = state._prompt_control
+
+        def commit_preference_only() -> None:
+            if prepared_model is None or prepared_model.switch_binding is not None:
+                return
+            if state.prompt_stop_requested or (control and control.cancelled):
+                return
+            apply_preferences()
+            state.remember_thinking_preferences()
 
         if prepared_model is not None and prepared_model.switch_llm is not None:
             target_llm = prepared_model.switch_llm
@@ -5652,10 +5660,10 @@ class BoxACPAgent:
             state.continuation_applied = True
         state.turn_counter += 1
         if policy_reply is not None:
-            control = state._prompt_control
             await run_session_write(
                 state.agent.session_log, record_input_reply, state.agent, prepared_input, policy_reply,
             )
+            commit_preference_only()
             if pending_llm is not None and not (control and control.cancelled):
                 # Local replies never run context preflight. Keep the latest
                 # choice for the next model turn without changing the active route.
@@ -6109,6 +6117,7 @@ class BoxACPAgent:
                         session_id=state.upstream_session_id or session_id, turn_id=turn_id,
                     )
                 async with memory_scope:
+                    commit_preference_only()
                     stop_reason = await self._run_turn(
                         state,
                         session_id,

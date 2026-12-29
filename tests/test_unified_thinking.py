@@ -1797,7 +1797,56 @@ async def test_cancel_during_checkpoint_keeps_committed_preferences(tmp_path, mo
         ]
 
 
-async def test_cancel_during_local_reply_write_does_not_stage_new_choice(tmp_path, monkeypatch):
+@pytest.mark.parametrize("hosted", [True, False])
+async def test_cancel_during_attachment_preserves_thinking_preference(tmp_path, monkeypatch, hosted):
+    async with wire_agent(tmp_path) as (rpc, host, requests, _):
+        model = "large" if hosted else "gpt-5"
+        host._llm._client.raccoon_thinking_models = {model: CAPABILITY if hosted else UNMANAGED}
+        field = "raccoonThinkingLevel" if hosted else "reasoningEffort"
+        key = "raccoon_thinking_level" if hosted else "reasoning_effort"
+        old, new_value = ("off", "level_5") if hosted else ("low", "high")
+        sid = await new(rpc, tmp_path, llmBinding=_builtin_binding(model), **{field: old})
+        state = host._sessions[sid]
+        entered, release = asyncio.Event(), asyncio.Event()
+
+        async def pause(**kwargs):
+            entered.set()
+            await release.wait()
+
+        with monkeypatch.context() as patch:
+            patch.setattr(host, "_run_image_attachment_tool", pause)
+            running = asyncio.create_task(prompt(rpc, sid, turnId="stop", **{field: new_value}))
+            try:
+                await asyncio.wait_for(entered.wait(), 5)
+                await rpc("session/cancel", {"sessionId": sid, "_meta": {
+                    "turnId": "stop", "cancelReason": "user",
+                }}, notify=True)
+                await asyncio.wait_for(state._prompt_control.wait_cancelled(), 2)
+            finally:
+                release.set()
+            assert (await running)["stopReason"] == "cancelled"
+        assert not _stream_bodies(requests)
+        assert getattr(state, key) == state.resume_params.field_meta[key] == old
+        assert (await prompt(rpc, sid, turnId="again"))["_meta"]["ok"]
+        assert (await prompt(rpc, sid, turnId="change", **{field: new_value}))["_meta"]["ok"]
+        assert (await prompt(rpc, sid, turnId="inherit"))["_meta"]["ok"]
+        assert [body[key] for body in _stream_bodies(requests)] == [old, new_value, new_value]
+        assert state.resume_params.field_meta[key] == new_value
+
+
+async def test_preference_only_local_reply_commits_after_write(tmp_path):
+    async with wire_agent(tmp_path) as (rpc, host, requests, _):
+        host._llm._client.raccoon_thinking_models = {"large": CAPABILITY}
+        sid = await new(rpc, tmp_path, llmBinding=_builtin_binding("large"), raccoonThinkingLevel="off")
+        reply = await _local_reply(rpc, host, sid, raccoonThinkingLevel="level_5")
+        assert reply["stopReason"] == "end_turn" and not requests
+        assert host._sessions[sid].resume_params.field_meta["raccoon_thinking_level"] == "level_5"
+        assert (await prompt(rpc, sid, turnId="again"))["_meta"]["ok"]
+        assert _stream_body(requests)["raccoon_thinking_level"] == "level_5"
+
+
+@pytest.mark.parametrize("switch", [False, True])
+async def test_cancel_during_local_reply_write_does_not_stage_new_choice(tmp_path, monkeypatch, switch):
     import box_agent.acp as acp
 
     async with wire_agent(tmp_path) as (rpc, host, requests, _):
@@ -1814,7 +1863,8 @@ async def test_cancel_during_local_reply_write_does_not_stage_new_choice(tmp_pat
             return result
 
         monkeypatch.setattr(acp, "run_session_write", stop_after_write)
-        reply = await _local_reply(rpc, host, sid, llmBinding=small, raccoonThinkingLevel="level_5")
+        meta = {"llmBinding": small} if switch else {}
+        reply = await _local_reply(rpc, host, sid, raccoonThinkingLevel="level_5", **meta)
         assert reply["stopReason"] == "cancelled" and state.pending_model is None
         assert not requests
         assert (await prompt(rpc, sid, turnId="again"))["_meta"]["ok"]
