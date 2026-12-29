@@ -327,3 +327,19 @@ def test_multibyte_body_and_status_obey_actual_reference_budget(tmp_path):
     assert page.success and page.raw_output["skill_reference"]["next_offset"] > 0
     added = "".join(block["text"] for block in projection.messages[0].content[1:])
     assert reference_cost(added) + reference_cost(page.model_context) <= 2000
+
+
+def test_shrink_page_prices_the_actual_first_line_before_reporting_exhaustion():
+    from box_agent.skill_context import reference_cost, read_reference
+
+    runtime = skill_runtime.SkillRuntime(None)
+    runtime.register_reference("abcdefghij", "x\nxx\n")
+    context = SkillReferenceContext(runtime)
+    context.prepare_request([], budget_chars=460)
+    result = context.read("abcdefghij", budget_chars=460)
+    assert result.success and reference_cost(result.model_context) == 459
+    metadata, body = read_reference(result.model_context)
+    assert body == "x\n" and metadata["next_offset"] == 1 and not metadata["complete"]
+    assert context._remaining == 1
+    too_small = context.read("abcdefghij", budget_chars=458)
+    assert not too_small.success and too_small.raw_output["code"] == "SKILL_CONTEXT_BUDGET"

@@ -1273,9 +1273,17 @@ async def _fit_compacted_history(
     earlier_users, earlier_entries, protected = archive()
     max_skill_bodies: int | None = None
     try:
-        can_limit_skills = projector is not None and "max_skill_bodies" in inspect.signature(projector).parameters
+        parameters = inspect.signature(projector).parameters if projector is not None else {}
     except (TypeError, ValueError):
-        can_limit_skills = False
+        parameters = {}
+    can_limit_skills = "max_skill_bodies" in parameters
+
+    def skill_budget(messages: list[Message]) -> int:
+        # The target already reserves headroom. Count the rebuilt history, not
+        # the provider usage of an earlier response from before compaction.
+        ratio = calibration.ratio(llm) if calibration is not None else 1.0
+        used = _fallback_context_estimate(messages, budget_tools, llm=llm)
+        return max(0, math.floor(target / ratio) - used)
 
     async def rebuild() -> tuple[list[Message], int]:
         record = _summary_with_users(summary, earlier_users, earlier_entries, protected, log_hint)
@@ -1285,6 +1293,8 @@ async def _fit_compacted_history(
             history.append(state)
         if projector is not None:
             kwargs = {"max_skill_bodies": max_skill_bodies} if can_limit_skills else {}
+            if "skill_budget" in parameters:
+                kwargs["skill_budget"] = skill_budget
             projected = projector(history, **kwargs)
             history = await projected if inspect.isawaitable(projected) else projected
         return history, _calibrated_context_estimate(history, budget_tools, llm=llm, calibration=calibration)
@@ -1292,6 +1302,15 @@ async def _fit_compacted_history(
     history, tokens = await rebuild()
     if tokens <= target:
         return history, tokens, None, cut
+
+    if can_limit_skills:
+        body_count = sum(bool(entry.get("has_body", entry.get("spans")))
+                         for message in history for entry in message.skill_compaction_ranges or ())
+        for max_skill_bodies in range(body_count - 1, -1, -1):
+            degradation["droppedSkillBodies"] += 1
+            history, tokens = await rebuild()
+            if tokens <= target:
+                break
 
     for group in tool_message_groups(original, cut):
         if tokens <= target:
@@ -1303,15 +1322,6 @@ async def _fit_compacted_history(
         earlier_users, earlier_entries, protected = archive()
         degradation["droppedRounds"] += int(original[group.start].is_model_response)
         history, tokens = await rebuild()
-
-    if tokens > target and can_limit_skills:
-        body_count = sum(bool(entry.get("has_body", entry.get("spans")))
-                         for message in history for entry in message.skill_compaction_ranges or ())
-        for max_skill_bodies in range(body_count - 1, -1, -1):
-            degradation["droppedSkillBodies"] += 1
-            history, tokens = await rebuild()
-            if tokens <= target:
-                break
 
     while tokens > target and earlier_entries:
         earlier_entries = earlier_entries[1:]

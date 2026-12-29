@@ -1238,7 +1238,7 @@ async def _run_agent_loop_impl(
         if initial_context_transition is not None:
             summary_projector = getattr(context_engine, "preview_summary", summary_projector)
 
-        async def project_compacted_history(history, *, max_skill_bodies=None):
+        async def project_compacted_history(history, *, max_skill_bodies=None, skill_budget=None):
             if stable_tool_context and not named_tool_context:
                 history = tool_exposure_manager.restore_compacted_descriptions(history)
             if not named_tool_context or not prepared_tools.routed_definitions:
@@ -1254,7 +1254,9 @@ async def _run_agent_loop_impl(
                 kwargs["token_limit"] = history_token_limit
             if "max_skill_bodies" in parameters:
                 kwargs["max_skill_bodies"] = max_skill_bodies
-            if "defer_skill_budget" in parameters:
+            if "skill_budget" in parameters:
+                kwargs["skill_budget"] = skill_budget
+            elif "defer_skill_budget" in parameters:
                 kwargs["defer_skill_budget"] = True
             projected = project(messages, history, **kwargs)
             return await projected if inspect.isawaitable(projected) else projected
