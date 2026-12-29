@@ -193,6 +193,7 @@ def _apply_legacy_thinking_params(
     *,
     model: str | None,
     thinking_enabled: bool,
+    api_base: str = "",
     reasoning_effort_when_disabled: str | None = None,
 ) -> None:
     """Map the session deep-think flag to the provider request dialect."""
@@ -224,9 +225,9 @@ def _apply_legacy_thinking_params(
             params["reasoning_effort"] = reasoning_effort_when_disabled or default_effort
         return
     if "deepseek" in normalized_model or "doubao" in normalized_model:
-        params["extra_body"] = _litellm_extra_body(
-            {"thinking": {"type": "enabled" if thinking_enabled else "disabled"}}
-        )
+        # The SDK flattens one layer. The SH proxy expects top-level thinking.
+        payload = {"thinking": {"type": "enabled" if thinking_enabled else "disabled"}}
+        params["extra_body"] = payload if is_private_service_url(api_base) else _litellm_extra_body(payload)
         if thinking_enabled and deep_think_effort == "max":
             params["reasoning_effort"] = "max"
         return
@@ -249,6 +250,7 @@ def _apply_legacy_thinking_params(
 
 def _apply_thinking_params(
     params: dict[str, Any], *, model: str | None, thinking_enabled: bool,
+    api_base: str = "",
     reasoning_effort_when_disabled: str | None = None,
     reasoning_effort: str | None = None,
 ) -> None:
@@ -257,7 +259,7 @@ def _apply_thinking_params(
 
     effort = parse_reasoning_effort(reasoning_effort)
     _apply_legacy_thinking_params(
-        params, model=model, thinking_enabled=thinking_enabled and effort != "fast",
+        params, model=model, api_base=api_base, thinking_enabled=thinking_enabled and effort != "fast",
         reasoning_effort_when_disabled=reasoning_effort_when_disabled,
     )
     if effort == "low" and thinking_enabled:
@@ -822,7 +824,7 @@ class OpenAIClient(LLMClientBase):
             pass
         else:
             _apply_thinking_params(
-                params, model=self.model,
+                params, model=self.model, api_base=self.api_base,
                 # Explicitly unmanaged models retain native policy even with a
                 # saved unified preference. Unknown auto/child routes must not
                 # turn that preference into native thinking.

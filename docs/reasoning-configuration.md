@@ -153,8 +153,12 @@ only for these documented model families:
 | DeepSeek V4 Pro, V4 Flash, V4.1 Flash, `deepseek-flash` | [DeepSeek thinking mode](https://api-docs.deepseek.com/guides/thinking_mode/) |
 | SenseNova 6.8 Flash Lite | [SenseNova API documentation](https://platform.sensenova.cn/docs) |
 
-DeepSeek retains its existing gateway `extra_body.thinking` control and adds the
-top-level effort only when thinking is enabled. Disabling thinking retains each
+For native DeepSeek and Doubao requests, the configured private Office proxy
+receives top-level `thinking` with `type` set to `enabled` or `disabled`.
+Other endpoints retain the LiteLLM `extra_body.thinking` format. The ACP
+`_meta.deepThink` input is unchanged.
+
+DeepSeek adds the top-level effort only when thinking is enabled. Disabling thinking retains each
 model's existing behavior. In particular, Kimi K3 and GLM-5.3 still use `low`,
 and GPT-6 Sol/Luna requests with function tools still force `none` on both paths.
 

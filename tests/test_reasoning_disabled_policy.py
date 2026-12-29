@@ -173,6 +173,34 @@ async def test_model_effort_is_compatible_with_enabled_and_disabled_thinking(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("enabled", [False, True])
+@pytest.mark.parametrize("model", ["sn-deepseek-v4-1-flash-1214", "doubao-seed"])
+@pytest.mark.parametrize("trusted", [True, False])
+async def test_private_proxy_thinking_wire_body(monkeypatch, stream, enabled, model, trusted):
+    monkeypatch.setenv("RACCOON_PRIVATE_DEPLOYMENT", "true")
+    monkeypatch.setenv("RACCOON_PRIVATE_OFFICE_URL",
+                       "https://inference.example/v1" if trusted else "https://other.example/v1")
+    async with wire_client(model=model) as (client, requests):
+        messages = [Message(role="user", content="hello")]
+        if stream:
+            async for _ in client.generate_stream(messages, thinking_enabled=enabled):
+                pass
+        else:
+            await client.generate(messages, thinking_enabled=enabled)
+
+        payload, = requests
+        switch = {"type": "enabled" if enabled else "disabled"}
+        if trusted:
+            assert payload["thinking"] == switch
+            assert "extra_body" not in payload
+        else:
+            assert payload["extra_body"] == {"thinking": switch}
+            assert "thinking" not in payload
+        assert payload.get("reasoning_effort") == ("max" if enabled and "deepseek" in model else None)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [False, True])
 async def test_deterministic_422_is_not_retried_even_with_transient_words(stream):
     async with wire_client(policy="low", reject=True) as (client, requests):
         with pytest.raises(UnprocessableEntityError):

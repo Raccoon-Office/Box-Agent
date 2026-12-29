@@ -83,6 +83,26 @@ test ! -e "$venv" &&
 
 **接入验收**。新建连接，要求调用一次 `execute_code` 执行 `print(6 * 7)`，核对同一工具调用的 `status=completed` 和输出 `42`。若出现 `RUNTIME_NOT_READY`，检查启动进程的环境、专用解释器和宿主返回的状态。`pwd` 成功或对话正常结束都无法证明这次 Python 调用成功。
 
+## SH 私有化代理的思考开关
+
+前端创建会话时继续在 `session/new` 的 `params._meta` 中传布尔值 `deepThink`。
+Backend 原样转发 ACP 请求，无需在 ACP 中增加 `thinking` 或 `extra_body`。
+例如，关闭思考时发送
+
+```json
+{"jsonrpc":"2.0","id":2,"method":"session/new","params":{"cwd":"/workspace/default","mcpServers":[],"_meta":{"deepThink":false}}}
+```
+
+当请求使用 DeepSeek 或 Doubao 原生开关，且未指定其他思考策略时，Box-Agent 按下表向可信私有化代理发送模型请求。流式与非流式请求相同。
+
+| ACP `params._meta.deepThink` | 模型 HTTP 请求体顶层字段示例 |
+| --- | --- |
+| `false` | `{"thinking":{"type":"disabled"}}` |
+| `true` | `{"thinking":{"type":"enabled"}}` |
+
+私有化部署需设置 `RACCOON_PRIVATE_DEPLOYMENT=true`，模型地址需匹配 `RACCOON_PRIVATE_OFFICE_URL` 的可信服务范围。
+其他使用该原生开关的地址保留 `extra_body.thinking` 格式。推理强度与托管模型策略见[思考配置](../reasoning-configuration.md)。
+
 ## Skill 自进化开关
 
 支持此扩展的 Box-Agent 在 `initialize` 响应的 `_meta.selfEvolve` 中返回协议版本与当前配置的默认值。宿主可据此初始化两个独立开关。旧运行时或插件配置无效时可能缺少该字段，宿主可隐藏开关并继续正常对话。
