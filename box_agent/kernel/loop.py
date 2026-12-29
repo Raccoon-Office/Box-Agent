@@ -681,6 +681,11 @@ async def _run_agent_loop_impl(
         context_resource_dedup_enabled: Disable the first-batch resource-history
             optimization without changing visible tool execution.
     """
+    # All pending choices commit at dispatch. Only a smaller budget needs
+    # a preview and compaction on the previous route.
+    first_request = initial_context_transition
+    if first_request is not None and first_request.token_limit >= first_request.previous_token_limit:
+        initial_context_transition = None
     llm = _services.llm
     request_output_override = accepts_request_output_tokens(llm)
     summary_llm = _services.summary_llm
@@ -2189,13 +2194,13 @@ async def _run_agent_loop_impl(
                 return
             if callable(on_request_committed):
                 await run_session_write(session_log, on_request_committed)
-            if initial_context_transition is not None:
+            if first_request is not None:
                 # A stop can arrive while the session write above is draining.
                 if cancelled():
                     yield await cancellation_done_event()
                     return
-                initial_context_transition.commit()
-                initial_context_transition = None
+                first_request.commit()
+                first_request = initial_context_transition = None
                 result_storage.set_context_token_limit(token_limit)
 
             llm_debug_sink_token = (

@@ -1961,8 +1961,22 @@ async def test_attachment_uses_target_profile_before_switch_commit(
         assert _stream_body(requests)["model"] == target["model"]
 
 
+def _mock_hosted_profiles(monkeypatch):
+    def profile(binding, *, fallback_client, allow_revision_recovery=True):
+        client = fallback_client.for_model(binding["model"], max_output_tokens=binding["maxTokens"])
+        url = f"https://{binding['model']}.xiaohuanxiong.com/v1"
+        client.api_base = client._client.api_base = url
+        client._client.client = client._client.client.with_options(base_url=url)
+        return client
+
+    monkeypatch.setattr("box_agent.acp.client_for_model_profile", profile)
+
+
 @pytest.mark.parametrize("hosted,window", [(True, None), (False, None), (True, 48000), (True, 96000)])
-async def test_cancel_during_attachment_preserves_model_and_preference(tmp_path, monkeypatch, hosted, window):
+@pytest.mark.parametrize("stage", ["attachment", "kernel"])
+async def test_cancel_during_preparation_preserves_model_and_preference(tmp_path, monkeypatch, hosted, window, stage):
+    if stage == "kernel":
+        _mock_hosted_profiles(monkeypatch)
     async with wire_agent(tmp_path) as (rpc, host, requests, _):
         model = "large" if hosted else "gpt-5"
         host._llm._client.raccoon_thinking_models = {
@@ -1972,21 +1986,29 @@ async def test_cancel_during_attachment_preserves_model_and_preference(tmp_path,
         key = "raccoon_thinking_level" if hosted else "reasoning_effort"
         old, new_value = ("off", "level_5") if hosted else ("low", "high")
         active = _builtin_binding(model, 48000, maxTokens=4000)
+        if stage == "kernel":
+            active = _profile_binding(model, "old", window=48000, maxTokens=4000)
         sid = await new(rpc, tmp_path, llmBinding=active, idleSessionResume=True, **{field: old})
         change = {field: new_value}
         if window:
-            change["llmBinding"] = _builtin_binding("other", window, maxTokens=4000)
+            change["llmBinding"] = (
+                _profile_binding("other", "new", profile_id="target", window=window, maxTokens=4000)
+                if stage == "kernel" else _builtin_binding("other", window, maxTokens=4000)
+            )
         state = host._sessions[sid]
         original_limit = state.agent.token_limit
         resume_binding = state.resume_params.field_meta["llm_binding"].copy()
         entered, release = asyncio.Event(), asyncio.Event()
 
-        async def pause(**kwargs):
+        async def pause(*args, **kwargs):
             entered.set()
             await release.wait()
 
         with monkeypatch.context() as patch:
-            patch.setattr(host, "_run_image_attachment_tool", pause)
+            if stage == "kernel":
+                patch.setattr(DefaultContextEngine, "aprepare_request", pause)
+            else:
+                patch.setattr(host, "_run_image_attachment_tool", pause)
             running = asyncio.create_task(prompt(rpc, sid, turnId="stop", **change))
             try:
                 await asyncio.wait_for(entered.wait(), 5)
@@ -2010,6 +2032,10 @@ async def test_cancel_during_attachment_preserves_model_and_preference(tmp_path,
         assert [(body["model"], body[key]) for body in _stream_bodies(requests)] == [
             (model, old), (target, new_value), (target, new_value),
         ]
+        if stage == "kernel":
+            assert [r.url.host for r in requests if json.loads(r.content).get("stream")] == [
+                f"{name}.xiaohuanxiong.com" for name in (model, target, target)
+            ]
         assert state.resume_params.field_meta[key] == new_value
 
 
@@ -2548,14 +2574,7 @@ async def test_cancel_during_wake_target_lookup_preserves_snapshot(cancelled_pro
     ("current_prompt", False),
 ])
 async def test_cancel_during_preflight_keeps_only_previously_accepted_choice(tmp_path, monkeypatch, source, retire):
-    def profile(binding, *, fallback_client, allow_revision_recovery=True):
-        client = fallback_client.for_model(binding["model"], max_output_tokens=binding["maxTokens"])
-        url = f"https://{binding['model']}.xiaohuanxiong.com/v1"
-        client.api_base = client._client.api_base = url
-        client._client.client = client._client.client.with_options(base_url=url)
-        return client
-
-    monkeypatch.setattr("box_agent.acp.client_for_model_profile", profile)
+    _mock_hosted_profiles(monkeypatch)
     async with wire_agent(tmp_path) as (rpc, host, requests, _):
         host._llm._client.raccoon_thinking_models = dict.fromkeys(("large", "small"), CAPABILITY)
         old = _profile_binding("large", "old", maxTokens=4000)

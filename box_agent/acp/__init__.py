@@ -5785,15 +5785,21 @@ class BoxACPAgent:
                 call_kind="context_summary",
             )
         initial_context_transition = None
-        pending_summary_llm = None
-        if target_llm is not None:
-            target_llm.set_request_context(
+        turn_llm = target_llm
+        if prepared_model is not None and turn_llm is None:
+            # A preference-only turn also needs an isolated view until dispatch.
+            turn_llm = SessionBoundLLM(requested_llm, reasoning_effort=effort,
+                                       raccoon_thinking_level=level, explicit_hosted=explicit_hosted)
+            turn_llm.context_window = state.session_llm.context_window
+            turn_llm.max_output_tokens = state.session_llm.max_output_tokens
+            turn_llm.set_auto_model_candidates(state.session_llm.auto_model_candidates)
+        if turn_llm is not None:
+            turn_llm.set_request_context(
                 session_id=billing_session_id, turn_id=turn_id, title=state.upstream_title,
                 client_info=self._client_info,
             )
         if pending_llm is not None:
-            pending_summary_llm = target_summary
-            pending_summary_llm.set_request_context(
+            target_summary.set_request_context(
                 session_id=billing_session_id, turn_id=turn_id, title=state.upstream_title,
             )
 
@@ -5815,6 +5821,14 @@ class BoxACPAgent:
                 commit=apply_model_binding,
                 thinking_enabled=target_thinking,
                 on_rejected=reject_model_switch,
+            )
+        elif prepared_model is not None:
+            initial_context_transition = InitialContextTransition(
+                token_limit=prepared_model.token_limit if target_llm is not None else state.agent.token_limit,
+                previous_token_limit=state.agent.token_limit,
+                summary_llm=summary_for_turn,
+                commit=commit_prepared_model,
+                thinking_enabled=target_thinking,
             )
         if state.memory_extractor is not None and hasattr(state.memory_extractor, "set_turn_id"):
             state.memory_extractor.set_turn_id(turn_id)
@@ -6160,7 +6174,6 @@ class BoxACPAgent:
                         session_id=state.upstream_session_id or session_id, turn_id=turn_id,
                     )
                 async with memory_scope:
-                    commit_prepared_model()
                     stop_reason = await self._run_turn(
                         state,
                         session_id,
@@ -6175,8 +6188,8 @@ class BoxACPAgent:
                         explicitly_selected_skill_names=explicitly_selected_skill_names,
                         ui_language=ui_language,
                         clear_prompt_grants=False,
-                        pending_llm=pending_llm,
-                        pending_summary_llm=pending_summary_llm,
+                        pending_llm=turn_llm,
+                        pending_summary_llm=target_summary,
                         initial_context_transition=initial_context_transition,
                         max_tool_calls=0 if cloud_handoff else None,
                         completion_checks_enabled=not cloud_handoff,
