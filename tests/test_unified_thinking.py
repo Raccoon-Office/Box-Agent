@@ -2264,7 +2264,9 @@ async def test_rotated_pending_profile_preflights_before_commit(tmp_path, monkey
             assert reply["_meta"]["ok"] and state.llm_binding == target
             assert state.agent.token_limit == expected_limit
             assert state.session_llm.context_window == min(48000, window)
-            assert _stream_body(requests)["model"] == "large"
+            # Preflight may stream a summary on the previous route before the main request.
+            main_requests = [r for r in requests if r.headers.get("X-RACCOON-Call-Kind") != "context_summary"]
+            assert _stream_body(main_requests)["model"] == "large"
             expected_model = "large"
         requests.clear()
         assert (await prompt(rpc, sid, turnId="again"))["_meta"]["ok"]
