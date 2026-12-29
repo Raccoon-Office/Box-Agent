@@ -573,13 +573,17 @@ async def test_cloud_auto_resume_level_applies_to_first_routed_prompt(tmp_path):
 
 
 @pytest.mark.parametrize("with_catalog", [False, True])
-async def test_cloud_auto_rejected_candidate_preserves_resume_choice_on_retry(tmp_path, monkeypatch, with_catalog):
+@pytest.mark.parametrize("reject_default", [False, True])
+async def test_cloud_auto_rejected_candidate_preserves_resume_choice_on_retry(
+    tmp_path, monkeypatch, with_catalog, reject_default,
+):
     async with wire_agent(tmp_path) as (rpc, host, requests, _):
         if with_catalog:
             host._llm._client.raccoon_thinking_models = dict.fromkeys(("manual", "fast", "advanced"), CAPABILITY)
         active = _builtin_binding("manual")
         fast = _cloud_auto_binding("fast", window=180000)
-        advanced = _cloud_auto_binding("advanced", window=180000)
+        advanced = _cloud_auto_binding("advanced", window=480000 if reject_default else 180000)
+        rejected, retry = (fast, advanced) if reject_default else (advanced, fast)
         sid = await new(rpc, tmp_path, llmBinding=active, raccoonThinkingLevel="level_3")
         await _restore(rpc, tmp_path, sid, llmBinding=fast, raccoonThinkingLevel="off")
         state = host._sessions[sid]
@@ -587,17 +591,38 @@ async def test_cloud_auto_rejected_candidate_preserves_resume_choice_on_retry(tm
 
         with monkeypatch.context() as patch:
             patch.setattr(DefaultContextEngine, "apreview_request", _blocked_preflight)
-            failed = await prompt(rpc, sid, turnId="switch", llmBinding=advanced)
+            failed = await prompt(rpc, sid, turnId="switch", llmBinding=rejected)
         assert failed["_meta"]["errorCode"] == "MODEL_SWITCH_CONTEXT_PREPARATION_FAILED"
         assert not _stream_bodies(requests)
         assert state.llm_binding == active and state.raccoon_thinking_level == "level_3"
-        assert state.pending_llm_binding == fast
+        assert state.pending_llm_binding == (None if reject_default else fast)
 
         # Cloud retries with just the routed binding, without repeating the level.
-        assert (await prompt(rpc, sid, turnId="retry", llmBinding=fast))["_meta"]["ok"]
+        assert (await prompt(rpc, sid, turnId="retry", llmBinding=retry))["_meta"]["ok"]
         body = _stream_body(requests)
-        assert (body["model"], body.get("raccoon_thinking_level")) == ("fast", "off")
+        assert (body["model"], body.get("raccoon_thinking_level")) == (retry["model"], "off")
         assert state.pending_model is None
+
+
+@pytest.mark.parametrize("same_pool", [True, False])
+async def test_cloud_auto_rejected_default_requires_explicit_same_pool_retry(tmp_path, monkeypatch, same_pool):
+    async with wire_agent(tmp_path) as (rpc, host, requests, _):
+        host._llm._client.raccoon_thinking_models = dict.fromkeys(("fast", "advanced"), CAPABILITY)
+        active = _cloud_auto_binding("advanced")
+        fast = _cloud_auto_binding("fast", window=180000)
+        sid = await new(rpc, tmp_path, llmBinding=active, raccoonThinkingLevel="level_3")
+        await _restore(rpc, tmp_path, sid, llmBinding=fast, raccoonThinkingLevel="off")
+        with monkeypatch.context() as patch:
+            patch.setattr(DefaultContextEngine, "apreview_request", _blocked_preflight)
+            failed = await prompt(rpc, sid, turnId="reject", llmBinding=fast)
+        assert failed["_meta"]["errorCode"] == "MODEL_SWITCH_CONTEXT_PREPARATION_FAILED"
+
+        assert (await prompt(rpc, sid, turnId="implicit"))["_meta"]["ok"]
+        retry = active if same_pool else _cloud_auto_binding("advanced", ("advanced", "other"))
+        assert (await prompt(rpc, sid, turnId="explicit", llmBinding=retry))["_meta"]["ok"]
+        assert [(b["model"], b.get("raccoon_thinking_level")) for b in _stream_bodies(requests)] == [
+            ("advanced", "level_3"), ("advanced", "off" if same_pool else "level_3"),
+        ]
 
 
 @pytest.mark.parametrize("target", [

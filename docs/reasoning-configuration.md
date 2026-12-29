@@ -80,7 +80,10 @@ including for delegation and batch file synthesis in that turn.
   or routing options preserves its level. Selecting a different model without
   specifying a level uses the committed preference. If the replacement fails
   preflight, the original pending choice remains available for the next prompt.
-  Rejecting the pending target itself clears that choice.
+  Rejecting the pending target itself clears its binding. Cloud prompts that
+  explicitly retry the same automatic pool on the same gateway can still use
+  the level accepted at resume. Omitting the binding uses the committed model
+  and preference.
 - Explicitly reselecting the active binding, including the implicit default with
   its original limits, keeps the active preference unless overridden. A rejected
   switch keeps the previous model and preference.

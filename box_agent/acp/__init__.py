@@ -1369,6 +1369,8 @@ class SessionState(AgentSession):
     session_mode: str | None = None
     llm_binding: dict[str, Any] | None = None
     pending_model: _PendingModel | None = None
+    # Only an explicit same-pool retry may reuse this preference, never the rejected binding.
+    auto_retry_preference: _PendingModel | None = None
     hosted_level_target: tuple[LLMProvider, str, str] | None = None
     inject_queue: InjectionManager = field(default_factory=InjectionManager)
     wrap_up_requested: bool = False
@@ -4545,7 +4547,8 @@ class BoxACPAgent:
             # Re-selecting the active model supersedes a deferred restore,
             # including its saved wake binding, even with identical budgets.
             rebind = binding is not None and (binding != current or pending is not None)
-            if not rebind and "reasoning_effort" not in meta and "raccoon_thinking_level" not in meta:
+            retry = state.auto_retry_preference if state is not None and binding is not None else None
+            if not rebind and not retry and "reasoning_effort" not in meta and "raccoon_thinking_level" not in meta:
                 return None
             if state is not None:
                 if state.turn_active:
@@ -5543,11 +5546,15 @@ class BoxACPAgent:
                     and prepared_model.switch_llm.max_output_tokens == state.session_llm.max_output_tokens
                 ):
                     pending = None
+            preferences = pending or state
+            retry = state.auto_retry_preference
+            if retry and _same_cloud_auto_choice(retry, prepared_model.binding, requested_target):
+                preferences = retry
             effort, level, next_hosted_target, target_thinking = _prompt_preferences(
-                pending or state, prompt_meta, requested_target, state.utility_session,
+                preferences, prompt_meta, requested_target, state.utility_session,
             )
             if level is not None and next_hosted_target != requested_target and _same_cloud_auto_choice(
-                pending or state, requested_llm_binding, requested_target,
+                preferences, prepared_model.binding, requested_target,
             ):
                 next_hosted_target = requested_target
             explicit_hosted = (
@@ -5556,6 +5563,7 @@ class BoxACPAgent:
 
             def apply_preferences() -> None:
                 state.session_llm.bind_preferences(requested_llm, effort, level, explicit_hosted=explicit_hosted)
+                state.auto_retry_preference = None
                 state.hosted_level_target = next_hosted_target
                 state.agent.thinking_enabled = state.thinking_enabled = target_thinking
                 state.reasoning_effort = effort
@@ -5691,6 +5699,7 @@ class BoxACPAgent:
             if pending_llm is not None and not (control and control.cancelled):
                 # Local replies never run context preflight. Keep the latest
                 # choice for the next model turn without changing the active route.
+                state.auto_retry_preference = None
                 state.pending_model = _PendingModel(
                     requested_llm_binding, effort, level, target_thinking, next_hosted_target,
                     route_fingerprint=_model_route_fingerprint(requested_llm),
@@ -5794,6 +5803,8 @@ class BoxACPAgent:
                     and state.pending_model is pending
                     and pending.matches_model(requested_llm_binding)
                 ):
+                    if _same_cloud_auto_choice(pending, requested_llm_binding, requested_target):
+                        state.auto_retry_preference = pending
                     state.pending_model = None
 
             # Keep the accepted choice available to cancellation snapshots until preflight decides.
