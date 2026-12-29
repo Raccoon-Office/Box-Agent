@@ -1165,6 +1165,13 @@ class _PendingModel:
     hosted_level_target: tuple[LLMProvider, str, str] | None
     route_fingerprint: str | None
 
+    def matches_model(self, binding: dict[str, Any] | None) -> bool:
+        # A refreshed revision can still select the same model. Route validation
+        # and explicit hosted-level forwarding check the actual endpoint separately.
+        return binding is not None and all(
+            binding.get(key) == self.llm_binding.get(key) for key in ("source", "profileId", "model")
+        )
+
 
 # Only an ordinary prompt can authorize replacing an unavailable route on wake.
 _WakePrompt = tuple[dict[str, Any], Callable[["SessionState"], None]]
@@ -3213,7 +3220,8 @@ class BoxACPAgent:
         pending_model = None
         if wake_target:
             reasoning_effort, raccoon_thinking_level, hosted_level_target, deep_think = _prompt_preferences(
-                pending or sleeping, wake_meta, bound_target, utility,
+                pending if pending and pending.matches_model(llm_binding) else sleeping,
+                wake_meta, bound_target, utility,
             )
         # Ordinary cold restores bind directly. An interrupted pending switch
         # still needs preflight against the previously committed route.
@@ -5463,21 +5471,21 @@ class BoxACPAgent:
             requested_llm_binding = prepared_model.switch_binding
             requested_llm = prepared_model.client
             requested_target = prepared_model.hosted_target
-            preferences = state.pending_model or state
-            if state.pending_model and requested_llm_binding:
+            pending = state.pending_model
+            if pending and not pending.matches_model(requested_llm_binding):
+                pending = None
+            if pending is not None:
                 active = state.llm_binding or {"source": "builtin", "model": state.session_llm.base_client.model}
-                selected = _binding_model_key(requested_llm_binding)
-                # For the same model, compare effective limits even when the host omitted maxTokens.
-                same_budget = (
-                    prepared_model.context_window == state.session_llm.context_window
+                # Budget and routing edits keep the pending choice, unless the host
+                # reselects the active model with its original effective limits.
+                if (
+                    _binding_model_key(requested_llm_binding) == _binding_model_key(active)
+                    and prepared_model.context_window == state.session_llm.context_window
                     and prepared_model.max_output_tokens == state.session_llm.max_output_tokens
-                )
-                if selected == _binding_model_key(active) and (
-                    same_budget or selected != _binding_model_key(state.pending_model.llm_binding)
                 ):
-                    preferences = state
+                    pending = None
             effort, level, next_hosted_target, target_thinking = _prompt_preferences(
-                preferences, prompt_meta, requested_target, state.utility_session,
+                pending or state, prompt_meta, requested_target, state.utility_session,
             )
             explicit_hosted = (
                 level is not None and requested_target is not None and next_hosted_target == requested_target
@@ -5717,7 +5725,8 @@ class BoxACPAgent:
                 state.summary_llm = pending_summary_llm
 
             def reject_model_switch() -> None:
-                state.pending_model = None
+                if pending is not None and state.pending_model is pending:
+                    state.pending_model = None
 
             # Keep the accepted choice available to cancellation snapshots until preflight decides.
             initial_context_transition = InitialContextTransition(

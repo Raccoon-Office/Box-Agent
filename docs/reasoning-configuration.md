@@ -75,9 +75,13 @@ including for delegation and batch file synthesis in that turn.
   including automatic continuation after a late device result. History edits leave
   it pending. A new immediate selection supersedes it, including on a local reply.
 - A prompt omitting the binding uses the pending target. Updating its budget
-  preserves its level. Explicitly reselecting the active binding, including the
-  implicit default with its original limits, keeps the active preference unless
-  overridden. A rejected switch keeps the previous model and preference.
+  or routing options preserves its level. Selecting a different model without
+  specifying a level uses the committed preference. If the replacement fails
+  preflight, the original pending choice remains available for the next prompt.
+  Rejecting the pending target itself clears that choice.
+- Explicitly reselecting the active binding, including the implicit default with
+  its original limits, keeps the active preference unless overridden. A rejected
+  switch keeps the previous model and preference.
 - Cancelling preflight preserves previously accepted choices across runtime
   replacement. A choice first supplied on the cancelled prompt is discarded.
   If the previous profile's safe input budget has decreased, treat that route

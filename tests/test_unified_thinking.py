@@ -666,6 +666,43 @@ async def test_preference_only_prompt_preserves_idle_resume_owner(tmp_path, host
         assert main["model"] == model and main[key] == value
 
 
+@pytest.mark.parametrize("window", [300000, 64000])
+async def test_replacement_uses_committed_thinking_instead_of_pending_level(tmp_path, window):
+    async with wire_agent(tmp_path) as (rpc, host, requests, _):
+        host._llm._client.raccoon_thinking_models = dict.fromkeys(("large", "small", "other"), CAPABILITY)
+        old, small = _window_bindings()
+        sid = await new(rpc, tmp_path, llmBinding=old, raccoonThinkingLevel="off")
+        await _restore(rpc, tmp_path, sid, llmBinding=small, raccoonThinkingLevel="level_5")
+        state = host._sessions[sid]
+        assert state.pending_llm_binding == small and state.raccoon_thinking_level == "off"
+        other = _builtin_binding("other", window, maxTokens=4000)
+        assert (await prompt(rpc, sid, turnId="switch", llmBinding=other))["_meta"]["ok"]
+        assert (await prompt(rpc, sid, turnId="next"))["_meta"]["ok"]
+        assert [(b["model"], b["raccoon_thinking_level"]) for b in _stream_bodies(requests)] == [
+            ("other", "off"), ("other", "off"),
+        ]
+        assert state.llm_binding == other and state.pending_model is None
+
+
+async def test_rejected_replacement_preserves_pending_choice(tmp_path, monkeypatch):
+    async with wire_agent(tmp_path) as (rpc, host, requests, _):
+        host._llm._client.raccoon_thinking_models = dict.fromkeys(("large", "small", "other"), CAPABILITY)
+        old, small = _window_bindings()
+        sid = await new(rpc, tmp_path, llmBinding=old, raccoonThinkingLevel="off")
+        await _local_reply(rpc, host, sid, llmBinding=small, raccoonThinkingLevel="level_5")
+        state = host._sessions[sid]
+        assert state.pending_llm_binding == small
+        with monkeypatch.context() as patch:
+            patch.setattr(DefaultContextEngine, "apreview_request", _blocked_preflight)
+            failed = await prompt(rpc, sid, turnId="switch", llmBinding=_builtin_binding("other", 64000))
+        assert failed["_meta"]["errorCode"] == "MODEL_SWITCH_CONTEXT_PREPARATION_FAILED"
+        assert not _stream_bodies(requests) and state.llm_binding == old and state.raccoon_thinking_level == "off"
+        assert state.pending_llm_binding == small
+        assert (await prompt(rpc, sid, turnId="next"))["_meta"]["ok"]
+        assert [(b["model"], b["raccoon_thinking_level"]) for b in _stream_bodies(requests)] == [("small", "level_5")]
+        assert state.pending_model is None
+
+
 @pytest.mark.parametrize("source,outcome", [
     ("session/resume", "reject"), ("session/load", "reject"), ("local", "reject"),
     ("session/resume", "reselect"), ("session/load", "override"), ("session/load", "cancel"),
@@ -1888,6 +1925,7 @@ async def test_cancelled_wake_validates_route_before_binding(cancelled_profile, 
         updated = {**active, "profileRevision": "updated"}
         assert (await prompt(rpc, sid, turnId="retry", llmBinding=updated))["_meta"]["ok"]
         assert host._sessions[sid].llm_binding == updated
+        assert host._sessions[sid].reasoning_effort is None
         assert [req.url.host for req in requests] == ["confirmed.invalid"]
     assert host._sessions[sid].pending_model is None
 
