@@ -787,7 +787,7 @@ class OpenAIClient(LLMClientBase):
 
     def _request_body_params(
         self, api_messages: list[dict[str, Any]], tools: list[Any] | None, *,
-        max_tokens: int, thinking_enabled: bool, stream: bool,
+        max_tokens: int, thinking_enabled: bool, stream: bool, call_kind: str = "",
     ) -> dict[str, Any]:
         """Build the same body for read-only preflight and actual transport."""
         params: dict[str, Any] = {"messages": api_messages, "max_tokens": max_tokens}
@@ -805,10 +805,16 @@ class OpenAIClient(LLMClientBase):
             getattr(self, "raccoon_thinking_models", {}).get(self.model)
         )
         unmanaged = capability is not None and capability.get("managed") is False
+        # Ordinary delegation inherits the session choice. Utilities use their own switch.
+        task_inference = call_kind in ("", "subagent_step")
+        cloud_model = self.model in getattr(self, "cloud_thinking_models", ())
         if unified is not None:
             if unified:
                 # SDK merges this into the HTTP top level (no nested extra_body).
                 params["extra_body"] = unified
+        elif (task_inference and thinking_enabled and cloud_model and not unmanaged
+              and getattr(self, "raccoon_thinking_level", None) is not None):
+            params["extra_body"] = {"raccoon_thinking_level": self.raccoon_thinking_level}
         elif is_raccoon_gateway(self) and not unmanaged:
             # The gateway filters native thinking fields for ordinary models.
             # Without catalog metadata no valid level is known, so send none
@@ -822,6 +828,7 @@ class OpenAIClient(LLMClientBase):
                 # turn that preference into native thinking.
                 thinking_enabled=thinking_enabled and (
                     unmanaged or getattr(self, "raccoon_thinking_level", None) is None
+                    or (not task_inference and bool(getattr(self, "cloud_thinking_models", ())))
                 ),
                 reasoning_effort_when_disabled=getattr(self, "reasoning_effort_when_disabled", None),
                 reasoning_effort=getattr(self, "reasoning_effort", None),
@@ -931,7 +938,7 @@ class OpenAIClient(LLMClientBase):
         params = self._request_body_params(
             api_messages, tools,
             max_tokens=default_max_tokens if max_output_tokens is None else max_output_tokens,
-            thinking_enabled=thinking_enabled, stream=False,
+            thinking_enabled=thinking_enabled, stream=False, call_kind=call_kind,
         )
 
         async def _once():
@@ -1327,7 +1334,7 @@ class OpenAIClient(LLMClientBase):
         params = self._request_body_params(
             request_params["api_messages"], request_params["tools"],
             max_tokens=default_max_tokens if max_output_tokens is None else max_output_tokens,
-            thinking_enabled=thinking_enabled, stream=True,
+            thinking_enabled=thinking_enabled, stream=True, call_kind=call_kind,
         )
 
         should_buffer_sensenova_tool_markup = bool(

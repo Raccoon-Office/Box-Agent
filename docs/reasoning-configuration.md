@@ -50,7 +50,17 @@ Unsupported models send only `off`. `off` on a model that cannot disable
 thinking becomes `level_1` for that request; the host preserves the saved `off`
 preference. Sparse display levels round upward for presentation only: a saved
 `level_4` still sends `level_4` even when the UI displays the `level_5` label.
-Missing/malformed capabilities disable the new control. Off the Raccoon gateway
+Cloud Desktop validates the level against its own catalog. For a builtin
+Raccoon chat gateway binding in `BOX_AGENT_RUNTIME_LOCATION=cloud` without a
+local catalog, `session/new` or `session/resume` can supply `raccoonThinkingLevel`.
+The main chat request forwards that level for the selected model or its automatic
+candidates. Subsequent prompts only need the routed `llmBinding`. Automatic idle
+recovery preserves the original model scope. This requires a runtime with
+catalog-free cloud support; older runtimes may advertise protocol v1 and still
+reject the level. Without a local catalog, auxiliary requests omit the unified
+level and retain the endpoint's existing policy.
+
+Otherwise missing/malformed capabilities disable the control. Off the Raccoon gateway
 they retain the old native route. On the gateway (an api_base host of
 `xiaohuanxiong.com` or any subdomain, or a hosted profile that attached
 `raccoonThinkingModels`) the request carries no thinking control at all: the
@@ -62,9 +72,10 @@ native profiles off the gateway retain their native behavior.
 
 The new and legacy ACP effort fields are mutually exclusive. Invalid values
 (including null), conflicting fields, or a new field without a hosted capability
-return ACP `-32602 Invalid params` before workspace creation. Utility sessions
-and in-session summaries send `off` instead of inherited unified levels; native utilities retain
-the endpoint's existing disabled policy. Explicit main-request Fast is evaluated
+outside the cloud case above return ACP `-32602 Invalid params` before workspace
+creation. With a catalog, utility sessions and in-session summaries send `off`
+instead of inherited unified levels. Native utilities retain the endpoint's
+existing disabled policy. Explicit main-request Fast is evaluated
 by the provider adapter; `thinking_enabled=False` always means the auxiliary/
 legacy disabled policy, without a session-effort override.
 

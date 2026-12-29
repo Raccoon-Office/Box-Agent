@@ -201,7 +201,7 @@ from box_agent.goal_runtime import (
 from box_agent.mcp_runtime import MCPRuntimeController
 from box_agent.skill_runtime import SkillRuntime
 from box_agent.turn_runtime import sync_skill_cache_fingerprint_context
-from box_agent.client_info import ClientInfo, is_cloud_runtime, scoped_client_info
+from box_agent.client_info import ClientInfo, is_cloud_runtime, is_gateway_chat_url, scoped_client_info
 from box_agent.llm import LLMClient, SessionBoundLLM
 from box_agent.llm.base import closing_llm_stream
 from box_agent.llm.model_routing import normalize_auto_routing, resolve_model_client
@@ -1129,6 +1129,7 @@ class _DormantSession:
     params: NewSessionRequest
     # None keeps device wakes disabled when reopening a replay-only session.
     device_wake_orgs: dict[str, str] | None = None
+    cloud_thinking_models: frozenset[str] = frozenset()
 
 
 @dataclass
@@ -1222,6 +1223,7 @@ class SessionState(AgentSession):
     session_mode: str | None = None
     llm_binding: dict[str, Any] | None = None
     pending_llm_binding: dict[str, Any] | None = None
+    cloud_thinking_models: frozenset[str] = frozenset()
     inject_queue: InjectionManager = field(default_factory=InjectionManager)
     wrap_up_requested: bool = False
     connector_skill_grants: set[str] = field(default_factory=set)
@@ -2290,7 +2292,9 @@ class BoxACPAgent:
                 has_device_receipts = broker is not None and bool(broker.operations)
                 if idle and (not state.host_can_resume or has_device_receipts) and state.resume_params is not None:
                     wake_orgs = broker.idle_wake_orgs() if broker is not None and state.device_auto_wake_enabled else None
-                    self._dormant[handle] = _DormantSession(state.resume_params, wake_orgs)
+                    self._dormant[handle] = _DormantSession(
+                        state.resume_params, wake_orgs, state.cloud_thinking_models,
+                    )
             finally:
                 self._retirements.pop(handle, None)
 
@@ -2568,7 +2572,9 @@ class BoxACPAgent:
                         broker = state.device_delegations
                         wake_orgs = (broker.idle_wake_orgs()
                                      if broker is not None and state.device_auto_wake_enabled else None)
-                        self._dormant[handle] = _DormantSession(state.resume_params, wake_orgs)
+                        self._dormant[handle] = _DormantSession(
+                            state.resume_params, wake_orgs, state.cloud_thinking_models,
+                        )
                 record.retired = True
                 self._failed_cancelled_cleanup.pop(id(state), None)
                 cleanup = asyncio.create_task(finish_resources(), name="acp-cancelled-session-cleanup")
@@ -2706,10 +2712,27 @@ class BoxACPAgent:
                        or (previous.pending_llm_binding if previous is not None else None)
                        or self._default_llm_binding)
         bound_client = self._llm_for_binding(llm_binding)
+        cloud_thinking_models = frozenset()
         if "raccoon_thinking_level" in meta:
             provider = getattr(bound_client, "_client", None)
             capabilities = getattr(provider, "raccoon_thinking_models", {})
-            if normalize_raccoon_thinking(capabilities.get(getattr(bound_client, "model", None))) is None:
+            # Only automatic wake reuses the saved request. Its latest binding
+            # can be a Profile even though the level belongs to a builtin pool.
+            dormant = self._dormant.get(session_id)
+            waking = dormant is not None and params is dormant.params
+            if waking:
+                cloud_thinking_models = dormant.cloud_thinking_models
+            # The cloud host validates the level before new/resume, then selects
+            # the actual task model from the same builtin pool on prompt.
+            if (is_cloud_runtime() and llm_binding and llm_binding["source"] == "builtin"
+                    and bound_client.provider == LLMProvider.OPENAI and not capabilities
+                    and is_gateway_chat_url(f"{bound_client.api_base.rstrip('/')}/chat/completions")):
+                if not waking:
+                    candidates = llm_binding.get("autoRouting", {}).get("models", ())
+                    cloud_thinking_models = frozenset(c["model"] for c in candidates) | {bound_client.model}
+                provider.cloud_thinking_models = cloud_thinking_models
+            elif (not cloud_thinking_models
+                  and normalize_raccoon_thinking(capabilities.get(getattr(bound_client, "model", None))) is None):
                 raise RequestError(-32602, "Invalid params", {
                     "detail": "raccoon_thinking_level requires a hosted catalog capability",
                 })
@@ -2909,11 +2932,14 @@ class BoxACPAgent:
             llm_binding = previous.llm_binding
             # Keep the accepted model, but bind the new session preferences to a
             # fresh client so a changed/reset preference cannot inherit the old one.
+            retained_client = self._llm_for_binding(llm_binding).for_model(
+                previous.session_llm.model,
+                max_output_tokens=previous.session_llm.max_output_tokens,
+            )
+            if cloud_thinking_models and llm_binding and llm_binding["source"] == "builtin":
+                retained_client._client.cloud_thinking_models = cloud_thinking_models
             session_llm = SessionBoundLLM(
-                self._llm_for_binding(previous.llm_binding).for_model(
-                    previous.session_llm.model,
-                    max_output_tokens=previous.session_llm.max_output_tokens,
-                ),
+                retained_client,
                 reasoning_effort=reasoning_effort,
                 raccoon_thinking_level=raccoon_thinking_level,
             )
@@ -3402,6 +3428,7 @@ class BoxACPAgent:
                 session_mode=session_mode,
                 llm_binding=llm_binding,
                 pending_llm_binding=pending_llm_binding,
+                cloud_thinking_models=cloud_thinking_models,
                 permission_engine=perm_engine, grant_store=grant_store,
                 thinking_enabled=deep_think,
                 reasoning_effort=reasoning_effort,
@@ -4986,6 +5013,8 @@ class BoxACPAgent:
             if state.session_llm is None:
                 raise ValueError("session LLM binding is unavailable")
             requested_llm = self._llm_for_binding(requested_llm_binding)
+            if state.cloud_thinking_models and requested_llm_binding["source"] == "builtin":
+                requested_llm._client.cloud_thinking_models = state.cloud_thinking_models
             requested_context_window, requested_max_output_tokens = (
                 self._context_capabilities_for_binding(
                     requested_llm_binding, config=state.config, llm=requested_llm,
@@ -6730,6 +6759,9 @@ class BoxACPAgent:
             max_output_tokens_cap=max_output_tokens_cap,
         )
         bound_state = self._sessions.get(session_id) if session_id else None
+        # Routing can return the session client unchanged. Keep utility defaults local.
+        if bound_state is not None and utility_llm is bound_state.session_llm:
+            utility_llm = utility_llm.for_model(utility_llm.model)
         utility_llm.set_request_context(
             session_id=bound_state.upstream_session_id if bound_state else session_id,
             turn_id=turn_id,
