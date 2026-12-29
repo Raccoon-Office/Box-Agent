@@ -4754,13 +4754,14 @@ class BoxACPAgent:
                     # task is still unwinding.
                     with (
                         bind_tool_cancellation(lambda: control.cancelled, control),
-                        web_search_turn(search_enabled),
                         scheduled_turn(
                             bool(meta.get("scheduleTaskId")), state.inject_queue,
                             skills=_meta_string_list(meta, "selected_skill_names"),
                             has_files=any(block.type == "resource_link" for block in params.prompt),
                             has_connectors=bool(meta.get("selected_connector_ids")),
                         ),
+                        # Append after scheduling. Keep non-web sessions' request layout unchanged.
+                        web_search_turn(search_enabled, state.inject_queue, tools=state.agent.tools),
                     ):
                         try:
                             if state.device_expert_id and wake_turn is None:

@@ -272,3 +272,5 @@ async def test_disabled_search_rejects_stale_call_without_waiting_and_continues(
     log = runtime.host._sessions[session.sessionId].agent.session_log
     results = [event["data"]["result"] for event in log.events_of_type("tool/result")]
     assert len(results) == 1 and not results[0]["success"]
+    assert "WEB_SEARCH_DISABLED" in results[0]["error"]
+    assert "tool_search" not in results[0]["error"]

@@ -2521,7 +2521,10 @@ class MemoryPromptLLM(DoneLLM):
 
 
 @pytest.mark.asyncio
-async def test_acp_appends_only_changed_snapshots_and_preserves_sent_prefixes(tmp_path):
+@pytest.mark.parametrize("with_search", [False, True])
+async def test_acp_appends_only_changed_snapshots_and_preserves_sent_prefixes(tmp_path, with_search):
+    from box_agent.tools.web_tools import FirstPartyWebTool
+
     class SnapshotLLM(DoneLLM):
         def __init__(self):
             super().__init__()
@@ -2538,7 +2541,8 @@ async def test_acp_appends_only_changed_snapshots_and_preserves_sent_prefixes(tm
         tools=ToolsConfig(enable_sub_agent=False),
     )
     llm = SnapshotLLM()
-    host = BoxACPAgent(DummyConn(), config, llm, [], "system")
+    tools = [FirstPartyWebTool("web_search")] if with_search else []
+    host = BoxACPAgent(DummyConn(), config, llm, tools, "system")
     connected = [
         {"id": "qixin", "name": "启信慧眼", "status": "disconnected"},
         {"id": "pkulaw", "name": "北大法宝", "status": "connected"},
@@ -2560,10 +2564,19 @@ async def test_acp_appends_only_changed_snapshots_and_preserves_sent_prefixes(tm
     try:
         for index, (meta, emits) in enumerate(turns):
             before = len(llm.requests)
+            if with_search:
+                meta = {**meta, "webSearchEnable": bool(index % 2)}
             await host.prompt(**acp_params(SimpleNamespace(
                 sessionId=session.sessionId, prompt=[{"text": f"hello {index}"}], field_meta=meta)))
             assert len(llm.requests) == before + 1
             current = llm.requests[-1]
+            if with_search:
+                # Only the final request-only instruction may change between turns.
+                assert current[-1].name == "turn_instruction"
+                expected = "本轮已开启联网搜索" if index % 2 else "本轮未开启联网搜索"
+                assert expected in current[-1].content
+                current = current[:-1]
+                assert all(message.name != "turn_instruction" for message in current)
             assert current[:len(previous)] == previous
             assert next(message for message in reversed(host._sessions[session.sessionId].agent.messages)
                         if message.role == "user" and message.source == "user").content == f"hello {index}"

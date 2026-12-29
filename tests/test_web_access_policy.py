@@ -9,6 +9,7 @@ from box_agent import session_assembly
 from box_agent.agent_session import AgentSession
 from box_agent.config import AgentConfig, Config, LLMConfig, ToolsConfig
 from box_agent.env_context import EnvContext
+from box_agent.injections import InjectionManager
 from box_agent.plugins.builtins import SessionResources
 from box_agent.plugins.repl.tools import ReplTool
 from box_agent.prompt_capabilities import render_web_access_policy
@@ -19,6 +20,9 @@ from box_agent.tools.skill_loader import SkillLoader
 from box_agent.tools.skill_preload import build_auto_loaded_skills_prompt
 from box_agent.tools import mcp_tool_catalog
 from box_agent.tools.mcp_loader import MCPTool
+from box_agent.tools.schedule_policy import scheduled_turn
+from box_agent.tools.web_search_policy import web_search_turn
+from box_agent.tools.web_tools import FirstPartyWebTool
 
 
 WEB_TOOLS = frozenset({
@@ -247,6 +251,33 @@ def session_config(workspace, *, sub_agents=False):
     )
 
 
+async def test_search_guidance_tracks_current_tools_without_rewriting_system_prompt(tmp_path):
+    llm = RequestCapture()
+    session = await AgentSession.open(
+        config=session_config(tmp_path),
+        options=SessionOptions(profile="acp", workspace_dir=tmp_path, sandbox_mode=False),
+        host=HostBindings(
+            llm_client=llm, base_tools=[FirstPartyWebTool("web_search"), WebExtractTool(None)],
+            output=lambda _: None,
+        ),
+    )
+    try:
+        for enabled, request in [(True, "查找近期政策"), (False, "整理上一轮资料"), (True, "核实最新进展")]:
+            with web_search_turn(enabled):
+                session.agent.add_user_message(request)
+                await session.agent.run()
+        assert ["web_search" in names for _, names in llm.requests] == [True, False, True]
+        assert all("web_extract" in names for _, names in llm.requests)
+        assert len({prompt for prompt, _ in llm.requests}) == 1
+        prompt = llm.requests[0][0]
+        assert "仅在本轮提供联网搜索工具时" in prompt
+        assert "不借其他工具代替搜索" in prompt
+        assert "已有资料" in prompt and "无法核实" in prompt
+        assert "尚无目标 URL 时先搜索来源" not in prompt
+    finally:
+        await session.aclose()
+
+
 @pytest.mark.parametrize("profile", ["acp", "cli", "python"])
 @pytest.mark.parametrize("discovery", ["before_session", "between_turns"])
 @pytest.mark.parametrize("version", [1, 2])
@@ -281,6 +312,47 @@ async def test_default_session_keeps_policy_when_catalog_tools_arrive(tmp_path, 
         if discovery == "between_turns":
             assert "managed_browser_navigate" not in llm.requests[0][1]
         assert ("call_tool" in llm.requests[-1][1]) is (version == 2)
+    finally:
+        await session.aclose()
+
+
+@pytest.mark.parametrize("has_search", [True, False])
+async def test_child_gets_only_search_policy_for_its_own_tools(tmp_path, has_search):
+    class ChildCapture(RequestCapture):
+        async def generate_stream(self, **kwargs):
+            instructions.append([m.content for m in kwargs["messages"] if m.name == "turn_instruction"])
+            async for event in super().generate_stream(**kwargs):
+                yield event
+
+    instructions = []
+    llm = ChildCapture()
+    tools = [FirstPartyWebTool("web_extract")]
+    if has_search:
+        tools.append(FirstPartyWebTool("web_search"))
+    session = await AgentSession.open(
+        config=session_config(tmp_path, sub_agents=True),
+        options=SessionOptions(profile="acp", workspace_dir=tmp_path, sandbox_mode=False),
+        host=HostBindings(llm_client=llm, base_tools=tools, output=lambda _: None),
+    )
+    try:
+        child = session.agent.tools["sub_agent"]
+        queue = InjectionManager()
+        for enabled in (False, True):
+            with scheduled_turn(True, queue, skills=["parent-only"]), web_search_turn(enabled, queue, tools=session.agent.tools):
+                result = await child.execute(task="Summarize the supplied notes.")
+                assert result.success, result.error
+                assert "parent-only" in queue.turn_instruction
+                instruction, = instructions[-1]
+                assert "parent-only" not in instruction and "定时任务" not in instruction
+                assert ("web_search" in llm.requests[-1][1]) == (enabled and has_search)
+                if not enabled:
+                    assert "本轮未开启联网搜索" in instruction
+                elif has_search:
+                    assert "本轮已开启联网搜索" in instruction
+                else:
+                    assert "联网搜索工具暂不可用" in instruction
+        result = await child.execute(task="Summarize without an ACP turn.")
+        assert result.success and not instructions[-1]
     finally:
         await session.aclose()
 

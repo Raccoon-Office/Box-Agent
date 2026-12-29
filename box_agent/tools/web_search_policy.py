@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterator
+from collections.abc import Container, Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
@@ -13,25 +13,56 @@ from .mcp_bootstrap import HOSTED_SEARCH_SERVER_NAME
 from .web_search_runtime import _normalize_web_search_query, _web_search_queries_are_near_duplicates
 
 if TYPE_CHECKING:
+    from ..injections import InjectionManager
     from .engine.budget import ToolBudgetState
     from .engine.results import ToolResultPipelineOutcome
 
 
-_search_enabled = ContextVar("web_search_enabled", default=True)
+_search_enabled: ContextVar[bool | None] = ContextVar("web_search_enabled", default=None)
+_SEARCH_ON = (
+    "本轮已开启联网搜索，之前轮次的搜索限制不再适用。需要检索最新信息时，"
+    "如果当前工具列表中有 web_search，直接调用它，不要用 tool_search 查找它。"
+)
+_SEARCH_UNAVAILABLE = (
+    "本轮已允许联网搜索，但当前联网搜索工具暂不可用。不要反复查找工具或猜测网址，"
+    "请使用已有资料，说明哪些信息无法核实，继续完成其余工作。"
+)
+_SEARCH_OFF = (
+    "本轮未开启联网搜索。不要调用 web_search，也不要用 tool_search 查找搜索工具。"
+    "不得自行构造网址或借助 web_extract、浏览器、脚本、子 Agent 等代替联网搜索。"
+    "可以读取用户明确指定的网址，使用已有资料、上传文件和历史搜索结果。"
+    "无法核实最新信息时，说明局限并继续完成其余工作，必要时建议用户开启联网搜索。"
+)
+
+
+def web_search_instruction(tools: Container[str]) -> str | None:
+    enabled = _search_enabled.get()
+    if enabled is None:
+        return None
+    if enabled:
+        return _SEARCH_ON if "web_search" in tools else _SEARCH_UNAVAILABLE
+    return _SEARCH_OFF if "web_search" in tools or "web_extract" in tools else None
 
 
 @contextmanager
-def web_search_turn(enabled: bool) -> Iterator[None]:
-    token = _search_enabled.set(enabled and _search_enabled.get())
+def web_search_turn(
+    enabled: bool, injections: InjectionManager | None = None, *, tools: Container[str] = (),
+) -> Iterator[None]:
+    previous = injections.turn_instruction if injections is not None else None
+    token = _search_enabled.set(enabled and _search_enabled.get() is not False)
     try:
+        if injections is not None and (policy := web_search_instruction(tools)):
+            injections.turn_instruction = f"{previous}\n\n{policy}" if previous else policy
         yield
     finally:
+        if injections is not None:
+            injections.turn_instruction = previous
         _search_enabled.reset(token)
 
 
 def web_search_blocked(tool: object) -> bool:
-    return not _search_enabled.get() and (
-        getattr(tool, "name", None) == "web_search"
+    return _search_enabled.get() is False and (
+        (tool if isinstance(tool, str) else getattr(tool, "name", None)) == "web_search"
         or (getattr(tool, "server_name", None) == HOSTED_SEARCH_SERVER_NAME
             and getattr(tool, "remote_name", None) == "web_search")
     )
@@ -39,7 +70,8 @@ def web_search_blocked(tool: object) -> bool:
 
 def search_disabled_error() -> ToolInvocationRejected:
     return ToolInvocationRejected(
-        "WEB_SEARCH_DISABLED", "Web search is disabled for this turn. Continue with available information.",
+        "WEB_SEARCH_DISABLED", "Web search is disabled for this turn. Do not retry, discover another search "
+        "tool or fetch guessed URLs. Use available information and explain any gaps.",
     )
 
 

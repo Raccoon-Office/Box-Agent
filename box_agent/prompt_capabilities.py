@@ -179,7 +179,9 @@ def render_web_access_policy(tools: Collection[str] | None) -> str:
         "只有确需操作原生桌面应用或浏览器外的系统界面时才准备桌面控制。"
         "“让我看/检查”本身不要求系统浏览器；用户要亲自提交时停在提交前。",
         "5. 已知公开 URL 且只需正文或摘要时优先正文读取（Web Fetch）；读取正文不等于已打开给用户看。",
-        "6. 信息检索尚无目标 URL 时先搜索来源，不猜测未知路径。",
+        "6. 信息检索尚无目标 URL 时，仅在本轮提供联网搜索工具时优先搜索来源，不猜测未知路径。"
+        "本轮未提供搜索工具时，依据用户提供的材料和已有资料作答，不借其他工具代替搜索。"
+        "对无法核实的时效性信息说明局限，必要时请用户提供来源或在支持时开启联网搜索。",
         # Recovery steps for WEB_VERIFICATION_REQUIRED travel with that
         # web_extract error; only cross-channel boundaries stay here.
         "失败后按原任务重新选路，不做无条件 Fetch→内置→系统降级：只有未指定通道、不依赖该通道状态且替代方式能完成同一目标时才切换；"

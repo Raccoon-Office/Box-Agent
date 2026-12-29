@@ -384,6 +384,13 @@ async def test_search_discovery_and_previous_route_follow_turn_permission(versio
         assert {proxy.name, alias.name}.isdisjoint(tool.name for tool in hidden.definitions)
         assert alias.name not in hidden.routed_targets
         assert hidden.resolve_call(call)[2]
+        assert "WEB_SEARCH_DISABLED" in hidden.validate_call("web_search")
+        assert "Use tool_search" in hidden.validate_call("unrelated_tool")
+        if version == 3:
+            named = ToolCall(id="search", type="function", function=FunctionCall(
+                name="call_tool", arguments={"name": "web_search", "arguments": {}},
+            ))
+            assert "WEB_SEARCH_DISABLED" in hidden.resolve_call(named)[2]
         result = await discovery.execute(tool_names=[proxy.name, alias.name])
         payload = json.loads(result.content)
         # A missing-name diagnostic can echo the query without exposing a tool.

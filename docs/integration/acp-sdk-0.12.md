@@ -113,6 +113,8 @@ Backend 原样转发 ACP 请求，无需在 ACP 中增加 `thinking` 或 `extra_
 
 本分支中，省略该字段或传 `false` 时，模型看不到也不能调用 `web_search`。开关仅对本次提问及其后续工具调用有效，下一轮重新判断。传入字符串、数字或 `null` 返回 `-32602`。
 
+定时任务由 Backend Worker 在每次执行时默认显式传入 `_meta.webSearchEnable: true`。仅传入 `scheduleTaskId` 不会开启搜索，显式传入 `false` 时保持关闭。
+
 开启后仍需部署侧提供并允许使用该工具。开关不控制 `web_extract`、浏览器或其他联网通道，也不会清除历史搜索结果。
 
 ## Skill 自进化开关

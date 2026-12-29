@@ -10,6 +10,7 @@ from types import MappingProxyType
 from typing import TYPE_CHECKING, Any
 
 from ...kernel.hook_types import copy_data, freeze_data
+from ..web_search_policy import search_disabled_error, web_search_blocked
 
 if TYPE_CHECKING:
     from ...schema import ToolCall
@@ -165,6 +166,8 @@ class PreparedTools:
                 return result, True, "Invalid call_tool arguments: expected only name (string) and arguments (object)."
             name = args["name"]
             if name not in self.routed_targets:
+                if web_search_blocked(name):
+                    return result, True, str(search_disabled_error())
                 # Restored conversations may still contain the old named receipt wrapper.
                 if name == "report_execution_result" and name in self.targets:
                     return result, True, f"Call '{name}' directly with its arguments on the next step."
@@ -264,6 +267,8 @@ class PreparedTools:
         name = self.call_names.get(name, name)
         target = self.targets.get(name)
         if target is None:
+            if web_search_blocked(name):
+                return str(search_disabled_error())
             unknown = (
                 f"Unknown tool: {name}. "
                 if self._tool_exposure is None and name not in self._registered_names

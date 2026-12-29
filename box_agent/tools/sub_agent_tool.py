@@ -408,7 +408,9 @@ class SubAgentTool(EventEmittingTool):
     ) -> ToolResult:
         # Import lazily because the runtime facade initializes the core, which
         # imports tool contracts while this module may still be loading.
+        from ..injections import InjectionManager
         from ..runtime import run_agent_loop
+        from .web_search_policy import web_search_instruction
 
         final_content = ""
         stop_reason: StopReason | None = None
@@ -430,6 +432,10 @@ class SubAgentTool(EventEmittingTool):
         if context and (options or context.permission_negotiator is not None):
             negotiator = context.permission_negotiator
         child_options = {}
+        if instruction := web_search_instruction(child_tools):
+            child_injections = InjectionManager()
+            child_injections.turn_instruction = instruction
+            child_options["inject_queue"] = child_injections
         if options:
             child_options.update(
                 parallel_tool_timeout_seconds=options.batch_timeout_seconds,
