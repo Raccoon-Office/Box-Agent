@@ -178,7 +178,9 @@ async def test_independent_repls_keep_native_code_and_session_boundary(tmp_path,
     assert reply.success and reply.image_source == "browser" and reply.image_content == [image_block()]
     assert runtime.execute.await_args.args[2] == code
     denied = await run(tmp_path, 'await tools.browser_repl_reset({mode: "managed"})', tools=tools)
-    assert not denied.success and "CHILD_TOOL_UNAVAILABLE" in denied.error
+    assert not denied.success and "TypeError: not a function" in denied.error
+    assert "CHILD_TOOL_UNAVAILABLE" not in denied.error
+    assert denied.raw_output["child_calls"] == 0
     runtime.reset.assert_not_awaited()
 
 

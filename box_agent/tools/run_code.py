@@ -17,7 +17,7 @@ from .base import EventEmittingTool, ToolInvocationContext, ToolInvocationReject
 from .engine.contracts import PreparedTools, ToolDefinitionView
 from .engine.nested import (
     DEFAULT_SHORTCUT, FILE_BODY_FIELDS, SHORTCUTS, ChildReply, ChildToolScope, available_shortcuts,
-    script_call_signature, script_route,
+    script_call_signature, script_method, script_route,
 )
 from .process_cleanup import await_cleanup, start_cleanup
 
@@ -581,6 +581,27 @@ class _ScriptError(Exception):
 _Dispatch = Callable[[str, dict[str, Any]], Awaitable[ToolResult]]
 
 
+def _outer_call_hint(prepared: PreparedTools, args: dict[str, Any]) -> str | None:
+    """Only a rejected tools.call has a host-resolved name or reference."""
+    name = args["name"] if prepared.routes_by_name else prepared.route_refs.get(args["tool_ref"])
+    if not name or name == RunCodeTool.name:
+        return None
+    routed = name not in prepared.targets
+    target = (prepared.routed_targets if routed else prepared.targets).get(name)
+    if target is None or script_method(target, routed=routed) is not None:
+        return None
+    if routed:
+        if prepared.validate_routed_call(name):
+            return None
+    elif prepared.validate_call(name):
+        return None
+    if any(view.name == name for view in prepared.definitions):
+        return f"{name} is an outer tool; call {name} directly outside run_code."
+    if routed and not prepared.validate_call("call_tool"):
+        return f"{name} is an outer tool; call {name} via call_tool outside run_code."
+    return None
+
+
 async def _dispatch_child(
     dispatch: _Dispatch, tool: str, args: dict[str, Any], with_meta: bool,
     record: dict[str, Any], index: int,
@@ -601,7 +622,13 @@ async def _dispatch_child(
             return ("FileNotFoundError" if missing else "ToolError"), result.error or tool
         message = f"Child {index} ({record['name']}): {result.error}"
         if (result.error or "").startswith("CHILD_TOOL_UNAVAILABLE:"):
-            message += " Changing arguments cannot enable this tool. Use an available alternative."
+            hint = None
+            if tool == "call_tool" and isinstance(dispatch, ChildToolScope):
+                hint = _outer_call_hint(dispatch.prepared, args)
+            if hint:
+                message = f"Child {index} ({record['name']}): CHILD_TOOL_UNAVAILABLE: {hint}"
+            else:
+                message += " Changing arguments cannot enable this tool. Use an available alternative."
         raise _ChildStopped(message, result.permission_request)
     record["status"] = "ok"
     if isinstance(result, ChildReply) and result.write_completed:

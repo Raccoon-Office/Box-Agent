@@ -78,21 +78,8 @@ await (async (invoke, log, finish, names, source) => {
         result = await new AsyncFunction('"use strict";\n' + source)();
     } catch (e) {
         if (e instanceof TypeError && e.message === "not a function") {
-            // QuickJS points at the method name. AsyncFunction adds two lines
-            // before the body and the strict-mode directive adds one more.
-            const site = /<input>:(\d+):(\d+)/.exec(e.stack?.split('\n')[0]);
-            if (site) {
-                const line = source.split('\n')[site[1] - 4] ?? '';
-                const col = site[2] - 1;
-                const call = line.slice(col);
-                const method = /(?:^|[^\w$.])tools\s*\??\.\s*$/.test(line.slice(0, col))
-                    ? /^([\w$]+)\s*\(/.exec(call)
-                    : /^tools\s*\[\s*["']([\w$]+)["']\s*\]\s*\(/.exec(call);
-                if (method && !(method[1] in tools)) {
-                    throw Error("CHILD_TOOL_UNAVAILABLE: Changing arguments cannot enable this tool.");
-                }
-            }
-            if (unused) throw TypeError(e.message + '. ' + hint);
+            throw TypeError(e.message + ". If calling a tool, check the run_code tool list. " +
+                "Call outer-only tools outside run_code." + (unused ? " " + hint : ""));
         }
         throw e;
     } finally {

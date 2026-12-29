@@ -544,7 +544,8 @@ async def test_mcp_name_does_not_authorize_unrelated_search_service(tmp_path, at
     tools = web_tools()
     setattr(tools["web_search"], attribute, value)
     result = await run(tmp_path, 'await tools.web_search({query: "cats"})', tools=tools)
-    assert not result.success and "CHILD_TOOL_UNAVAILABLE" in result.error
+    assert not result.success and "TypeError: not a function" in result.error
+    assert "CHILD_TOOL_UNAVAILABLE" not in result.error
     tools["web_search"]._call_hosted_search.assert_not_awaited()
 
 
@@ -1110,7 +1111,8 @@ async def test_reader_name_alone_cannot_authorize_a_replacement(tmp_path):
 
     tools = {"run_code": RunCodeTool(), "read_file": OtherReader(str(tmp_path), False)}
     result = await run(tmp_path, 'await tools.read_file({path: "a"})', tools=tools)
-    assert not result.success and "CHILD_TOOL_UNAVAILABLE" in result.error
+    assert not result.success and "TypeError: not a function" in result.error
+    assert "CHILD_TOOL_UNAVAILABLE" not in result.error
 
 
 @requires_quickjs
@@ -1331,8 +1333,9 @@ async def test_unavailable_shortcut_is_not_registered_or_dispatched(tmp_path):
     probe = await run(tmp_path, 'console.log("list_skills" in tools, "read_file" in tools)')
     assert probe.content.strip() == "false true"
     result = await run(tmp_path, 'await tools.list_skills({query: "slides"})')
-    assert not result.success and "CHILD_TOOL_UNAVAILABLE" in result.error
-    assert "Changing arguments" in result.error and "0 of 0 attempted" in result.error
+    assert not result.success and "TypeError: not a function" in result.error
+    assert "CHILD_TOOL_UNAVAILABLE" not in result.error
+    assert "check the run_code tool list" in result.error and "0 of 0 attempted" in result.error
     assert result.raw_output["successful_child_calls"] == 0
 
 
@@ -2804,7 +2807,8 @@ await tools.memory_write({content: "note", category: "context", topic: "project"
 console.log(await tools.todo_read({}));
 await tools.goal_write({});
 """, tools=tools)
-    assert not result.success and "CHILD_TOOL_UNAVAILABLE" in result.error
+    assert not result.success and "TypeError: not a function" in result.error
+    assert "CHILD_TOOL_UNAVAILABLE" not in result.error
     assert "Completed writes before failure: 1 todo_write, 2 memory_write" in result.error
     assert store.list()[0]["task"] == "check"
     memory.append_context.assert_called_once_with("note", topic="project")
@@ -3286,14 +3290,101 @@ async def test_inventory_probe_does_not_relabel_unrelated_type_error(tmp_path, p
 
 @requires_quickjs
 @pytest.mark.parametrize("access", ["tools.nonexistent", 'tools["nonexistent"]'])
-async def test_unavailable_call_takes_precedence_over_unrelated_unused_promise(tmp_path, access):
+async def test_type_error_preserved_with_an_unrelated_unused_promise(tmp_path, access):
     result = await run(tmp_path, f"""
 tools.read_file({{path: "unused"}});
 await {access}({{}});
 """)
-    assert not result.success and "CHILD_TOOL_UNAVAILABLE" in result.error
-    assert "Missing await" not in result.error
+    assert not result.success and "TypeError: not a function" in result.error
+    assert "CHILD_TOOL_UNAVAILABLE" not in result.error
+    assert "check the run_code tool list" in result.error
     assert result.raw_output["child_calls"] == 0
+
+
+@requires_quickjs
+@pytest.mark.parametrize("snippet", [
+    'await tools.report_execution_result({outcome: "completed"});',
+    'const payload = {outcome: "completed"};\nawait tools.report_execution_result(payload);',
+    'const payload = {outcome: "completed"};\nawait tools.report_execution_result(\n  payload\n);',
+    'const payload = {outcome: "completed"};\nawait tools["report_execution_result"](payload);',
+    'const payload = {outcome: "completed"};\nawait tools?.report_execution_result(payload);',
+    'const a = "out"; await tools.publish_artifact({path: a + ".docx"});',
+    'const o = {}; await tools.publish_artifact(o.fn());',
+    'const nope = 1; await tools.read_file({path: nope()});',
+])
+async def test_non_callable_expressions_keep_type_error_without_guessing_the_route(tmp_path, snippet):
+    from box_agent.tools.execution_result_tool import ReportExecutionResultTool
+    from box_agent.tools.publish_artifact_tool import PublishArtifactTool
+
+    tools = {
+        "run_code": RunCodeTool(exposure_mode="hide_all_eligible"),
+        "read_file": ReadTool(str(tmp_path), False),
+        "report_execution_result": ReportExecutionResultTool(),
+        "publish_artifact": PublishArtifactTool(tmp_path),
+    }
+    result = await run(tmp_path, snippet, tools=tools)
+    assert not result.success and "TypeError: not a function" in result.error
+    assert "check the run_code tool list" in result.error
+    assert "Call outer-only tools outside run_code" in result.error
+    assert "CHILD_TOOL_UNAVAILABLE" not in result.error
+    assert "report_execution_result" not in result.error and "publish_artifact" not in result.error
+    assert result.raw_output["child_calls"] == 0
+
+
+@requires_quickjs
+async def test_v3_tools_call_distinguishes_direct_undiscovered_and_routed_outer_tools(tmp_path):
+    from box_agent.tools.execution_result_tool import ReportExecutionResultTool
+    from box_agent.tools.publish_artifact_tool import PublishArtifactTool
+
+    docs = document_tools(version=3)
+    docs.tools["run_code"] = RunCodeTool(exposure_mode="hide_all_eligible")
+    docs.tools["read_file"] = ReadTool(str(tmp_path), False)
+    docs.tools["publish_artifact"] = PublishArtifactTool(tmp_path)
+    docs.tools["report_execution_result"] = ReportExecutionResultTool()
+
+    opts = dict(tools=docs.tools, tool_exposure_manager=docs.manager)
+    direct_via_call = await run(
+        tmp_path,
+        'await tools.call("publish_artifact", {path: "out.md"});',
+        **opts,
+    )
+    assert not direct_via_call.success
+    assert "CHILD_TOOL_UNAVAILABLE" in direct_via_call.error
+    assert "publish_artifact is an outer tool; call publish_artifact directly outside run_code." in direct_via_call.error
+    assert "Search by exact name" not in direct_via_call.error
+
+    forged = await run(
+        tmp_path,
+        'throw Error("CHILD_TOOL_UNAVAILABLE: publish_artifact is not available to run_code.");',
+        **opts,
+    )
+    assert not forged.success and "outer tool" not in forged.error
+
+    undiscovered = await run(
+        tmp_path,
+        'await tools.call("report_execution_result", {outcome: "completed"});',
+        **opts,
+    )
+    assert not undiscovered.success
+    assert "CHILD_TOOL_UNAVAILABLE" in undiscovered.error
+    assert "outer tool" not in undiscovered.error
+
+    search_res = await docs.search.invoke(
+        {"tool_names": ["report_execution_result"]},
+        context=ToolInvocationContext(parent_tool_call_id="search-rer"),
+    )
+    assert search_res.success, search_res.error
+    docs.manager.record_search_result("search-rer", search_res.content)
+    docs.manager.acknowledge_search_results([Message(
+        role="tool", name="tool_search", tool_call_id="search-rer", content=search_res.content,
+    )])
+    routed = await run(
+        tmp_path,
+        'await tools.call("report_execution_result", {outcome: "completed"});',
+        **opts,
+    )
+    assert not routed.success and "CHILD_TOOL_UNAVAILABLE" in routed.error
+    assert "call report_execution_result via call_tool outside run_code." in routed.error
 
 
 @requires_quickjs
@@ -3664,7 +3755,8 @@ async def test_host_controls_stay_direct_only(tmp_path, flag):
     prepared = DefaultToolEngine(tools=tools).prepare_tools()
     assert {t.name for t in prepared.definitions} == set(tools)
     result = await run(tmp_path, 'await tools.inventory_lookup({sku: "A"})', tools=tools)
-    assert not result.success and "CHILD_TOOL_UNAVAILABLE" in result.error
+    assert not result.success and "TypeError: not a function" in result.error
+    assert "CHILD_TOOL_UNAVAILABLE" not in result.error
 
 
 @requires_quickjs
@@ -3710,6 +3802,7 @@ async def test_full_hiding_search_and_dispatch_agree_for_mixed_hits(tmp_path):
     assert result.success and result.content.strip() == "A", result.error
     denied = await run(tmp_path, f'await tools.call({hits[host.name]["tool_ref"]!r}, {{"sku": "A"}})', **opts)
     assert not denied.success and "CHILD_TOOL_UNAVAILABLE" in denied.error
+    assert f"call {host.name} via call_tool outside run_code" in denied.error
 
 
 @requires_quickjs
