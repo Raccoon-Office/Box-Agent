@@ -301,14 +301,15 @@ def _render_background_execution(tools: Collection[str] | None) -> str:
         return ""
     order = f"同批的 {' 和 '.join(commands)} 默认仍按顺序执行。" if commands else ""
     example = (
-        '多条独立耗时命令应在同一响应分别调用 `bash`，除最后一条外都显式启用后台。'
-        '例如两项检查，第一项传 `"run_in_background": true`，第二项立即开始。省略参数会阻塞下一条。'
+        '多条独立耗时命令必须在同一响应分别调用 `bash` 并开启后台，不能全部选前台。'
+        '例如两项独立检查，第一项传 `"run_in_background": true`，第二项立即开始。'
+        '后台参数不改变命令内容。'
         if _has(tools, "bash") else ""
     )
     return (
-        f"- {order}{example}有其他工作可做时，用可观察进度的后台执行方式"
+        f"- {example}{order}有其他工作可做时，用可观察进度的后台执行方式"
         "（`run_in_background=true`），先推进独立工作。"
-        "短操作或下一步只能等结果时用前台。只剩等待时停止调用工具，任务完成后本轮自动继续，避免轮询或固定 sleep。"
+        "短操作或只有一项且必须等待时用前台。只剩等待时停止调用工具，任务完成后本轮自动继续，避免轮询或固定 sleep。"
     )
 
 
