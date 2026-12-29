@@ -149,6 +149,10 @@ def _todo_snapshot_preview(snapshot: dict[str, Any]) -> dict[str, Any]:
     return preview
 
 
+class _TodoCreateFormatError(ValueError):
+    """The caller can correct the create request without looking up existing IDs."""
+
+
 class TodoStore:
     """Store the model's task states."""
 
@@ -217,7 +221,7 @@ class TodoStore:
                 raise ValueError("Each todo must be an object with string fields.")
             if action == "create":
                 if "task" not in patch or "status" not in patch:
-                    raise ValueError("Create requires task and status. Omit id.")
+                    raise _TodoCreateFormatError("Create requires task and status. Omit id.")
                 key = str(next_id)
                 next_id += 1
                 row = candidate[key] = {"id": key, "created_at": now}
@@ -226,7 +230,7 @@ class TodoStore:
                 if "id" in patch and patch["id"].strip() != key:
                     alias = patch["id"].strip()
                     if not alias or alias.startswith("#") or alias.isdigit():
-                        raise ValueError("Omit id on create. Numeric IDs are assigned automatically.")
+                        raise _TodoCreateFormatError("Omit id on create. Numeric IDs are assigned automatically.")
                     row["alias"] = alias
             else:
                 key = _todo_key(patch.get("id", ""), aliases)
@@ -359,6 +363,14 @@ class TodoWriteTool(Tool):
     async def execute(self, action: str, todos: list[dict]) -> ToolResult:
         try:
             items = await run_session_write(self._session_log, self._store.apply_batch, action, todos)
+        except _TodoCreateFormatError as exc:
+            return ToolResult(
+                success=False,
+                error=(
+                    f"{exc} No changes applied. Retry with your own tasks in this format: "
+                    '{"action":"create","todos":[{"task":"Check inputs","status":"pending"}]}'
+                ),
+            )
         except ValueError as exc:
             return ToolResult(success=False, error=f"{exc} No changes applied. Check todo_read.")
         snapshot = {**_todo_snapshot(items), "action": action}

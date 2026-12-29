@@ -49,6 +49,22 @@ def test_todo_contract_has_no_policy_switch(tools):
     assert properties["todos"]["items"]["properties"]["status"]["description"] == "Required for create."
 
 
+@pytest.mark.parametrize("item", [
+    {"id": "9", "task": "Check inputs", "status": "pending"},
+    {"task": "Check inputs"},
+])
+async def test_create_format_error_gives_a_working_example_without_reading_todos(tools, item):
+    assert (await create(tools, "in_progress")).success
+    before = tools.store.list()
+    result = await tools.write.invoke({"action": "create", "todos": [item]})
+    assert not result.success and tools.store.list() == before
+    assert "todo_read" not in result.error
+    example = json.loads(result.error[result.error.index("{"):])
+    assert example["action"] == "create" and all("id" not in row for row in example["todos"])
+    assert (await tools.write.invoke(example)).success
+    assert tools.store.get("1") == before[0] and tools.store.get("2") is not None
+
+
 async def test_first_zero_and_zero_during_handoff(tools):
     reminder = "No task is in_progress. Mark the next task in_progress when you start it."
     initial = await create(tools, "pending", "pending")
