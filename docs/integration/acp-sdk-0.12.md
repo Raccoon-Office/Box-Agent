@@ -103,6 +103,18 @@ Backend 原样转发 ACP 请求，无需在 ACP 中增加 `thinking` 或 `extra_
 私有化部署需设置 `RACCOON_PRIVATE_DEPLOYMENT=true`，模型地址需匹配 `RACCOON_PRIVATE_OFFICE_URL` 的可信服务范围。
 其他使用该原生开关的地址保留 `extra_body.thinking` 格式。推理强度与托管模型策略见[思考配置](../reasoning-configuration.md)。
 
+## SH 单轮联网搜索
+
+在需要联网搜索的每次 `session/prompt` 中显式传入布尔值 `_meta.webSearchEnable: true`，由 Backend 原样转发。
+
+```json
+{"jsonrpc":"2.0","id":3,"method":"session/prompt","params":{"sessionId":"session-001","prompt":[{"type":"text","text":"搜索近期公开报道"}],"_meta":{"webSearchEnable":true}}}
+```
+
+本分支中，省略该字段或传 `false` 时，模型看不到也不能调用 `web_search`。开关仅对本次提问及其后续工具调用有效，下一轮重新判断。传入字符串、数字或 `null` 返回 `-32602`。
+
+开启后仍需部署侧提供并允许使用该工具。开关不控制 `web_extract`、浏览器或其他联网通道，也不会清除历史搜索结果。
+
 ## Skill 自进化开关
 
 支持此扩展的 Box-Agent 在 `initialize` 响应的 `_meta.selfEvolve` 中返回协议版本与当前配置的默认值。宿主可据此初始化两个独立开关。旧运行时或插件配置无效时可能缺少该字段，宿主可隐藏开关并继续正常对话。

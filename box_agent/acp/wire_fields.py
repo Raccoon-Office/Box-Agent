@@ -31,7 +31,7 @@ _FIELDS = {
     "expertProgress.orchestration.workstreams": "member_id",
     "request": (
         "task_id turn_id session_mode expert_team llm_binding reasoning_effort "
-        "raccoon_thinking_level deep_think execution_profile host_client_info host_capabilities "
+        "raccoon_thinking_level deep_think web_search_enable execution_profile host_client_info host_capabilities "
         "permission_mode filesystem_policy officev3_permissions_override artifact_mode workspace_layout "
         "env_context session_continuation history_edit input_context selection_context database_context "
         "change_checkpoint code_assistant selected_skill_names selected_connector_ids connector_discovery self_evolve "

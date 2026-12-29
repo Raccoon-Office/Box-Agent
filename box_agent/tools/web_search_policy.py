@@ -1,15 +1,46 @@
-"""Search deduplication, turn budgets and evidence counters."""
+"""Turn-scoped search access, deduplication, budgets and evidence counters."""
 
 from __future__ import annotations
 
+from collections.abc import Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
+from .base import ToolInvocationRejected
+from .mcp_bootstrap import HOSTED_SEARCH_SERVER_NAME
 from .web_search_runtime import _normalize_web_search_query, _web_search_queries_are_near_duplicates
 
 if TYPE_CHECKING:
     from .engine.budget import ToolBudgetState
     from .engine.results import ToolResultPipelineOutcome
+
+
+_search_enabled = ContextVar("web_search_enabled", default=True)
+
+
+@contextmanager
+def web_search_turn(enabled: bool) -> Iterator[None]:
+    token = _search_enabled.set(enabled and _search_enabled.get())
+    try:
+        yield
+    finally:
+        _search_enabled.reset(token)
+
+
+def web_search_blocked(tool: object) -> bool:
+    return not _search_enabled.get() and (
+        getattr(tool, "name", None) == "web_search"
+        or (getattr(tool, "server_name", None) == HOSTED_SEARCH_SERVER_NAME
+            and getattr(tool, "remote_name", None) == "web_search")
+    )
+
+
+def search_disabled_error() -> ToolInvocationRejected:
+    return ToolInvocationRejected(
+        "WEB_SEARCH_DISABLED", "Web search is disabled for this turn. Continue with available information.",
+    )
 
 
 @dataclass(slots=True)

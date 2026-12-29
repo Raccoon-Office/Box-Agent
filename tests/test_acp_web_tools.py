@@ -72,9 +72,9 @@ async def _session(host, path):
     )))
 
 
-async def _prompt(host, session_id, text="hello"):
+async def _prompt(host, session_id, text="hello", **meta):
     return await host.prompt(**acp_params(SimpleNamespace(
-        sessionId=session_id, prompt=[{"text": text}], field_meta={},
+        sessionId=session_id, prompt=[{"text": text}], field_meta=meta,
     )))
 
 
@@ -135,7 +135,8 @@ async def cold_web_runtime(tmp_path, monkeypatch):
 async def test_hello_offers_web_schemas_without_waiting_for_cold_connections(cold_web_runtime, tmp_path):
     runtime = cold_web_runtime
     first = await _session(runtime.host, tmp_path / "first")
-    assert (await asyncio.wait_for(_prompt(runtime.host, first.sessionId), 3)).stopReason == "end_turn"
+    hello = _prompt(runtime.host, first.sessionId, webSearchEnable=True)
+    assert (await asyncio.wait_for(hello, 3)).stopReason == "end_turn"
     log = runtime.host._sessions[first.sessionId].agent.session_log
     header = next(log.events_of_type("request/header"))["data"]["header"]
     assert set(_SERVERS.values()) <= {tool["name"] for tool in header["tools"]}
@@ -165,7 +166,9 @@ async def test_web_call_waits_only_for_its_own_connection_and_persists_backend_i
     workspace = tmp_path / "web-call"
     session = await _session(runtime.host, workspace)
     runtime.llm.web_request = (tool_name, arguments)
-    prompt = asyncio.create_task(_prompt(runtime.host, session.sessionId, "use the web tool"))
+    prompt = asyncio.create_task(_prompt(
+        runtime.host, session.sessionId, "use the web tool", webSearchEnable=tool_name == "web_search",
+    ))
     await asyncio.wait_for(runtime.waiting.wait(), 3)
     assert not prompt.done()
     assert not runtime.implementations
@@ -201,7 +204,7 @@ async def test_cancelling_web_wait_keeps_shared_connection_available(cold_web_ru
     runtime = cold_web_runtime
     first = await _session(runtime.host, tmp_path / "cancelled")
     runtime.llm.web_request = ("web_search", {"query": "Iceland"})
-    prompt = asyncio.create_task(_prompt(runtime.host, first.sessionId, "search Iceland"))
+    prompt = asyncio.create_task(_prompt(runtime.host, first.sessionId, "search Iceland", webSearchEnable=True))
     await asyncio.wait_for(runtime.waiting.wait(), 3)
     await runtime.host.cancel(**acp_params(SimpleNamespace(sessionId=first.sessionId)))
     assert (await asyncio.wait_for(prompt, 3)).stopReason == "cancelled"
@@ -212,7 +215,8 @@ async def test_cancelling_web_wait_keeps_shared_connection_available(cold_web_ru
     runtime.llm.emitted.clear()
     runtime.llm.web_request = ("web_search", {"query": "Iceland"})
     second = await _session(runtime.host, tmp_path / "retry")
-    assert (await asyncio.wait_for(_prompt(runtime.host, second.sessionId, "search Iceland"), 3)).stopReason == "end_turn"
+    followup = _prompt(runtime.host, second.sessionId, "search Iceland", webSearchEnable=True)
+    assert (await asyncio.wait_for(followup, 3)).stopReason == "end_turn"
     log = runtime.host._sessions[second.sessionId].agent.session_log
     results = [event["data"]["result"] for event in log.events_of_type("tool/result")]
     assert runtime.implementations["web_search"].calls == 1, results
@@ -254,3 +258,17 @@ async def test_invalid_mcp_configuration_does_not_block_hello(tmp_path, monkeypa
         await asyncio.gather(mcp_task, return_exceptions=True)
         await host.aclose()
         await mcp_loader.cleanup_mcp_connections()
+
+
+@pytest.mark.asyncio
+async def test_disabled_search_rejects_stale_call_without_waiting_and_continues(cold_web_runtime, tmp_path):
+    runtime = cold_web_runtime
+    session = await _session(runtime.host, tmp_path / "disabled")
+    runtime.llm.web_request = ("web_search", {"query": "Iceland"})
+    response = await asyncio.wait_for(_prompt(runtime.host, session.sessionId), 3)
+    assert response.stopReason == "end_turn"
+    assert runtime.llm.calls == 2
+    assert not runtime.waiting.is_set()
+    log = runtime.host._sessions[session.sessionId].agent.session_log
+    results = [event["data"]["result"] for event in log.events_of_type("tool/result")]
+    assert len(results) == 1 and not results[0]["success"]

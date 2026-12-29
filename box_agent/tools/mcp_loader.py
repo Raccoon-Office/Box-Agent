@@ -112,6 +112,7 @@ from box_agent.network_tls import async_http_client, desktop_network_enabled
 
 from .base import Tool, ToolInvocationContext, ToolResult
 from .schedule_policy import schedule_tool_blocked, schedule_write
+from .web_search_policy import search_disabled_error, web_search_blocked
 from .browser_runtime_scope import (
     acquire_browser_runtime_for_current_turn,
     current_browser_host_binding,
@@ -1325,6 +1326,8 @@ class MCPTool(Tool):
             return result
         if not self._is_hosted_web_search:
             return await super().invoke(arguments, context=context)
+        if web_search_blocked(self):
+            return search_disabled_error().to_result()
         normalized, error = self._normalize_web_search_arguments(arguments)
         if error is not None:
             return error
@@ -1346,6 +1349,8 @@ class MCPTool(Tool):
 
     async def execute(self, **kwargs) -> ToolResult:
         """Execute MCP tool via the session with timeout protection."""
+        if web_search_blocked(self):
+            return search_disabled_error().to_result()
         if schedule_tool_blocked(self):
             result = ToolResult(success=False, error=(
                 "SCHEDULE_TOOL_UNAVAILABLE: Scheduled runs cannot manage schedules. "

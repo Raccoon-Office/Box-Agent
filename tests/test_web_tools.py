@@ -305,3 +305,105 @@ async def test_engine_preserves_web_backend_and_charges_one_invocation(
         assert record["data"]["server_name"] == server
     assert backend.calls == budget.used == 1
     assert starts == [(call_id, name, arguments)]
+
+
+@pytest.mark.asyncio
+async def test_search_policy_blocks_stale_facade_and_hosted_alias(web_backend):
+    from box_agent.tools.engine.preparation import prepare_tools
+    from box_agent.tools.mcp_tool_search import MCPToolExposureManager, ToolSearchTool
+    from box_agent.tools.web_search_policy import web_search_turn
+
+    catalog, wait = web_backend
+    proxy = FirstPartyWebTool("web_search")
+    alias = mcp_loader.MCPTool("lookup", "Search", {"type": "object"}, object(),
+                               server_name=proxy.server_name, remote_name="web_search")
+    catalog.replace_server(alias.server_name, [alias])
+    active = OrderedDict()
+    manager = MCPToolExposureManager(catalog, active)
+    discovery = ToolSearchTool(catalog, active, local_tools_provider=lambda: [proxy])
+    with web_search_turn(False):
+        assert not prepare_tools([proxy, alias]).targets
+        for tool in (proxy, alias):
+            assert manager.validate_call(tool.name, None, tool)
+            result = await tool.execute(query="Iceland")
+            assert not result.success and result._invocation_rejected
+            assert result.raw_output == {"code": "WEB_SEARCH_DISABLED"}
+        wait.assert_not_awaited()
+        rejected = await alias.invoke({"query": "Iceland"})
+        assert rejected.raw_output == {"code": "WEB_SEARCH_DISABLED"}
+        assert "web_search" not in manager.inherited_tools({proxy.name: proxy})
+        result = await discovery.execute(tool_names=["web_search", "lookup"])
+        payload = json.loads(result.content)
+        assert not payload["activated"]
+        assert set(payload["missing"]) == {"web_search", "lookup"}
+        assert not payload.get("summaries")
+        assert proxy.description not in result.content
+        with web_search_turn(True):
+            assert not prepare_tools([proxy]).targets
+    assert prepare_tools([proxy]).targets["web_search"] is proxy
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("version", [2, 3])
+async def test_search_discovery_and_previous_route_follow_turn_permission(version):
+    from box_agent.schema import FunctionCall, Message, ToolCall
+    from box_agent.tools.engine.preparation import prepare_tools
+    from box_agent.tools.mcp_tool_search import MCPToolExposureManager, ToolSearchTool
+    from box_agent.tools.web_search_policy import web_search_turn
+
+    catalog, active = MCPToolCatalog(), OrderedDict()
+    proxy = FirstPartyWebTool("web_search")
+    alias = FakeMCPTool("lookup", proxy.server_name, "Hosted search probe", remote_name=proxy.name)
+    catalog.replace_server(alias.server_name, [alias])
+    manager = MCPToolExposureManager(catalog, active)
+    discovery = ToolSearchTool(catalog, active)
+    manager.enable_stable_prefix(discovery, version=version)
+    key = "activated" if version == 2 else "tools"
+
+    def prepare():
+        return prepare_tools([proxy, discovery], tool_exposure=manager)
+
+    with web_search_turn(True):
+        assert proxy.name in prepare().targets
+        found = await discovery.invoke(
+            {"tool_names": [alias.name]}, context=ToolInvocationContext(parent_tool_call_id="find"),
+        )
+        descriptor, = json.loads(found.content)[key]
+        assert descriptor["name"] == alias.name and descriptor["description"] == alias.description
+        manager.record_search_result("find", found.content)
+        manager.acknowledge_search_results([
+            Message(role="tool", name="tool_search", tool_call_id="find", content=found.content),
+        ])
+        arguments = ({"tool_ref": descriptor["tool_ref"], "arguments_json": "{}"} if version == 2
+                     else {"name": alias.name, "arguments": {}})
+        call = ToolCall(id="call", type="function", function=FunctionCall(name="call_tool", arguments=arguments))
+        assert prepare().resolve_call(call)[2] is None
+
+    with web_search_turn(False):
+        hidden = prepare()
+        assert {proxy.name, alias.name}.isdisjoint(tool.name for tool in hidden.definitions)
+        assert alias.name not in hidden.routed_targets
+        assert hidden.resolve_call(call)[2]
+        result = await discovery.execute(tool_names=[proxy.name, alias.name])
+        payload = json.loads(result.content)
+        # A missing-name diagnostic can echo the query without exposing a tool.
+        assert not payload.get(key) and not payload.get("summaries")
+        assert all(value not in result.content for value in (
+            proxy.description, alias.description, "input_schema", "tool_ref",
+        ))
+        if version == 2:
+            assert set(payload["missing"]) == {proxy.name, alias.name}
+            assert descriptor["tool_ref"] not in result.content
+        else:
+            assert payload["total"] == payload["activate"] == 0
+
+    with web_search_turn(True):
+        restored = prepare()
+        assert proxy.name in restored.targets
+        found = await discovery.execute(tool_names=[alias.name])
+        assert json.loads(found.content)[key][0]["name"] == alias.name
+        resolved, routed, error = restored.resolve_call(call)
+        assert routed and error is None and resolved.function.name == alias.name
+        target = restored.routed_targets[resolved.function.name]
+        assert (await target.invoke(resolved.function.arguments)).success
+        assert alias.calls == 1

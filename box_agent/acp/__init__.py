@@ -112,6 +112,7 @@ from box_agent.run_control import RunControl
 from box_agent.tool_interface import discovery_guidance
 from box_agent.tools.base import bind_tool_cancellation
 from box_agent.tools.schedule_policy import scheduled_turn
+from box_agent.tools.web_search_policy import web_search_turn
 from box_agent.agent_runtime import (
     build_agent,
     build_llm_client,
@@ -4438,6 +4439,9 @@ class BoxACPAgent:
     ) -> PromptResponse:
         self._require_accepting_requests()
         meta = request_metadata(meta)
+        search_enabled = meta.get("web_search_enable", False)
+        if not isinstance(search_enabled, bool):
+            raise RequestError(-32602, "_meta.webSearchEnable must be a boolean")
         provenance = None
         device_origin = None
         continuation_response = None
@@ -4750,6 +4754,7 @@ class BoxACPAgent:
                     # task is still unwinding.
                     with (
                         bind_tool_cancellation(lambda: control.cancelled, control),
+                        web_search_turn(search_enabled),
                         scheduled_turn(
                             bool(meta.get("scheduleTaskId")), state.inject_queue,
                             skills=_meta_string_list(meta, "selected_skill_names"),

@@ -18,6 +18,7 @@ from .base import Tool, ToolInvocationContext, ToolResult, build_tool_name_index
 from .local_tool_exposure import v2_capability_hints
 from .mcp_apps import mcp_tool_allows
 from .mcp_tool_catalog import MCPToolCatalog, MCPToolEntry, _normalize, get_mcp_tool_catalog
+from .web_search_policy import web_search_blocked
 
 if TYPE_CHECKING:
     from ..schema import Message
@@ -404,6 +405,7 @@ class ToolSearchTool(Tool):
                 self._local_tools_provider() if self._local_tools_provider is not None else ()
             )
             if getattr(tool, "mcp_tool_id", None) is None and tool.name != TOOL_SEARCH_NAME
+            and not web_search_blocked(tool)
             and (self.model_tool_filter is None or self.model_tool_filter(tool))
             and (self._stable_manager is None or self._stable_manager.is_discoverable(tool))
         }
@@ -1620,7 +1622,8 @@ class MCPToolExposureManager:
         if self._scope_parent is not None:
             available = {tool.name: tool for tool in candidates}
             scoped = [tool for name, (tool, _) in self._stable_direct.items()
-                      if available.get(name) is tool and self.is_current_target(name, tool)]
+                      if available.get(name) is tool and not web_search_blocked(tool)
+                      and self.is_current_target(name, tool)]
             return ToolExposure(scoped, frozenset(tool.name for tool in scoped),
                                 {name: generation for name, generation in self._direct_generations.items()
                                  if name in {tool.name for tool in scoped}})

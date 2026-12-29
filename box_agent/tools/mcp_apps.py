@@ -13,6 +13,7 @@ from mcp import types
 from ..session_log import SessionLog, run_session_write
 from .mcp_session import ClientSession
 from .schedule_policy import schedule_tool_blocked
+from .web_search_policy import web_search_blocked
 
 
 class McpAppError(ValueError):
@@ -109,7 +110,7 @@ def tool_visibility(descriptor: dict[str, Any]) -> frozenset[str]:
 
 
 def mcp_tool_allows(tool: Any, actor: str) -> bool:
-    if actor == "model" and schedule_tool_blocked(tool):
+    if actor == "model" and (schedule_tool_blocked(tool) or web_search_blocked(tool)):
         return False
     return actor in getattr(tool, "mcp_visibility", ("model", "app"))
 

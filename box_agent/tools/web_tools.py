@@ -17,6 +17,7 @@ from .base import (
 )
 from .mcp_result_hooks import allowed_mcp_result_adapters
 from .mcp_tool_catalog import get_mcp_tool_catalog
+from .web_search_policy import search_disabled_error, web_search_blocked
 
 
 _WEB_SERVERS = {
@@ -79,6 +80,8 @@ class FirstPartyWebTool(Tool):
         *,
         context: ToolInvocationContext | None = None,
     ) -> ToolResult:
+        if web_search_blocked(self):
+            return search_disabled_error().to_result()
         try:
             await mcp_loader.wait_for_mcp_server(self.server_name)
             check_tool_cancellation()

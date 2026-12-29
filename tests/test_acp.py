@@ -8739,7 +8739,9 @@ async def test_acp_sends_bounded_search_batch_with_recoverable_citations(tmp_pat
     try:
         await asyncio.wait_for(client.initialize(protocol_version=PROTOCOL_VERSION), 10)
         session = await asyncio.wait_for(client.new_session(str(workspace)), 10)
-        result = await asyncio.wait_for(client.prompt(session.session_id, [text_block("Gather evidence")]), 15)
+        result = await asyncio.wait_for(client.prompt(
+            session.session_id, [text_block("Gather evidence")], webSearchEnable=True,
+        ), 15)
         assert result.stop_reason == "end_turn" and result.field_meta["ok"]
         assert model.search_replies and len(model.search_replies) == 5
         assert [row.tool_call_id for row in model.search_replies] == [f"search-{i}" for i in range(5)]
