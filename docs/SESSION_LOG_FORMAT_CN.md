@@ -844,7 +844,7 @@ prepare_resume 修复未闭合生命周期后写入的恢复边界；不是关�
 | blocks | 原始顺序的 text/resource_link/image；内联 image 保存 `{type:"image",mimeType,sha256,imageIndex}`，不保存 data |
 | context | 规范化 input_context/selection_context/database_context 及 files |
 | workspace | 准备输入时的绝对工作区 |
-| policy | 例如 ui_language、user_decision_response、turn_hints；普通直接 API 可为空 |
+| policy | 例如 ui_language、user_decision_response、turn_hints。补充消息若在上一答完成后消费，记录 `after_answer: true`，回放时仍按普通用户消息发送。普通直接 API 可为空 |
 | resourceImages | 原始图片 link URI → images 中对应的零基索引 |
 | kind | 补充时 user_supplement；普通输入通常没有 |
 | images | 可选 ImageRef[]，与本条输入绑定的持久图片引用 |

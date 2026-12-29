@@ -3,8 +3,10 @@ from __future__ import annotations
 
 import pytest
 
+from box_agent.acp.message_display import MessageDisplay
 from box_agent.core import run_agent_loop
-from box_agent.events import ContentEvent, DoneEvent, StepEnd, StepStart, StopReason, ToolCallResult
+from box_agent.events import ContentEvent, DoneEvent, LLMOutputEvent, StepEnd, StepStart, StopReason, ToolCallResult
+from box_agent.injections import InjectionManager
 from box_agent.schema import FunctionCall, LLMResponse, Message, StreamEvent, ToolCall
 from box_agent.tools.execution_result_tool import EXECUTION_RESULT_TOOL_NAME, ReportExecutionResultTool
 
@@ -72,6 +74,55 @@ async def test_accepted_receipt_with_reply_ends_the_turn_without_another_call(tm
     done = next(e for e in events if isinstance(e, DoneEvent))
     assert done.stop_reason == StopReason.END_TURN and done.final_content == answer
     assert sum(isinstance(e, StepStart) for e in events) == sum(isinstance(e, StepEnd) for e in events) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("text", ["Which region?", ""])
+async def test_follow_up_selects_only_the_accepted_receipt_body_or_summary(tmp_path, text):
+    tool, queue, display = ReportExecutionResultTool(), InjectionManager(), MessageDisplay()
+    llm = ScriptedLLM([
+        LLMResponse(content="First answer.", finish_reason="stop"),
+        reply_with_receipt("Which region?", INVALID),
+        reply_with_receipt(text, NEEDS_INPUT, call_id="r2"),
+    ])
+    chunks = []
+    async for event in run_agent_loop(
+        llm=llm, messages=[Message(role="user", content="First question")],
+        tools={tool.name: tool}, workspace_dir=str(tmp_path), max_steps=5, inject_queue=queue,
+    ):
+        meta = display.observe(event)
+        if isinstance(event, LLMOutputEvent) and event.step == 1:
+            queue.submit("Prepare the report")
+        if isinstance(event, ContentEvent) and meta:
+            chunks.append((meta["messageId"], event.content))
+    assert llm.calls == 3 and len(chunks) == 3
+    expected = text or "A product decision is required.\n\nWhich region should the report cover?"
+    assert display.final_content == chunks[-1][1] == expected
+    assert display.receipt(completed=True, duration_ms=1)["finalMessageIds"] == [
+        chunks[0][0], chunks[-1][0],
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("text", ["Which region?", ""])
+async def test_accepted_receipt_before_follow_up_keeps_original_message_id(tmp_path, text):
+    tool, queue, display = ReportExecutionResultTool(), InjectionManager(), MessageDisplay()
+    llm = ScriptedLLM([
+        reply_with_receipt(text, NEEDS_INPUT),
+        LLMResponse(content="Second answer.", finish_reason="stop"),
+    ])
+    ids = []
+    async for event in run_agent_loop(
+        llm=llm, messages=[Message(role="user", content="Prepare the report")],
+        tools={tool.name: tool}, workspace_dir=str(tmp_path), max_steps=5, inject_queue=queue,
+    ):
+        meta = display.observe(event)
+        if isinstance(event, ToolCallResult):
+            queue.submit("Use the north region")
+        if isinstance(event, ContentEvent) and meta:
+            ids.append(meta["messageId"])
+    assert len(set(ids)) == len(ids) == 2
+    assert display.receipt(completed=True, duration_ms=1)["finalMessageIds"] == ids
 
 
 @pytest.mark.asyncio

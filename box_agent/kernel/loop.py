@@ -608,7 +608,7 @@ async def _run_agent_loop_impl(
     max_parallel_tools: int = 8,
     parallel_tool_timeout_seconds: float | None = 900.0,
     provider_stale_seconds: float | None = None,
-    truncation_continuation_enabled: bool = True,
+    truncation_continuation_enabled: bool = False,
     max_truncation_continuations: int = 3,
     max_truncated_tool_call_retries: int = 3,
     truncated_tool_call_boost_cap: int = 32768,
@@ -661,7 +661,7 @@ async def _run_agent_loop_impl(
             parent turn can continue.
         artifact_detection_enabled: If False, skip cwd-rooted artifact
             snapshotting and detection.
-        truncation_continuation_enabled: If True (default), re-prompt the
+        truncation_continuation_enabled: If explicitly enabled, re-prompt the
             model once when a reply ends mid-sentence while the provider
             reported a normal finish, so the answer completes in the same
             message. See ``loop_guards.looks_like_truncated_output``.
@@ -1513,6 +1513,11 @@ async def _run_agent_loop_impl(
     def _has_queued_injections() -> bool:
         return inject_queue is not None and not inject_queue.empty()
 
+    def _has_user_followup() -> bool:
+        if isinstance(inject_queue, InjectionManager):
+            return inject_queue.user_steer_event.is_set() and not inject_queue.has_local_reply()
+        return _has_queued_injections()
+
     def _has_pending_turn_jobs() -> bool:
         return (
             job_registry is not None
@@ -1578,6 +1583,7 @@ async def _run_agent_loop_impl(
 
     # Explicitly bounded runs get one extra iteration for their final answer.
     steps = step_counter() if max_steps is None else range(max_steps + 1)
+    after_answer = False
     for step in steps:
         step_budget_exhausted = step == max_steps
         has_next_step = max_steps is None or step + 1 < max_steps
@@ -1610,12 +1616,13 @@ async def _run_agent_loop_impl(
                             checkpoint_messages(step)
                     injection, injected_event = await inject_queue.aapply_next(
                         messages, commit=commit_injection, cancelled=cancelled, session_log=session_log,
+                        after_answer=after_answer,
                     )
                 else:
                     injection = parse_queued_injection(inject_queue.get_nowait())
                     if injection is None:
                         continue
-                    injected_event = injection.apply(messages)
+                    injected_event = injection.apply(messages, after_answer=after_answer)
                 if (injection.kind is InjectionKind.USER_SUPPLEMENT and injected_event.status == "injected"
                         and injected_event.local_reply is None):
                     browser_intent_policy.include_user_supplement(injection.content)
@@ -1632,6 +1639,7 @@ async def _run_agent_loop_impl(
                         turn_id=turn_id, step=step + 1,
                     )
                 yield injected_event
+        after_answer = False
 
         if tool_run_context.background_artifacts:
             if not receipt_tool_exposed:
@@ -2811,7 +2819,9 @@ async def _run_agent_loop_impl(
             and not (response.tool_calls or response.truncated_tool_calls or response.oversized_tool_calls)
             and (
                 response.finish_reason == "missing_finish"
-                or (truncation_continuation_enabled and suspected_truncation)
+                # A child hands partial evidence back without requesting any
+                # continuation. Preserve that warning even when retries are off.
+                or suspected_truncation
                 or (response.content.strip() and response.finish_reason not in {"stop", "end_turn", "stop_sequence"})
             )
         )
@@ -3267,6 +3277,7 @@ async def _run_agent_loop_impl(
         # pending feedback, use the reply text of the same response (or the
         # receipt's summary when there is none) instead of asking the model
         # again just to repeat what it reported.
+        accepted_receipt = False
         receipt_calls = (
             prepared_tools.canonicalize_calls(response.tool_calls)
             if response.tool_calls else []
@@ -3312,6 +3323,7 @@ async def _run_agent_loop_impl(
             ):
                 # Accepted: the reply already streamed is the final answer.
                 # Without one, show the receipt's summary as the reply.
+                accepted_receipt = True
                 if not response.content.strip():
                     messages.append(Message(role="assistant", content=receipt_reply))
                     yield ContentEvent(content=receipt_reply)
@@ -3367,7 +3379,8 @@ async def _run_agent_loop_impl(
             # Only evaluate final-answer retries after processing pending work.
             async for event in apply_local_replies(step):
                 yield event
-            if not cancelled() and not _has_queued_injections() and _has_pending_turn_jobs():
+            waiting_for_jobs = _has_pending_turn_jobs()
+            if not cancelled() and not _has_queued_injections() and waiting_for_jobs:
                 async for park_event in _park_for_background_jobs(step + 1):
                     yield park_event
                 if not await run_checkpoint():
@@ -3375,13 +3388,14 @@ async def _run_agent_loop_impl(
                     return
                 async for event in apply_local_replies(step):
                     yield event
-            if cancelled() or _has_queued_injections() or _has_pending_turn_jobs():
-                elapsed = perf_counter() - step_start
-                total = perf_counter() - run_start
-                if hook_mgr.hooks:
-                    await hook_mgr.fire_step_end(step=step + 1, elapsed_seconds=elapsed, total_elapsed_seconds=total)
-                yield StepEnd(step=step + 1, elapsed_seconds=elapsed, total_elapsed_seconds=total)
-                continue
+            needs_continuation = (
+                truncation_continuation_enabled
+                and not child_handoff and not step_budget_exhausted
+                and truncation_continuations < max_truncation_continuations
+                and suspected_truncation
+            )
+            # New input takes priority over both retries and delivery checks.
+            resume = cancelled() or _has_queued_injections() or _has_pending_turn_jobs()
 
             # ── Suspected-truncation continuation (opt-in) ──
             # The provider reported a normal finish with no tool calls, but
@@ -3390,12 +3404,7 @@ async def _run_agent_loop_impl(
             # is already appended above, and we do NOT emit a DoneEvent, so
             # the continuation streams into the same prompt turn. Skipped for
             # short replies (legitimately end without punctuation).
-            if (
-                truncation_continuation_enabled
-                and not child_handoff and not step_budget_exhausted
-                and truncation_continuations < max_truncation_continuations
-                and suspected_truncation
-            ):
+            if not resume and needs_continuation:
                 truncation_continuations += 1
                 tail = response.content.rstrip()[-40:]
                 cont_text = truncation_continuation_text(tail)
@@ -3409,7 +3418,7 @@ async def _run_agent_loop_impl(
                 yield StepEnd(step=step + 1, elapsed_seconds=elapsed, total_elapsed_seconds=total)
                 continue
 
-            if visible_tool_call_total > 0 and not response.content.strip():
+            if not resume and visible_tool_call_total > 0 and not response.content.strip():
                 if (
                     not empty_final_answer_retry_injected
                     and has_next_step
@@ -3475,15 +3484,35 @@ async def _run_agent_loop_impl(
             # Capability checks are deterministic and cannot be waived by a
             # completion claim or a serialized tool result.
             # A budget wrap-up reports partial work; it does not claim completion.
-            if plan_approval_gate_enabled and not step_budget_exhausted:
-                # A proposal is not a completed delivery. Resume checks after consent.
-                await run_session_write(session_log, completion_checks.suspend)
-            completion_issues = (
-                [] if step_budget_exhausted or plan_approval_gate_enabled else await completion_checks.check()
-            )
-            async for event in apply_local_replies(step):
-                yield event
-            if cancelled() or _has_queued_injections() or _has_pending_turn_jobs():
+            completion_issues = None
+            if not resume:
+                if plan_approval_gate_enabled and not step_budget_exhausted:
+                    # A proposal is not a completed delivery. Resume checks after consent.
+                    await run_session_write(session_log, completion_checks.suspend)
+                elif not step_budget_exhausted:
+                    completion_issues = await completion_checks.check(defer_when=_has_user_followup)
+                async for event in apply_local_replies(step):
+                    yield event
+                resume = cancelled() or _has_queued_injections() or _has_pending_turn_jobs()
+            if resume:
+                # This marks a reply boundary only. Delivery checks apply to
+                # the task after the new input has been handled.
+                after_answer = (
+                    _has_user_followup() and not cancelled()
+                    and (accepted_receipt or response.finish_reason in ("stop", "end_turn"))
+                    and bool(response.content.strip()) and cleaned_content is None
+                    and not needs_continuation and not step_budget_exhausted and not plan_approval_gate_enabled
+                    and not waiting_for_jobs and not _has_pending_turn_jobs()
+                    and not (jobs is not None and jobs.pending)
+                )
+                elapsed = perf_counter() - step_start
+                total = perf_counter() - run_start
+                if hook_mgr.hooks:
+                    await hook_mgr.fire_step_end(step=step + 1, elapsed_seconds=elapsed, total_elapsed_seconds=total)
+                yield StepEnd(
+                    step=step + 1, elapsed_seconds=elapsed, total_elapsed_seconds=total,
+                    accepted_receipt=accepted_receipt and after_answer,
+                )
                 continue
             if completion_issues:
                 message = "Completion blocked: " + "\n".join(
@@ -3556,7 +3585,10 @@ async def _run_agent_loop_impl(
                         turn_id=memory_turn_id,
                     )
                 )
-            yield StepEnd(step=step + 1, elapsed_seconds=elapsed, total_elapsed_seconds=total)
+            yield StepEnd(
+                step=step + 1, elapsed_seconds=elapsed, total_elapsed_seconds=total,
+                accepted_receipt=accepted_receipt,
+            )
             proposal = await _build_proposal_event_with_plan()
             if proposal is not None:
                 yield proposal
@@ -3881,7 +3913,7 @@ async def run_agent_loop(
     max_parallel_tools: int = 8,
     parallel_tool_timeout_seconds: float | None = 900.0,
     provider_stale_seconds: float | None = None,
-    truncation_continuation_enabled: bool = True,
+    truncation_continuation_enabled: bool = False,
     max_truncation_continuations: int = 3,
     max_truncated_tool_call_retries: int = 3,
     truncated_tool_call_boost_cap: int = 32768,

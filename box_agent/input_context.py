@@ -270,7 +270,7 @@ def project_user_message(message):
     text = project_input_context(text, context)
     if record.get("image_result"):
         text += "\n\n" + record["image_result"]
-    if record.get("kind") == "user_supplement":
+    if record.get("kind") == "user_supplement" and not policy.get("after_answer"):
         text = format_injected_message(text)
     if policy.get("goal_objective"):
         text = (

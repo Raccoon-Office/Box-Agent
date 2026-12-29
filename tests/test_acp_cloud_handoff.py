@@ -140,6 +140,63 @@ async def test_handoff_persists_expanded_request_and_answer_and_local_chat_conti
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("payload", [
+    {"text": "Next question"},
+    {"prompt": [{"type": "text", "text": "Next question"}]},
+])
+async def test_handoff_leaves_new_supplements_for_next_local_turn(handoff_session, monkeypatch, payload):
+    adapter, session_id, llm = handoff_session
+    request = {"sessionId": session_id, "injectionId": "next", **payload}
+    receipts = []
+
+    async def stream(messages, tools=None, **kwargs):
+        if len(receipts) < 2:
+            receipts.append(await adapter.ext_method("inject", request))
+        yield StreamEvent(type="text", delta=llm.output)
+        yield StreamEvent(type="finish", finish_reason="stop")
+
+    monkeypatch.setattr(llm, "generate_stream", stream)
+    handoff = await send(adapter, session_id)
+    assert handoff.field_meta["cloudHandoff"] is True
+    assert receipts == [{"error": "no_active_turn", "injectionId": "next"}]
+    state = adapter._sessions[session_id]
+    assert state.inject_queue.empty()
+    assert not any("Next question" in str(m.content) for m in state.agent.messages)
+
+    llm.output = "Local answer."
+    local = await send(adapter, session_id, marker=False)
+    assert receipts[-1] == {"ok": True, "injectionId": "next", "status": "pending"}
+    assert len(local.field_meta["messageDisplay"]["finalMessageIds"]) == 2
+    assert sum(m.content == "Next question" for m in state.agent.messages) == 1
+
+
+@pytest.mark.asyncio
+async def test_handoff_receipt_only_selects_validated_json_even_with_internal_input(handoff_session, monkeypatch):
+    adapter, session_id, llm = handoff_session
+    outputs = ['{"instruction":"First","dependency_paths":[]}', llm.output]
+
+    async def stream(messages, tools=None, **kwargs):
+        if len(outputs) == 2:
+            # Exercise the receipt independently of the ACP input guard.
+            adapter._sessions[session_id].inject_queue.submit("Regenerate")
+        yield StreamEvent(type="text", delta=outputs.pop(0))
+        yield StreamEvent(type="finish", finish_reason="stop")
+
+    monkeypatch.setattr(llm, "generate_stream", stream)
+    response = await send(adapter, session_id)
+    assert response.field_meta["cloudHandoff"] is True and not outputs
+    ids = response.field_meta["messageDisplay"]["finalMessageIds"]
+    assert len(ids) == 1
+    body = "".join(
+        update.content.text for n in adapter._conn.updates
+        if (update := n.update).session_update == "agent_message_chunk"
+        and ((update.field_meta or {}).get("messageDisplay") or {}).get("messageId") in ids
+    )
+    assert body == llm.output
+    validate_cloud_handoff(body)
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("marker", [False, "true", 1, None])
 async def test_only_boolean_true_expands_handoff(handoff_session, marker):
     adapter, session_id, _ = handoff_session

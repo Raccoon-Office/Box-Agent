@@ -127,11 +127,9 @@ workspace_dir: "./workspace" # Working directory
 system_prompt_path: "system_prompt.md" # System prompt file (same config directory)
 analysis_prompt_path: "analysis_prompt.md" # Extra prompt for data_analysis sessions
 
-# Suspected-truncation continuation: if a reply ends mid-sentence while the
-# provider reports a normal finish (or omits it), inject a one-shot
-# continuation so the answer finishes within the same message. Detection is
-# conservative (only fires on a clearly unfinished ending). Default on.
-retry_on_suspected_truncation: true # Auto-continue a reply cut off mid-sentence
+# Opt in to continuing an apparently unfinished reply after a normal stop.
+# Explicit output limits are handled independently.
+retry_on_suspected_truncation: false
 context_resource_dedup_enabled: true # Session-local read_file receipts and reconstructable resource shedding
 max_truncation_continuations: 1 # Max continuations per turn (loop guard)
 

@@ -1184,6 +1184,7 @@ class SessionState(AgentSession):
 
     job_registry: BackgroundJobRegistry | None = field(default=None, init=False, repr=False)
     _prompt_in_progress: bool = field(default=False, init=False, repr=False)
+    _cloud_handoff_active: bool = field(default=False, init=False, repr=False)
     _prompt_finished: asyncio.Future[None] | None = field(default=None, init=False, repr=False)
     _history_edit_in_progress: bool = field(default=False, init=False, repr=False)
     _history_cancel_requested: bool = field(default=False, init=False, repr=False)
@@ -4305,6 +4306,7 @@ class BoxACPAgent:
         if state._prompt_in_progress or state.run_handle.is_active or state.needs_retirement:
             raise _session_busy_error(session_id)
         state._prompt_in_progress = True
+        state._cloud_handoff_active = handoff_template is not None
         state._prompt_turn_id = requested_turn_id
         state._last_prompt_turn_id = requested_turn_id
         state._user_stop_requested = False
@@ -4481,6 +4483,7 @@ class BoxACPAgent:
             if control.needs_runtime_replacement and not state._retired_after_cancel:
                 self._start_cancelled_retirement(session_id, state)
             state._prompt_in_progress = False
+            state._cloud_handoff_active = False
             state._prompt_turn_id = ""
             self._mcp_apps.observations.end_turn(session_id)
             if state._prompt_task is not None and state._prompt_task.done():
@@ -5821,18 +5824,6 @@ class BoxACPAgent:
         # 自动续跑可能替换阶段性回答，资源清理失败也可能改变最终状态。
         # 因此必须在这些步骤完成后确认；等待审批、失败或预算耗尽都不触发成功折叠。
         response_meta["history_revision_id"] = state.agent.session_log.current_revision() if state.agent.session_log else "initial"
-        response_meta["messageDisplay"] = message_display.receipt(
-            completed=(
-                not failed
-                and not waiting_for_user
-                and (cloud_handoff or state.pending_plan_approval is None)
-                and stop_reason == StopReason.END_TURN.value
-                and not autopilot.budget_exhausted
-                and not autopilot.no_progress_exhausted
-                and not wrap_up_incomplete
-            ),
-            duration_ms=duration_ms,
-        )
         if state.wrap_up_requested:
             response_meta["wrapUp"] = {"requested": True, "goalIncomplete": wrap_up_incomplete}
         if cloud_handoff:
@@ -5844,6 +5835,19 @@ class BoxACPAgent:
                 and acp_stop_reason == "end_turn"
                 and not wrap_up_incomplete
             )
+        response_meta["messageDisplay"] = message_display.receipt(
+            completed=(
+                not failed
+                and not waiting_for_user
+                and (response_meta["cloudHandoff"] if cloud_handoff else state.pending_plan_approval is None)
+                and stop_reason == StopReason.END_TURN.value
+                and not autopilot.budget_exhausted
+                and not autopilot.no_progress_exhausted
+                and not wrap_up_incomplete
+            ),
+            duration_ms=duration_ms,
+            include_previous=not cloud_handoff,
+        )
         if state.agent.goal is not None or autopilot.continuations > 0:
             response_meta["goalAutopilot"] = {
                 "enabled": auto_enabled,
@@ -6208,7 +6212,10 @@ class BoxACPAgent:
                 from box_agent.injections import submit_user_input
                 receipt = submit_user_input(
                     value, agent=state.agent, queue=state.inject_queue,
-                    active=state.turn_active, local_reply=local_reply, permission_engine=input_engine,
+                    # A handoff owns one JSON response. Keep receipt lookup for
+                    # retries, but leave new input with the host for its next turn.
+                    active=state.turn_active and not state._cloud_handoff_active,
+                    local_reply=local_reply, permission_engine=input_engine,
                     attachment_grants=preview or state.grant_store,
                 )
                 if preview is not None and not receipt.get("deduplicated"):

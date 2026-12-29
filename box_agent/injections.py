@@ -81,21 +81,26 @@ class MessageInjection:
     def receipt_visible(self) -> bool:
         return self.kind is InjectionKind.USER_SUPPLEMENT if self.user_visible is None else self.user_visible
 
-    def model_content(self) -> str:
+    def model_content(self, *, after_answer: bool = False) -> str:
         if self.input_facts is not None:
             return self.content
-        return _PROMPT_FORMATTERS[self.kind](
-            project_input_context(self.content, self.input_context or {}),
-        )
+        text = project_input_context(self.content, self.input_context or {})
+        if after_answer and self.kind is InjectionKind.USER_SUPPLEMENT:
+            return text
+        return _PROMPT_FORMATTERS[self.kind](text)
 
-    def apply(self, messages: list[Message]) -> InjectedMessageEvent:
+    def apply(self, messages: list[Message], *, after_answer: bool = False) -> InjectedMessageEvent:
         """Append the model message and return its matching host event."""
-        formatted = self.model_content()
+        facts = deepcopy(self.input_facts)
+        local_reply = (facts or {}).get("policy", {}).get("local_reply")
+        after_answer = after_answer and self.kind is InjectionKind.USER_SUPPLEMENT and local_reply is None
+        if after_answer and facts is not None:
+            # Keep the ordinary user message on replay, without changing the original input.
+            facts.setdefault("policy", {})["after_answer"] = True
         messages.append(Message(
-            role="user", source=self.source, content=formatted, input_facts=deepcopy(self.input_facts),
-            name=self.message_name,
+            role="user", source=self.source, content=self.model_content(after_answer=after_answer),
+            input_facts=facts, name=self.message_name,
         ))
-        local_reply = (self.input_facts or {}).get("policy", {}).get("local_reply")
         if isinstance(local_reply, str):
             # Preserve the reply in history without closing the pending model/tool round.
             messages.append(Message(role="assistant", content=local_reply, runtime_kind="local_reply"))
@@ -106,6 +111,7 @@ class MessageInjection:
             injection_id=self.injection_id,
             user_visible=self.receipt_visible,
             local_reply=local_reply if isinstance(local_reply, str) else None,
+            after_answer=after_answer,
         )
 
 
@@ -388,7 +394,8 @@ class InjectionManager(asyncio.Queue[Any]):
             self._statuses[injection.injection_id] = InjectionStatus.INJECTED
         return injection, event
 
-    async def aapply_next(self, messages, *, commit=None, cancelled=lambda: False, session_log=None):
+    async def aapply_next(self, messages, *, commit=None, cancelled=lambda: False, session_log=None,
+                          after_answer: bool = False):
         injection = parse_queued_injection(self.get_nowait())
         assert injection is not None
         temporary = []
@@ -406,7 +413,7 @@ class InjectionManager(asyncio.Queue[Any]):
             status = InjectionStatus.INJECTED
 
         try:
-            event = injection.apply(temporary)
+            event = injection.apply(temporary, after_answer=after_answer)
             if self.prepare_input is not None:
                 accept_input = await self.prepare_input(temporary[0], injection)
             # Reserve admission on the loop before yielding to the disk writer.

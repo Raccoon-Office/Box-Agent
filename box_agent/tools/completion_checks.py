@@ -185,7 +185,8 @@ class CompletionChecks:
             names.extend(name for name in getattr(gate, "required_tools", ()) if name not in names)
         return tuple(names)
 
-    async def check(self) -> list[CompletionIssue]:
+    async def check(self, *, defer_when: Callable[[], bool] | None = None) -> list[CompletionIssue] | None:
+        """Return None if superseded. Never record a partial pass or failure."""
         issues = list(self.failures)
         for name, gate in self.gates.items():
             try:
@@ -194,6 +195,8 @@ class CompletionChecks:
                 issue = CompletionIssue("COMPLETION_CHECK_FAILED", f"{name}: {exc}", False)
             if issue is not None:
                 issues.append(issue)
+            if defer_when is not None and defer_when():
+                return None
         if self.gates or issues:
             await self.context.arecord("completion.check", {
                 "passed": not issues,

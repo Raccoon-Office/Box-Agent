@@ -65,6 +65,7 @@ def test_injection_type_selects_framing_source_and_visibility(kind):
     assert asdict(event) == {
         "content": content, "injection_id": "receipt-1", "kind": kind.value,
         "user_visible": kind is InjectionKind.USER_SUPPLEMENT, "status": "injected", "local_reply": None,
+        "after_answer": False,
     }
     if kind is InjectionKind.USER_SUPPLEMENT:
         assert message.source == "user"
@@ -82,6 +83,19 @@ def test_injection_type_selects_framing_source_and_visibility(kind):
         else:
             assert message.content.startswith("The host runtime supplied")
             assert message.content.endswith("Runtime state update:\n" + content)
+
+
+@pytest.mark.parametrize("kind", list(InjectionKind))
+def test_only_user_supplements_become_ordinary_follow_ups_after_an_answer(kind):
+    injection = MessageInjection(kind, "Next question")
+    messages = []
+    event = injection.apply(messages, after_answer=True)
+    if kind is InjectionKind.USER_SUPPLEMENT:
+        assert event.after_answer
+        assert messages[0].content == "Next question"
+    else:
+        assert not event.after_answer
+        assert messages[0].content == injection.model_content()
 
 
 @pytest.mark.parametrize("item,kind,identifier,visible", [
