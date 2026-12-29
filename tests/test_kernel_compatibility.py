@@ -156,7 +156,7 @@ LOOP_SIGNATURE = (
     ("max_parallel_tools", inspect.Parameter.KEYWORD_ONLY, 8),
     ("parallel_tool_timeout_seconds", inspect.Parameter.KEYWORD_ONLY, 900.0),
     ("provider_stale_seconds", inspect.Parameter.KEYWORD_ONLY, None),
-    ("truncation_continuation_enabled", inspect.Parameter.KEYWORD_ONLY, True),
+    ("truncation_continuation_enabled", inspect.Parameter.KEYWORD_ONLY, False),
     ("max_truncation_continuations", inspect.Parameter.KEYWORD_ONLY, 3),
     ("max_truncated_tool_call_retries", inspect.Parameter.KEYWORD_ONLY, 3),
     ("truncated_tool_call_boost_cap", inspect.Parameter.KEYWORD_ONLY, 32768),
