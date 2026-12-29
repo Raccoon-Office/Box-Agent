@@ -123,10 +123,97 @@ async def test_one_shot_keeps_prior_notifications_separate_and_returns_all_resul
     assert code == 0 and result["artifacts"] == [] and not old.delivered
     receipt = "[D2 · W2] slow; [D3 · W3] fast"
     first, = session._requests.values()
-    assert first.result().text == (body + "\n\n" if body else "") + receipt
+    assert first.result().text == body
+    assert result["accepted"] == ["D2", "D3"]
     assert "OLD" not in result["final_content"] and receipt not in result["final_content"]
     assert result["final_content"].count("ANSWER") == int(bool(body))
     if body:
         assert result["final_content"].startswith(body + "\n")
         assert sum(m.content == body for m in session.histories["root"]) == 1
     assert all("finished " + name in result["final_content"] for name in ("fast", "slow"))
+
+
+@pytest.mark.parametrize("json_summary", [False, True])
+async def test_spoken_receipt_is_only_reply_text(tmp_path, monkeypatch, capsys, json_summary):
+    from box_agent.cli_orchestrator import run_cli
+    from tests.test_orchestrator_session import Gate, current, main_model, make, _reply
+
+    spoken = "[D2 · W1] 只读 stock.txt 并返回库存编号"
+
+    gate = Gate()
+
+    async def root(step, messages, tools):
+        if current(messages).content == "stock":
+            await gate.started.wait()
+            gate.release.set()
+            return _reply(spoken)
+        return main_model(step, messages, tools)
+
+    session = make(tmp_path, gate, root=root)
+    monkeypatch.setattr(sys, "stdin", io.StringIO("slow\nstock\n"))
+    async with asyncio.timeout(5):
+        assert await run_cli(session, task=None, json_summary=json_summary) == 0
+    first, second = (request.result() for request in session._requests.values())
+    assert first.accepted == ("D1",)
+    assert second.text == spoken and second.accepted == () and second.dispatches == ()
+    assert list(session.store.records) == ["D1"]
+    lines = capsys.readouterr().out.splitlines()
+    assert lines.count("[D1 · W1] slow — running") == 1
+    assert not any(line.startswith("[D1] [D1 · W1]") for line in lines)
+    assert [line for line in lines if "D2" in line] == [f"[{second.request_id[:8]}] {spoken}"]
+
+
+@pytest.mark.parametrize("mode", ["interactive", "text", "json"])
+async def test_cli_preserves_answers_and_reports_resumed_work(tmp_path, monkeypatch, capsys, mode):
+    from box_agent.cli_orchestrator import run_cli
+    from tests.test_orchestrator_session import Gate, make, _reply
+
+    def root(step, messages, tools):
+        if step == 1:
+            return _reply(tool_calls=[call("dispatch_worker", task="fast", title="Read")])
+        if step == 2:
+            return _reply("ANSWER", [call("resume_worker", worker_id="W1", task="continue", title="Check")])
+        return _reply("DONE")
+
+    session = make(tmp_path, Gate(), root=root)
+    monkeypatch.setattr(sys, "stdin", io.StringIO("start\n"))
+    task = None if mode == "interactive" else "start"
+    assert await run_cli(session, task=task, json_summary=mode == "json") == 0
+    output = capsys.readouterr().out
+    if mode == "json":
+        assert json.loads(output) == dict(success=True, final_content="ANSWER\nDONE",
+                                          artifacts=[], accepted=["D1", "D2"])
+    else:
+        lines = output.splitlines()
+        assert lines.count("[D1 · W1] Read — running") == 1
+        assert lines.count("[D2 · W1] Check — running") == 1
+        assert "[D1] [D1 · W1]" not in output and output.count("ANSWER") == 1
+        replies = [line for line in lines if not line.startswith(
+            ("Orchestrator ready.", "[D1 · W1] Read — ", "[D2 · W1] Check — ")
+        )]
+        assert replies == (["[D1] ANSWER", "[D2] DONE"] if mode == "interactive" else ["ANSWER", "DONE"])
+
+
+@pytest.mark.parametrize("mode", ["interactive", "text", "json"])
+@pytest.mark.parametrize("suppress", [True, False])
+async def test_filtered_dispatch_cli_never_reconstructs_title(tmp_path, monkeypatch, capsys, mode, suppress):
+    from box_agent.cli_orchestrator import run_cli
+    from tests.test_orchestrator_session import Gate, filtered_dispatch_session
+
+    gate = Gate()
+    gate.release.set()
+    session = filtered_dispatch_session(tmp_path, gate, suppress)
+    monkeypatch.setattr(sys, "stdin", io.StringIO("work\n"))
+    task = None if mode == "interactive" else "work"
+    assert await run_cli(session, task=task, json_summary=mode == "json") == 0
+    first, = session._requests.values()
+    assert first.result().accepted == ("D1",) and first.result().ack_body is None
+    output = capsys.readouterr().out
+    if mode == "json":
+        assert json.loads(output) == dict(success=True, final_content="safe\nDONE", artifacts=[], accepted=["D1"])
+    else:
+        # Registration emits live state before the tool result goes through the Hook.
+        lines = output.splitlines()
+        assert lines.count("[D1 · W1] SECRET — running") == 1
+        replies = [line for line in lines if not line.startswith(("Orchestrator ready.", "[D1 · W1] SECRET — "))]
+        assert replies == (["[D1] safe", "[D1] DONE"] if mode == "interactive" else ["safe", "DONE"])

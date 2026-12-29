@@ -12,7 +12,7 @@ from prompt_toolkit.patch_stdout import patch_stdout
 from prompt_toolkit.key_binding import KeyBindings
 
 from .agent_profiles import display_text
-from .orchestration_session import OrchestrationSession
+from .orchestration_session import OrchestrationSession, Reply
 
 
 def format_state(kind: str, data: dict[str, Any]) -> str:
@@ -71,8 +71,18 @@ async def run_cli(session: OrchestrationSession, *, task: str | None, json_summa
                   initial_goal: str | None = None) -> int:
     """Keep one editor open while short root runs and permission requests arrive."""
     def show(kind, data):
-        if not json_summary:
+        if not (task and json_summary):
             print(display_text(format_state(kind, data)), flush=True)
+
+    def show_reply(response: Reply) -> None:
+        # Live state already reported registration. Never rebuild filtered tool text.
+        if response.ack_body is not None and not response.text.strip():
+            return
+        if task:
+            print(response.text)
+        else:
+            label = ",".join(response.dispatches or response.accepted) or response.request_id[:8]
+            print(f"[{label}] {response.text}", flush=True)
 
     session.on_state = show
     if task:
@@ -92,22 +102,19 @@ async def run_cli(session: OrchestrationSession, *, task: str | None, json_summa
                 for r in results for dispatch_id in r.dispatches
             )
             if json_summary:
-                # A notification can itself trigger another automatic dispatch.
-                bodies = (r.text if r.ack_body is None else r.ack_body for r in results)
-                final = [body for body in bodies if body.strip()] or [first.text]
+                final = [r.text for r in results if r.text.strip()] or [first.text]
                 print(json.dumps(dict(success=success, final_content="\n".join(final),
-                                      artifacts=[a for r in results for a in r.artifacts]),
+                                      artifacts=[a for r in results for a in r.artifacts],
+                                      accepted=[did for r in results for did in r.accepted]),
                                  ensure_ascii=False))
             else:
                 for result in results:
-                    print(result.text)
+                    show_reply(result)
             return 0 if success else 1
 
         async def render():
             while True:
-                response = await session.replies.get()
-                label = ",".join(response.dispatches) or response.request_id[:8]
-                print(f"[{label}] {response.text}", flush=True)
+                show_reply(await session.replies.get())
 
         kb = KeyBindings()
 

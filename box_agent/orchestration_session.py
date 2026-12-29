@@ -64,9 +64,10 @@ class Reply:
     request_id: str
     text: str
     success: bool
-    dispatches: tuple[str, ...] = ()
+    dispatches: tuple[str, ...] = ()  # Completed dispatches reported to this turn.
     artifacts: list[dict[str, Any]] = field(default_factory=list)
     ack_body: str | None = None
+    accepted: tuple[str, ...] = ()  # New or resumed dispatches registered by this turn.
 
 
 @dataclass
@@ -204,7 +205,8 @@ class OrchestrationSession:
                 if self.closed:
                     break
                 response = Reply(key, result.content or result.error or "", result.success, ids,
-                                 [a for r in rows for a in r.artifacts], ack_body=scope.ack_body)
+                                 [a for r in rows for a in r.artifacts], ack_body=scope.ack_body,
+                                 accepted=tuple(scope.accepted_dispatches))
                 saved = [r for r in rows if r.dispatch_id not in self._unsaved_results]
                 if saved and result.success:
                     await self.store.append("delivered", {"dispatches": [r.dispatch_id for r in saved]})
@@ -213,10 +215,12 @@ class OrchestrationSession:
             except asyncio.CancelledError:
                 if self.closed:
                     raise
-                response = Reply(key, "Reply interrupted. Check /status for running work.", False, ids)
+                response = Reply(key, "Reply interrupted. Check /status for running work.", False, ids,
+                                 accepted=tuple(scope.accepted_dispatches))
             except Exception as exc:
                 _log.exception("Root reply failed")
-                response = Reply(key, f"Reply failed ({type(exc).__name__}). Check /status.", False, ids)
+                response = Reply(key, f"Reply failed ({type(exc).__name__}). Check /status.", False, ids,
+                                 accepted=tuple(scope.accepted_dispatches))
             finally:
                 self.root = None
             self.replies.put_nowait(response)
@@ -361,6 +365,7 @@ class OrchestrationSession:
             row.status, row.activity, row.ended = "cancelled", "Not started", now()
             self._check_idle()
             raise
+        scope.accepted_dispatches.append(row.dispatch_id)
         self.emit("accepted", row.short())
         return branch
 

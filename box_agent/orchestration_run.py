@@ -82,6 +82,7 @@ class Conversation:
     queries: dict[str, tuple[str, str]] = field(default_factory=dict)
     pending: set[str] = field(default_factory=set)
     ack_body: str | None = None
+    accepted_dispatches: list[str] = field(default_factory=list)
     registry: BackgroundJobRegistry | None = None
     background: dict[str, tuple[str, BackgroundJob]] = field(default_factory=dict)
     step: int = 0
@@ -293,7 +294,7 @@ class Conversation:
             queue = InjectionManager()
             queue.request_injections = self.injections
             auto_ack = self.role == Role.ORCHESTRATOR and session.auto_ack_dispatches
-            accepted: list[str] | None = None
+            ack_count: int | None = None
             bodies: list[str] = []
 
             def dispatch_ack(step: int) -> str | None:
@@ -305,15 +306,14 @@ class Conversation:
                         body = "\n".join(b["text"] for b in body if b.get("type") == "text")
                     if body.strip():
                         bodies.append(body)
-                if not accepted or self.control.cancelled:
+                if not ack_count or self.control.cancelled:
                     return None
-                # Only the receipt is new history. The original assistant message
-                # already holds any answer accompanying the committed tool batch.
-                assistant = messages[-len(accepted) - 1]
-                if assistant.role != "assistant" or len(assistant.tool_calls or ()) != len(accepted):
+                assistant = messages[-ack_count - 1]
+                if assistant.role != "assistant" or len(assistant.tool_calls or ()) != ack_count:
                     return None
                 self.ack_body = "\n\n".join(bodies)
-                return "; ".join(accepted)
+                # Close the tool exchange without teaching the model a CLI receipt format.
+                return "Accepted."
 
             events = run_agent_loop(
                 stop_after_step=dispatch_ack if auto_ack else None,
@@ -337,7 +337,7 @@ class Conversation:
                 try:
                     async for event in events:
                         if isinstance(event, StepStart):
-                            accepted = [] if auto_ack else None
+                            ack_count = 0 if auto_ack else None
                             self.step = event.step
                             self.progress(f"Model step {self.step}")
                         if self.log and isinstance(event, (StepStart, StepEnd, DoneEvent)):
@@ -364,13 +364,13 @@ class Conversation:
                                 self.progress("Background job started: " + name)
                             elif self.row:
                                 self.row.record_result(name, executed=event.executed, success=event.success)
-                            if accepted is not None:
+                            if ack_count is not None:
                                 if (event.executed and event.success and not event.hook_text_modified
                                         and name in ("dispatch_worker", "resume_worker")
                                         and raw.get("dispatch_id") and raw.get("worker_id") and raw.get("title")):
-                                    accepted.append(f"[{raw['dispatch_id']} · {raw['worker_id']}] {raw['title']}")
+                                    ack_count += 1
                                 else:
-                                    accepted = None
+                                    ack_count = None
                             if event.tool_call_id not in self.pending:
                                 continue
                             self.pending.remove(event.tool_call_id)
@@ -392,9 +392,11 @@ class Conversation:
                         elif isinstance(event, DoneEvent):
                             terminal = True
                             success = event.stop_reason == StopReason.END_TURN
-                            text = event.final_content
-                            if self.ack_body and success:
-                                text = self.ack_body + "\n\n" + text
+                            if success and self.ack_body is not None:
+                                text = self.ack_body
+                            else:
+                                self.ack_body = None
+                                text = event.final_content
                             result = ToolResult(success=success, content=text,
                                                 error=None if success else result.error or event.stop_reason.value)
                 except BaseException:

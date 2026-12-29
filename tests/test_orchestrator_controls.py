@@ -509,12 +509,13 @@ async def test_registration_failure_is_durable_and_does_not_occupy_slot(tmp_path
         async with make(tmp_path, Gate(), log=log, capacity=1) as session:
             with monkeypatch.context() as patch:
                 patch.setattr(session.registry, "start_coroutine_job", fail)
-                assert "UNAVAILABLE" in (await session.submit("first")).text
+                failed = await session.submit("first")
+                assert "UNAVAILABLE" in failed.text and failed.accepted == ()
             await asyncio.wait_for(session.wait_idle(), 2)
             assert not session.branches
             row = DelegationStore(log).records["D1"]
             assert row.status == "failed" and row.ended and not row.started
-            assert "D2" in (await session.submit("second")).text
+            assert (await session.submit("second")).accepted == ("D2",)
             await asyncio.wait_for(session.wait_idle(), 2)
     finally:
         log.close()
@@ -854,7 +855,7 @@ async def test_registration_cancel_releases_capacity_and_propagates(tmp_path, mo
             patch.setattr(session.registry, "start_coroutine_job", cancel)
             with pytest.raises(asyncio.CancelledError, match="registration"):
                 await session.invoke(scope, "dispatch_worker", {"task": "first"}, None)
-        assert not session.branches
+        assert not scope.accepted_dispatches and not session.branches
         await asyncio.wait_for(session.wait_idle(), 1)
-        assert "D2" in (await session.submit("second")).text
+        assert (await session.submit("second")).accepted == ("D2",)
         await asyncio.wait_for(session.wait_idle(), 3)

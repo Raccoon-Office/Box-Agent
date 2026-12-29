@@ -98,13 +98,15 @@ async def test_follow_up_while_first_dispatch_is_blocked(tmp_path, persistent):
     try:
         async with asyncio.timeout(10), make(tmp_path, gate, log=log) as session:
             first = await session.submit("slow", "a")
-            assert first.text == "[D1 · W1] slow"
+            assert first.text == "" and first.accepted == ("D1",) and first.dispatches == ()
             primary = session.models.clients["primary"]
             assert len(primary.calls) == 1
             await asyncio.wait_for(gate.started.wait(), 2)
             assert (await session.submit("question")).text == "independent answer"
-            assert "D2" in (await session.submit("fast", "b")).text
-            assert "finished fast" in (await reply_for(session, "b")).text
+            assert (await session.submit("fast", "b")).accepted == ("D2",)
+            notice = await reply_for(session, "b")
+            assert notice.dispatches == ("D2",) and notice.accepted == ()
+            assert "finished fast" in notice.text
             assert not gate.release.is_set() and session.branches["D1"]
             gate.release.set()
             assert "finished slow" in (await reply_for(session, "a")).text
@@ -116,10 +118,11 @@ async def test_follow_up_while_first_dispatch_is_blocked(tmp_path, persistent):
                 "user", "assistant", "tool", "assistant", "user", "assistant",
                 "user", "assistant", "tool", "assistant", "user", "assistant", "user", "assistant",
             ]
-            assert history[3].content == first.text
+            assert history[3].content == history[9].content == "Accepted."
+            assert all("[D1 · W1]" not in str(m.content) for m in history if m.role == "assistant")
             assert history[10].source == history[12].source == "runtime"
             for request in (primary.calls[1], primary.calls[3]):
-                check_provider_messages(request, first.text)
+                check_provider_messages(request, "Accepted.")
         if log:
             log.close()
             log = SessionLog.open(tmp_path, session_id="test", cwd=tmp_path)
@@ -127,7 +130,10 @@ async def test_follow_up_while_first_dispatch_is_blocked(tmp_path, persistent):
             assert [e["data"]["reason"] for e in log.events_of_type("turn/end")] == [
                 {"kind": "completed"}] * 5
             async with make(tmp_path, gate, log=log) as session:
-                assert "[D3 · W1]" in (await session.submit("continue", "next")).text
+                resumed = await session.submit("continue", "next")
+                assert resumed.text == "" and resumed.accepted == ("D3",)
+                assert session.store.records["D3"].worker_id == "W1"
+                check_provider_messages(session.models.clients["primary"].calls[0], "Accepted.")
                 assert "context restored" in (await reply_for(session, "next")).text
                 assert len(session.models.clients["primary"].calls) == 2
     finally:
@@ -167,7 +173,8 @@ async def test_dispatch_ack_model_calls_and_body(tmp_path, enabled, expected):
     async with make(tmp_path, gate, root=root, auto_ack_dispatches=enabled) as session:
         reply = await session.submit("question and work")
         assert len(session.models.clients["primary"].calls) == expected
-        assert reply.text == ("The answer is 42.\n\n[D1 · W1] slow" if enabled else "model receipt")
+        assert reply.accepted == ("D1",)
+        assert reply.text == ("The answer is 42." if enabled else "model receipt")
         gate.release.set()
         await asyncio.wait_for(session.wait_idle(), 3)
 
@@ -189,9 +196,9 @@ async def test_only_all_successful_dispatches_short_circuit(tmp_path, extra):
     async with make(tmp_path, Gate(), root=root) as session:
         reply = await session.submit("pair")
         if extra.id == "second":
-            assert reply.text == "[D1 · W1] slow; [D2 · W2] other"
+            assert reply.accepted == ("D1", "D2") and reply.text == ""
         else:
-            assert reply.text == "continued"
+            assert reply.accepted == ("D1",) and reply.text == "continued"
 
 
 @pytest.mark.parametrize("include_success", [False, True])
@@ -351,11 +358,11 @@ async def test_dispatch_lifecycle_and_mixed_answer_history(tmp_path, enabled, pe
             first = await session.submit("both")
             assert lifecycle == (["start", 1, "end_turn"] if enabled else ["start", 1, 2, "end_turn"])
             history = log.replay().messages if log else session.histories["root"]
-            receipt = "[D1 · W1] slow"
             assert [m.content for m in history if m.role == "assistant"] == [
-                "ANSWER", receipt if enabled else "manual",
+                "ANSWER", "Accepted." if enabled else "manual",
             ]
-            assert first.text == ("ANSWER\n\n" + receipt if enabled else "manual")
+            assert first.accepted == ("D1",)
+            assert first.text == ("ANSWER" if enabled else "manual")
             if log:
                 assert [e["data"]["reason"]["kind"] for e in log.events_of_type("turn/end")] == ["completed"]
             gate.release.set()
@@ -365,8 +372,41 @@ async def test_dispatch_lifecycle_and_mixed_answer_history(tmp_path, enabled, pe
             log.close()
 
 
-@pytest.mark.parametrize("suppress", [True, False])
-async def test_filtered_dispatch_never_synthesizes_original_title(tmp_path, suppress):
+async def test_root_cancel_during_auto_ack_keeps_terminal_text_and_dispatch(tmp_path):
+    from box_agent.events import StopReason
+
+    entered = asyncio.Event()
+    gate = Gate()
+    reasons = []
+
+    class Observer:
+        async def on_done(self, *, stop_reason, **kwargs):
+            if asyncio.current_task() is session._reader:
+                reasons.append(stop_reason)
+                if stop_reason == StopReason.END_TURN:
+                    entered.set()
+                    await gate.release.wait()
+
+    def root(step, messages, tools):
+        if step == 1:
+            return _reply("ANSWER", [call("dispatch_worker", task="slow")])
+        return _reply("DONE")
+
+    async with asyncio.timeout(5), make(tmp_path, gate, root=root, hooks=[Observer()]) as session:
+        pending = session.submit("both")
+        await entered.wait()
+        assert session.root.ack_body == "ANSWER"
+        session.root.control.request_cancel()
+        reply = await pending
+        assert reasons == [StopReason.END_TURN, StopReason.CANCELLED]
+        assert reply.success is False and reply.ack_body is None
+        assert reply.text == "Task cancelled by user."
+        assert reply.accepted == ("D1",)
+        gate.release.set()
+        await session.wait_idle()
+
+
+def filtered_dispatch_session(tmp_path, gate, suppress):
     from box_agent.kernel.hook_types import ResultTextDecision
     from box_agent.plugins.hooks import HookSpec
     from tests.test_hook_plugins import plugin
@@ -379,12 +419,18 @@ async def test_filtered_dispatch_never_synthesizes_original_title(tmp_path, supp
     def root(step, messages, tools):
         if step == 1:
             return action("dispatch_worker", task="slow", title="SECRET")
-        return _reply("safe")
+        return _reply("safe" if step == 2 else "DONE")
 
     descriptor = plugin([HookSpec("filter", ("tool.after_execution",), "result_text", filter_text)])
+    return make(tmp_path, gate, root=root, plugins=(descriptor,))
+
+
+@pytest.mark.parametrize("suppress", [True, False])
+async def test_filtered_dispatch_never_synthesizes_original_title(tmp_path, suppress):
     gate = Gate()
-    async with make(tmp_path, gate, root=root, plugins=(descriptor,)) as session:
+    async with filtered_dispatch_session(tmp_path, gate, suppress) as session:
         first = await session.submit("work")
+        assert first.accepted == ("D1",)
         assert first.text == "safe" and first.ack_body is None
         assert len(session.models.clients["primary"].calls) == 2
         assert "SECRET" not in str([m.content for m in session.histories["root"]])
@@ -623,8 +669,59 @@ async def test_mixed_answer_survives_mid_turn_compaction(tmp_path, monkeypatch):
         session.histories["root"] = [Message(role="assistant", content="OLD") for _ in range(6)]
         first = await session.submit("both")
         gate.release.set()
-        assert first.text == "FIRST\n\nSECOND\n\n[D1 · W1] slow"
+        assert first.accepted == ("D1",)
+        assert first.text == "FIRST\n\nSECOND"
         assert [m.content for m in session.histories["root"] if m.role == "assistant"] == [
-            "SECOND", "[D1 · W1] slow",
+            "SECOND", "Accepted.",
         ]
         await asyncio.wait_for(session.wait_idle(), 4)
+
+
+@pytest.mark.parametrize("enabled", [True, False])
+async def test_acceptance_spans_mixed_and_dispatch_only_steps(tmp_path, enabled):
+    def root(step, messages, tools):
+        if step == 1:
+            return _reply("FIRST", [call("list_workers"), call("dispatch_worker", tag="a", task="slow")])
+        if step == 2:
+            return _reply("SECOND", [call("dispatch_worker", tag=k, task=k) for k in ("b", "c")])
+        return _reply("manual")
+
+    async with make(tmp_path, Gate(), root=root, auto_ack_dispatches=enabled) as session:
+        reply = await session.submit("three tasks")
+        assert reply.accepted == ("D1", "D2", "D3")
+        assert reply.text == ("FIRST\n\nSECOND" if enabled else "manual")
+
+
+async def test_full_session_does_not_accept_follow_up(tmp_path):
+    async with make(tmp_path, Gate(), capacity=1) as session:
+        assert (await session.submit("slow")).accepted == ("D1",)
+        refused = await session.submit("fast")
+        assert "BUSY" in refused.text and refused.accepted == ()
+        assert list(session.store.records) == ["D1"]
+
+
+@pytest.mark.parametrize("error", [asyncio.CancelledError, RuntimeError])
+async def test_root_interruption_keeps_registered_dispatch(tmp_path, monkeypatch, error):
+    from contextlib import aclosing
+    from box_agent import orchestration_run
+    from box_agent.events import ToolCallResult
+
+    loop = orchestration_run.run_agent_loop
+
+    async def interrupt(**kwargs):
+        async with aclosing(loop(**kwargs)) as events:
+            async for event in events:
+                if isinstance(event, ToolCallResult) and event.tool_name == "dispatch_worker":
+                    raise error("after registration, before acknowledgement")
+                yield event
+
+    monkeypatch.setattr(orchestration_run, "run_agent_loop", interrupt)
+    gate = Gate()
+    async with make(tmp_path, gate) as session:
+        reply = await session.submit("slow")
+        assert not reply.success and reply.accepted == ("D1",)
+        assert "D1" in session.branches
+        gate.release.set()
+        notice = await reply_for(session, reply.request_id)
+        assert notice.dispatches == ("D1",) and notice.accepted == ()
+        assert "finished slow" in notice.text

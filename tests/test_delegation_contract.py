@@ -23,13 +23,13 @@ def test_workspace_and_minimal_role_prompts(tmp_path):
     root = system_prompt(session, Role.ORCHESTRATOR)
     assert workspace in root and "Worker available tools: read_file" in root
     rules = " ".join(root.split())
-    specific, rest = rules.split("apply the first matching rule: 1. ")[1].split(" 2. ")
-    missing, fallback = rest.split(" 3. ")
-    assert "specific path or location" in specific and "verify it within current permissions" in specific
-    assert "even if the user says it was not uploaded" in specific
-    assert "Only if no location was given" in missing and "has not been uploaded or provided" in missing
-    assert "ask for the file or its path without guessing or searching" in missing
-    assert "attachment metadata is absent" in fallback and "inspect the shared workspace" in fallback
+    assert "Shared workspace files may exist without attachment metadata" in rules
+    assert "never assume they are missing" in rules
+    assert "Only if the user explicitly says the file is not yet uploaded or provided" in rules
+    assert "and gives no filename or path, ask for the file or path without searching" in rules
+    assert "Otherwise, for any filename, path or local material, immediately send a worker" in rules
+    assert "check the shared workspace and proceed within current permissions, even if the file was not uploaded" in rules
+    assert "Only claim background work is scheduled after dispatch_worker or resume_worker returns success." in rules
     for role in (Role.WORKER, Role.SPECIALIST):
         assert system_prompt(session, role) == PROMPTS[role] + "\n" + workspace
 
@@ -360,6 +360,7 @@ async def test_call_id_replay_capacity_and_poll_guard(tmp_path):
         assert (await send("other")).raw_output["error"]=="INVALID_ARGUMENTS"
         await gate.started.wait()
         assert (await tools["dispatch_worker"].execute(task="fast")).raw_output["error"]=="BUSY"
+        assert scope.accepted_dispatches == ["D1"]
         for _ in range(2):
             detail=await tools["get_worker_result"].execute(dispatch_id="D1")
         assert "Unchanged" in detail.raw_output["activity"]

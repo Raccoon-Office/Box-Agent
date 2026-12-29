@@ -55,7 +55,7 @@ async def workload(root: Path, seconds: int):
                                                allow_full_access=False, default_timeout_seconds=25)
             session.catalog["job_output"] = JobOutputTool()
             first = await session.submit("slow", "original")
-            assert "D1" in first.text
+            assert first.accepted == ("D1",)
             async with asyncio.timeout(8):
                 while not (root / "orders.csv").exists():
                     assert "D1" in session.branches, session.store.records["D1"].text
