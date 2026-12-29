@@ -7,6 +7,12 @@ prompt stable during ordinary discovery. Tool and Skill definitions arrive in
 messages. Compaction, history edits, model changes and policy changes can rebuild
 the prefix.
 
+When registered and allowed, `report_execution_result` is a native tool from
+the first request in all three versions. File-producing turns should call it
+with the final reply. A completed report needs changes, passed checks and
+evidence for each criterion. A rejected completion can be corrected once
+before further completed attempts require new progress.
+
 ## Named discovery in version 3
 
 No configuration is needed. For compatibility, `agent.tool_interface_version`

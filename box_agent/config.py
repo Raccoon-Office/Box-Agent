@@ -394,7 +394,7 @@ class ToolsConfig(BaseModel):
     enable_bash: bool = True
     enable_todo: bool = True  # Task tracking for multi-step workflows
     enable_sub_agent: bool = True  # Sub-agent for isolated context execution
-    # Offer receipts and MCP App follow-ups on trigger, device operations beyond
+    # Offer MCP App follow-ups on trigger, device operations beyond
     # device_list on search, and image generation and delegation on demand in v2.
     # False always offers these tools.
     on_demand_tool_exposure: bool = True

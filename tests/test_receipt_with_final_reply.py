@@ -307,7 +307,8 @@ async def test_two_receipts_in_one_batch_publish_only_once(tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_on_demand_receipt_shares_retry_limit_and_recovers_next_turn(tmp_path):
+@pytest.mark.parametrize("legacy", [False, True], ids=["native", "legacy-discovery"])
+async def test_receipt_shares_retry_limit_and_recovers_next_turn(tmp_path, monkeypatch, legacy):
     import json
     from collections import OrderedDict
 
@@ -322,15 +323,28 @@ async def test_on_demand_receipt_shares_retry_limit_and_recovers_next_turn(tmp_p
     manager.enable_stable_prefix(search)
     receipt = ReportExecutionResultTool()
     tools = {t.name: t for t in (receipt, search, CallTool())}
-    DefaultToolEngine(tools=tools, tool_exposure=manager).prepare_tools()
-    found = await search.execute(tool_names=[receipt.name])
-    manager.record_search_result("find", found.content)
-    manager.acknowledge_search_results([Message(
-        role="tool", name="tool_search", tool_call_id="find", content=found.content,
-    )])
-    ref = json.loads(found.content)["activated"][0]["tool_ref"]
+    if legacy:
+        # Exercise a host still routing the receipt through a v2 reference.
+        from box_agent.tools import local_tool_exposure
 
-    def routed(arguments, call_id):
+        monkeypatch.setattr(local_tool_exposure, "V2_DISCOVERABLE_LOCAL_NAMES",
+                            local_tool_exposure.V2_DISCOVERABLE_LOCAL_NAMES | {receipt.name})
+    prepared = DefaultToolEngine(tools=tools, tool_exposure=manager).prepare_tools()
+    assert (receipt.name in prepared.targets) is not legacy
+    found = await search.execute(tool_names=[receipt.name])
+    activated = json.loads(found.content)["activated"]
+    if legacy:
+        manager.record_search_result("find", found.content)
+        manager.acknowledge_search_results([Message(
+            role="tool", name="tool_search", tool_call_id="find", content=found.content,
+        )])
+        ref = activated[0]["tool_ref"]
+    else:
+        assert not activated
+
+    def submit(arguments, call_id):
+        if not legacy:
+            return reply_with_receipt("", arguments, call_id)
         return LLMResponse(content="", finish_reason="tool_calls", tool_calls=[ToolCall(
             id=call_id, type="function", function=FunctionCall(
                 name="call_tool", arguments={"tool_ref": ref, "arguments_json": json.dumps(arguments)},
@@ -345,15 +359,15 @@ async def test_on_demand_receipt_shares_retry_limit_and_recovers_next_turn(tmp_p
         )]
 
     events = await turn(
-        routed(MISSING_EVIDENCE, "a"), reply_with_receipt("", MISSING_EVIDENCE, "b"),
-        routed(COMPLETED, "c"), routed(PARTIAL, "d"),
+        submit(MISSING_EVIDENCE, "a"), reply_with_receipt("", MISSING_EVIDENCE, "b"),
+        submit(COMPLETED, "c"), submit(PARTIAL, "d"),
     )
     results = [e for e in events if isinstance(e, ToolCallResult)]
     assert [r.success for r in results] == [False, False, False, True]
     assert "criteria_evaluations" in results[0].error and "Stop retrying completed" in results[2].error
     assert results[-1].raw_output["outcome"] == "partial"
-    assert json.loads((await search.execute(tool_names=[receipt.name])).content)["activated"]
-    events = await turn(routed(COMPLETED, "e"))
+    assert bool(json.loads((await search.execute(tool_names=[receipt.name])).content)["activated"]) is legacy
+    events = await turn(submit(COMPLETED, "e"))
     assert next(e for e in events if isinstance(e, ToolCallResult)).success
 
 

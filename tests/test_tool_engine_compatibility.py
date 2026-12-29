@@ -217,7 +217,7 @@ _COMPACT_EXECUTOR_DESCRIPTIONS = json.loads(
 )
 _C5_DISCOVERABLE = {
     "append_file", "query_jsonl", "sandbox_status",
-    "mcp_config", "report_execution_result",
+    "mcp_config",
     "todo_read", "todo_write", "goal_read", "goal_write",
     "memory_read", "memory_search", "memory_write", "memory_list_corrections", "memory_write_correction", "memory_supersede_correction", "memory_delete_correction", "obsidian_create_note",
     "obsidian_update_note", "obsidian_daily_note", "search_skillhub", "install_skillhub_skill",
@@ -783,7 +783,6 @@ async def test_setup_capability_matrix_preserves_exact_tools_and_schemas(
     expected_direct = (expected - _C5_DISCOVERABLE) | {"tool_search"}
     if "read_file" in expected:
         expected_direct.add("query_jsonl")
-    # Host-owned processes now receive the receipt on demand (on_demand_tool_exposure).
     assert agent.mcp_tool_exposure.prepare_tools(list(agent.tools.values())).offered_names == expected_direct
     # Agent must retain each actual setup object, including last-wins helpers.
     assembled_by_name = {tool.name: tool for tool in assembly.tools}

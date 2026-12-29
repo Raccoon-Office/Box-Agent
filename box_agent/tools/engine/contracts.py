@@ -165,6 +165,9 @@ class PreparedTools:
                 return result, True, "Invalid call_tool arguments: expected only name (string) and arguments (object)."
             name = args["name"]
             if name not in self.routed_targets:
+                # Restored conversations may still contain the old named receipt wrapper.
+                if name == "report_execution_result" and name in self.targets:
+                    return result, True, f"Call '{name}' directly with its arguments on the next step."
                 return result, True, f"Tool '{name}' is unavailable. Search by exact name and use the returned schema on the next step."
             try:
                 result.function.arguments = copy_data(freeze_data(args["arguments"]))

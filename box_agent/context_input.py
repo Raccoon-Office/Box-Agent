@@ -601,7 +601,7 @@ class DefaultContextEngine:
         memory = self._memory_history
         memory_updates = memory.updates(messages) if memory is not None and memory.system_day is None else ()
         history = [*messages, *history_updates] if history_updates else messages
-        history = without_native_descriptions(history, prepared_tools.native_route_names)
+        history = without_native_descriptions(history, prepared_tools)
         input_records = [m.input_facts for m in messages
                          if m.input_facts and requires_input_contract(m.input_facts)
                          and "local_reply" not in m.input_facts.get("policy", {})]

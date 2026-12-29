@@ -6,6 +6,20 @@ must compare with the current target branch: compatibility, migration,
 security, release, rollback, and follow-up constraints. It is not a changelog
 of every commit.
 
+## 2026-12-29 — Native execution reports
+
+The [tool interface](../stable-tool-context.md) now offers a registered,
+allowed `report_execution_result` directly, including when on-demand exposure
+is enabled. This changes discovery on the `8bb2a8de` baseline and preserves
+the [receipt validation and correction limits](#2026-12-22--execution-receipts).
+Old catalog and search entries lose duplicate definitions only in model
+requests. Session logs and the host result format require no migration.
+
+Verify with `tests/test_execution_result_prompt.py` and
+`tests/test_receipt_with_final_reply.py`. Short conversations can carry more
+input tokens. Revert the exposure and history projection changes together
+to return to on-demand discovery.
+
 ## 2026-12-28 — Delivery checks and spreadsheet workflow
 
 This replaces the experiment in [PR #572](https://github.com/Raccoon-Office/Box-Agent/pull/572).
@@ -808,7 +822,7 @@ decision, read those entries together.
 | Area | Affected paths or keywords | Current effective decision | Relationship | Details |
 | --- | --- | --- | --- | --- |
 | Tool concurrency | `is_concurrency_safe`, `tools/engine/` | Group compatible neighbors and commit in order. | Separates read concurrency from plugin offers. | [Concurrent tool groups](#2026-12-25--concurrent-tool-groups) |
-| Execution receipts | `report_execution_result`, `ExecutionReview` | Require evidence per outcome and limit repeated submissions. | Extends the final reply behavior in `363ba212`. | [Execution receipts](#2026-12-22--execution-receipts) |
+| Execution receipts | `report_execution_result`, `ExecutionReview` | Offer the report directly and keep outcome-specific evidence and correction limits. | Extends [execution receipts](#2026-12-22--execution-receipts). | [Native execution reports](#2026-12-29--native-execution-reports) |
 | Cloud standard plugins v1 | `standard_plugin_cloud.py`, `standardPluginCloud`, `standardCloudFailure` | Launch from a verified copy; match the activation before reporting readiness or failure. | Extends user resources; paired rollout and withdrawal required. | [Cloud projection v1](../integration/acp-sdk-0.12.md#云端标准插件-v1), [rollout](#standard-plugin-import-and-live-updates) |
 | Local plugin progress | `plugin_progress.py`, `required_tools`, `com.raccoon/viewResources` | Explicit one-way child updates and optional per-result resource lists. | Extends saved App panels without changing existing tools. | [Progress and per-card reads](#2026-12-20--local-plugin-progress-and-per-card-reads) |
 | Standard plugin Apps | `aux_pane`, `preferredDisplayMode`, `mcp_apps.py` | Preserve the optional panel hint per saved call; never infer access. | Extends composer projection; requires paired host support. | [App panels](#standard-plugin-app-panels) |
