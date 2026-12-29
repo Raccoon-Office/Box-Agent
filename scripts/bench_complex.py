@@ -3,8 +3,8 @@
 uv run python -m scripts.bench_complex --output /private/path/to/results
 Run standalone on an isolated host. Real tools can run model-written code and
 send requests to external services. Use a separate output directory per setup.
-Results include full session logs and traces. Keep them private. Only the two
-configured API keys are masked. Depth starts at zero for the root. Worker tokens
+Results include full session logs and traces. Keep them private. Only configured and
+override API keys are masked. Depth starts at zero for the root. Worker tokens
 include specialists, as in bench_orchestrator.
 """
 from __future__ import annotations
@@ -35,7 +35,7 @@ from PIL import Image
 if __name__ == "__main__" and not __package__:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from box_agent import LLMClient
+from box_agent import LLMClient, session_log
 from box_agent.config import Config
 from box_agent.events import DoneEvent, ErrorEvent, StepStart, StopReason, ToolCallResult, ToolCallStart
 from box_agent.llm.worker_models import WorkerModels
@@ -55,7 +55,7 @@ from box_agent.tools.setup import add_workspace_tools, await_mcp_tools, initiali
 from box_agent.tools.skill_loader import SkillSelector, move_skill_slot_to_end
 from box_agent.tools.skill_scratch import acleanup_skill_scratch_dir
 from box_agent.tools.skill_tool import create_skill_tools
-from scripts.bench_orchestrator import BenchTrace, Case, orchestrated
+from scripts.bench_orchestrator import BenchTrace, Case, add_model_args, model_overrides, orchestrated
 from scripts.probe_orchestrator import CURRENT, Meter, recording
 
 CONFIG_DIR = Path("/Users/wangbo4/Library/Application Support/office-raccoon/agent/config")
@@ -550,6 +550,7 @@ def make_client(cfg):
 async def setup_batch(args, stack):
     # MCP connections and server registrations are process-wide. Load once, before
     # starting concurrent trials. The explicit host path bypasses managed bootstrap.
+    overrides = model_overrides(args)
     tmp = Path(stack.enter_context(TemporaryDirectory()))
     mcp = tmp / "mcp.json"
     servers = json.loads((args.config_dir / "mcp.system.json").read_text(encoding="utf-8"))["mcpServers"]
@@ -574,8 +575,20 @@ async def setup_batch(args, stack):
     config.tools.mcp.playwright_per_session_context = True
     config.plugins["cua"] = {"runtime": {"enabled": False}}
     config.agent.max_steps = None if args.max_steps == 0 else args.max_steps
-    client = make_client(config.llm)
+    cfg = config.llm.model_copy(update=overrides)
+    client = make_client(cfg)
     stack.push_async_callback(client.aclose)
+    if args.reasoning_effort is not None:
+        client = client.for_reasoning_effort(args.reasoning_effort)
+    if args.api_key_env is not None:
+        # Cover all concurrent root and child writers before the first disk write.
+        encode = session_log._encode_record
+        masked = json.dumps(cfg.api_key, ensure_ascii=False)[1:-1].encode()
+
+        def encode_redacted(record):
+            return encode(record).replace(masked, b"[REDACTED]")
+
+        stack.enter_context(patch.object(session_log, "_encode_record", encode_redacted))
     stack.push_async_callback(cleanup_mcp_connections)
     tools, _, mcp_task, _ = await initialize_base_tools(config, output=lambda *_: None, llm=client)
     merge_mcp_tools(tools, await await_mcp_tools(mcp_task))
@@ -711,7 +724,10 @@ async def close_trial_browser(browser_key, trace):
 async def trial(args, group, task_id, folder, config, client, base_tools):
     history = folder.parent / "session_logs"
     trace_file = folder.parent / "trace.json"
-    secrets = sorted({config.llm.api_key, config.image_generation.api_key} - {""}, key=len, reverse=True)
+    keys = {config.llm.api_key, config.image_generation.api_key}
+    if args.api_key_env is not None:
+        keys.add(client.api_key)
+    secrets = sorted(keys - {""}, key=len, reverse=True)
     stale = [path for path in (folder, history, trace_file) if path.exists()]
     if stale:
         # A previous process stopped before writing its result. Keep all of
@@ -814,6 +830,7 @@ async def run(args):
 
 def parse_args(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
+    add_model_args(parser)
     parser.add_argument("--config-dir", type=Path, default=CONFIG_DIR)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--eval35-zip", type=Path, default=EVAL35)

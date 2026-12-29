@@ -496,14 +496,36 @@ async def trial(base, group, task_id, repeat_idx, primary, other=None, *, durati
                 **grade(folder, before, case, trace, records))
 
 
+def add_model_args(parser):
+    parser.add_argument("--api-base", help="Override the main model gateway URL.")
+    parser.add_argument("--model", help="Override the main model name.")
+    parser.add_argument("--api-key-env", help="Environment variable containing the main model API key.")
+    parser.add_argument("--reasoning-effort", help="Main model reasoning effort, e.g. high.")
+
+
+def model_overrides(args):
+    overrides = {name: getattr(args, name) for name in ("api_base", "model") if getattr(args, name) is not None}
+    if args.api_key_env is not None:
+        key = os.environ.get(args.api_key_env, "").strip()
+        if not key:
+            raise ValueError(f"--api-key-env: {args.api_key_env!r} is missing or empty")
+        overrides["api_key"] = key
+    if args.api_base is not None or args.api_key_env is not None:
+        overrides["auth_file"] = None
+    return overrides
+
+
 def clients(args, stack):
-    cfg = Config.from_yaml(args.config_dir / "config.yaml").llm
-    if cfg.model != MAIN:
+    overrides = model_overrides(args)
+    cfg = Config.from_yaml(args.config_dir / "config.yaml").llm.model_copy(update=overrides)
+    if args.model is None and cfg.model != MAIN:
         raise ValueError(f"Expected main model {MAIN}")
     main = LLMClient(api_key=cfg.api_key, provider=LLMProvider(cfg.provider), api_base=cfg.api_base,
-                     model=MAIN, auth_file=cfg.auth_file, timeout=cfg.timeout, context_window=cfg.context_window,
+                     model=cfg.model, auth_file=cfg.auth_file, timeout=cfg.timeout, context_window=cfg.context_window,
                      max_output_tokens=cfg.max_output_tokens, retry_config=RetryConfig(enabled=False))
     stack.push_async_callback(main.aclose)
+    if args.reasoning_effort is not None:
+        main = main.for_reasoning_effort(args.reasoning_effort)
     other = None
     if "orch_mix_ack" in args.groups:
         path = args.config_dir / "model-profiles.json"
@@ -556,6 +578,7 @@ async def run(args):
 
 def parse_args(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
+    add_model_args(parser)
     parser.add_argument("--config-dir", type=Path, default=Path.home() / ".box-agent/config")
     parser.add_argument("--output", required=True, type=Path)
     parser.add_argument("--groups", default=",".join(GROUPS))

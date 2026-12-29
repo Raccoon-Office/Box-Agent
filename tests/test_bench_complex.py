@@ -773,3 +773,54 @@ async def test_trace_survives_trial_interruption(offline, monkeypatch, stage):
     assert trace["errors"] == (["CancelledError"] if stage == "cancel" else ["RuntimeError: [REDACTED]"])
     if stage == "cleanup":
         assert trace["llm_calls"] and trace["tool_events"]
+
+
+async def test_main_model_overrides_and_log_masking(offline, monkeypatch):
+    from box_agent import LLMClient
+
+    defaults, _, _ = offline
+    monkeypatch.setenv("BENCH_API_KEY", "dummy-override")
+    args = bench.parse_args(["--output", str(defaults.output), "--config-dir", str(defaults.config_dir),
+                             "--groups", "classic_full", "--tasks", "FS_Q84_QRCode",
+                             "--api-base", "https://gateway.invalid/v1", "--model", "test/model",
+                             "--api-key-env", "BENCH_API_KEY", "--reasoning-effort", "high"])
+    clients = []
+
+    async def echo(self, *args, **kwargs):
+        clients.append(self)
+        yield StreamEvent(type="text", delta="echo dummy-override dummy-secret-value dummy-image-secret")
+        yield StreamEvent(type="finish", finish_reason="stop", tool_calls=[])
+
+    before_cleanup = []
+    clean_logs = bench.clean_logs
+
+    def inspect_logs(history, secrets):
+        before_cleanup.extend(path.read_text() for path in history.rglob("session.jsonl"))
+        clean_logs(history, secrets)
+
+    monkeypatch.setattr(bench, "clean_logs", inspect_logs)
+    monkeypatch.setattr(bench, "LLMClient", LLMClient)
+    monkeypatch.setattr(LLMClient, "generate_stream", echo)
+    await bench.run(args)
+    main = clients[0]
+    assert main.model == "test/model" and main.api_base == "https://gateway.invalid/v1"
+    assert main.api_key == "dummy-override" and main.auth_file is None
+    assert main.reasoning_effort == "high"
+    assert "echo [REDACTED]" in "".join(before_cleanup)
+    assert "dummy-override" not in "".join(before_cleanup)
+    base = args.output / "classic_full-FS_Q84_QRCode"
+    for path in [base / "trace.json", *(base / "session_logs").rglob("session.jsonl")]:
+        text = path.read_text()
+        assert "echo [REDACTED] [REDACTED] [REDACTED]" in text
+        assert all(key not in text for key in ("dummy-override", "dummy-secret-value", "dummy-image-secret"))
+
+
+@pytest.mark.parametrize("value", [None, ""])
+async def test_missing_bench_key(tmp_path, monkeypatch, value):
+    monkeypatch.delenv("BENCH_API_KEY", raising=False)
+    if value is not None:
+        monkeypatch.setenv("BENCH_API_KEY", value)
+    args = bench.parse_args(["--output", str(tmp_path), "--config-dir", str(tmp_path),
+                             "--api-key-env", "BENCH_API_KEY"])
+    with pytest.raises(ValueError, match="BENCH_API_KEY.*missing or empty"):
+        await bench.run(args)

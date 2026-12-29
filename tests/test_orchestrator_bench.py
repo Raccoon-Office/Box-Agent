@@ -1,5 +1,6 @@
 """Script the models only. Exercise the real kernel, tools, scheduling and scorer."""
 import asyncio
+from contextlib import AsyncExitStack
 import json
 import re
 import stat
@@ -265,3 +266,31 @@ def test_memo_resume_rejects_executed_edit_even_if_it_failed(tmp_path):
     row = bench.grade(folder, bench.snapshot(folder), case, trace, None)
     assert not row["ok"] and "memo_re_read" in row["failure_reason"]
     assert row["re_reads"] == 1
+
+
+async def test_main_model_overrides(tmp_path, monkeypatch):
+    (tmp_path / "config.yaml").write_text("api_key: dummy-original\nmodel: different\nprovider: openai\n")
+    monkeypatch.setenv("BENCH_API_KEY", "dummy-override")
+    argv = ["--config-dir", str(tmp_path), "--output", str(tmp_path), "--groups", "orch_same_ack"]
+    async with AsyncExitStack() as stack:
+        with pytest.raises(ValueError, match="Expected main model"):
+            bench.clients(bench.parse_args(argv), stack)
+        args = bench.parse_args(argv + ["--api-base", "https://gateway.invalid/v1", "--model", "test/model",
+                                        "--api-key-env", "BENCH_API_KEY", "--reasoning-effort", "high"])
+        main, other = bench.clients(args, stack)
+        assert other is None
+        assert main.model == "test/model" and main.api_base == "https://gateway.invalid/v1"
+        assert main.api_key == "dummy-override" and main.auth_file is None
+        assert main.reasoning_effort == "high"
+
+
+@pytest.mark.parametrize("value", [None, "", "  "])
+async def test_missing_bench_key(tmp_path, monkeypatch, value):
+    monkeypatch.delenv("BENCH_API_KEY", raising=False)
+    if value is not None:
+        monkeypatch.setenv("BENCH_API_KEY", value)
+    args = bench.parse_args(["--output", str(tmp_path), "--config-dir", str(tmp_path),
+                             "--api-key-env", "BENCH_API_KEY"])
+    async with AsyncExitStack() as stack:
+        with pytest.raises(ValueError, match="BENCH_API_KEY.*missing or empty"):
+            bench.clients(args, stack)
