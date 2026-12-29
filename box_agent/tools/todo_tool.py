@@ -17,6 +17,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable
 
+from ..context_resources import ResourceDescriptor
 from ..session_log import run_session_write
 from .base import Tool, ToolResult
 
@@ -27,6 +28,7 @@ if TYPE_CHECKING:
 _VALID_STATUSES = ("pending", "in_progress", "completed", "blocked", "cancelled")
 _VALID_PRIORITIES = ("high", "medium", "low")
 _MAX_TODO_MODEL_CONTEXT_CHARS = 12_000
+_MAX_TRACKED_OUTPUTS = 32
 
 
 def _todo_snapshot(items: list[dict]) -> dict[str, Any]:
@@ -377,6 +379,11 @@ class TodoWriteTool(Tool):
         summary = snapshot["summary"]
         preview = _todo_snapshot_preview(snapshot)
         context = f"Todo {action} succeeded. {summary}\n"
+        if action == "create" and sum(t["status"].strip() in ("pending", "in_progress") for t in todos) > 1:
+            context += (
+                "When the next action starts another todo, mark it in_progress before that action. "
+                "In the same update, mark only verified work completed. Keep parallel work open.\n"
+            )
         omitted_hint = "Use todo_read for omitted tasks."
         for item in preview["items"]:
             line = json.dumps(item, ensure_ascii=False) + "\n"
@@ -397,28 +404,93 @@ class TodoWriteTool(Tool):
 
 
 class TodoReview:
-    """One reminder per run, limited to open items created or changed in this run."""
+    """Advisory checks on this run's todos. Only the model can change their status."""
 
     def __init__(self, writer: Tool | None):
         self._store = writer._store if isinstance(writer, TodoWriteTool) else None
         # Store commits replace the whole mapping. Retain the prior snapshot without
         # copying every historical row at the start of each conversation turn.
         self._initial = self._store._items if self._store else {}
-        self._sent = False
+        self._final_sent = False
+        self._checked_plan = self._initial
+        self._written: dict[str, str] = {}
+        self._checked: tuple[int, str] | None = None
+        self._progress_sent = False
 
-    def reminder(self) -> str | None:
-        if self._sent or self._store is None or self._store._items is self._initial:
+    def observe(self, name: str, result: ToolResult, step: int) -> None:
+        """Pair a real workspace change with a later inspection of the same bytes."""
+        if self._final_sent or self._store is None or self._store._items is self._initial:
+            return
+        raw = result.raw_output or {}
+        if name == "read_file":
+            page = ResourceDescriptor.from_raw_output(raw)
+            if not page or not page.has_content or page.start_line != 1 or page.end_line != page.total_lines:
+                return
+            path, version = page.resource_id, page.content_version
+        elif name == "validate_table":
+            # A completed scan can still contain invalid rows or be a dry run.
+            if raw.get("valid") is not True or raw.get("dry_run"):
+                return
+            path, version = raw.get("path"), raw.get("source_sha256")
+        else:
+            self._record_write(raw)
+            return
+
+        if not isinstance(path, str) or not version or self._written.get(path) != version:
+            return
+        # A handoff may start verification before the read. Check the plan as
+        # of the read, and discard the hint if a later call already updated it.
+        del self._written[path]
+        if self._checked_plan is not self._store._items:
+            self._checked_plan = self._store._items
+            self._progress_sent = False
+        self._checked = (step, path)
+
+    def _record_write(self, raw: dict) -> None:
+        path = raw.get("path")
+        if not isinstance(path, str):
+            return
+        # Only committed single-file changes have both an absolute target and a version.
+        match raw:
+            case {"type": "artifact", "file_changes_version": 2, "file_changes": [{"after_sha256": str(version)}]}:
+                self._written.pop(path, None)
+                if len(self._written) >= _MAX_TRACKED_OUTPUTS:
+                    self._written.pop(next(iter(self._written)))
+                self._written[path] = version
+            case {"type": "intermediate_asset"}:
+                self._written.pop(path, None)
+            case _:
+                return
+        if self._checked and self._checked[1] == path:
+            self._checked = None  # A later write in this batch superseded the inspection.
+
+    def reminder(self, *, progress_step: int | None = None) -> str | None:
+        if self._final_sent or self._store is None or self._store._items is self._initial:
             return None
-        ids = [
-            "#" + row["id"] for row in self._store._items.values()
+        if progress_step is not None and (
+            self._progress_sent or not self._checked or self._checked[0] != progress_step
+            or self._checked_plan is not self._store._items
+        ):
+            return None
+        opened = [
+            row for row in self._store._items.values()
             if row["status"] in ("pending", "in_progress") and row != self._initial.get(row["id"])
         ]
-        if not ids:
+        if not opened:
             return None
-        self._sent = True
-        listed = ", ".join(ids[:12])
-        if len(ids) > 12 or len(listed) > 256:
-            listed = f"{len(ids)} items (use todo_read to check IDs)"
+        if progress_step is not None and (len(opened) < 2 or not any(row["status"] == "pending" for row in opened)):
+            return None
+        listed = ", ".join("#" + row["id"] for row in opened[:12])
+        if len(opened) > 12 or len(listed) > 256:
+            listed = f"{len(opened)} items (use todo_read to check IDs)"
+        if progress_step is not None:
+            self._progress_sent = True
+            return (
+                f"You inspected a file changed this turn. Compare open todos {listed} with the user's "
+                "steps, the results and your next action. Use todo_write before moving on if a task "
+                "has been verified or another is starting. If still on the same task, continue without updating."
+            )
+        self._final_sent = True
         return (
             f"Execution result already received. Review open todos from this turn: {listed}. "
             "The report alone is not proof. Use todo_write by ID only for changes verified against actual results. "
