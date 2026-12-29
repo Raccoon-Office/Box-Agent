@@ -513,6 +513,25 @@ def test_auto_routing_uses_capped_reserve_for_large_output_cap():
     assert diagnostic["input_token_budget"] == 9_600
 
 
+@pytest.mark.parametrize("candidate_limit,task_cap,expected", [
+    (8192, None, 4000), (8192, 2000, 2000), (1000, 8192, 1000), (None, 8192, 4000),
+])
+def test_same_model_output_cap_matches_selection_and_clone(candidate_limit, task_cap, expected):
+    parent = _DummyLLM("active")
+    parent.context_window, parent.max_output_tokens = 24000, 4000
+    candidate = {"model": parent.model, "tags": ["summary"], "abilityLevel": 3,
+                 "contextWindow": 48000, "maxTokens": candidate_limit}
+    child, decision = resolve_model_client(parent, task="summary", auto_model_candidates=[candidate],
+                                           max_output_tokens_cap=task_cap)
+    assert (child.context_window, child.max_output_tokens) == (24000, expected)
+    assert decision["input_token_budget"] == int((24000 - expected) * 0.8)
+    assert candidate["maxTokens"] == candidate_limit and candidate["contextWindow"] == 48000
+    other, _ = resolve_model_client(parent, task="summary", auto_model_candidates=[
+        {**candidate, "model": "other", "maxTokens": 8192},
+    ])
+    assert (other.context_window, other.max_output_tokens) == (48000, 8192)
+
+
 def test_routing_uses_the_actual_auxiliary_output_cap_without_changing_the_pool():
     llm = _DummyLLM("automatic")
     candidate = {"model": "large", "tags": ["summary"], "abilityLevel": 3,
@@ -608,6 +627,31 @@ async def test_routed_child_checks_full_input_against_its_selected_model_window(
             assert requests[0]["messages"][0]["content"] == reference
         assert parent.context_window == 100_000
         assert parent.model == "budget-model"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("output,budget", [(1000, 18400), (4000, 16000)])
+async def test_same_model_window_caps_selection_and_clone_without_changing_other_routes(output, budget):
+    from box_agent.llm import SessionBoundLLM
+    from box_agent.llm.model_routing import ModelRoutingError
+    from tests.test_main_input_budget import wire_llm
+
+    async with wire_llm(context_window=24000, max_output_tokens=output) as (base, requests):
+        parent = SessionBoundLLM(base)
+        old = {"model": base.model, "tags": ["summary"], "abilityLevel": 5,
+               "contextWindow": 48000, "maxTokens": 4000}
+        parent.set_auto_model_candidates([old])
+        child, decision = resolve_model_client(parent, task="summary", estimated_input_tokens=budget)
+        assert (child.context_window, child.max_output_tokens) == (24000, output)
+        assert decision["input_token_budget"] == budget
+        with pytest.raises(ModelRoutingError, match="CONTEXT_CAPACITY_EXCEEDED"):
+            resolve_model_client(parent, task="summary", estimated_input_tokens=budget + 1)
+        other = {**old, "model": "other", "contextWindow": 128000}
+        child, _ = resolve_model_client(parent, task="summary", estimated_input_tokens=26000,
+                                        auto_model_candidates=[old, other])
+        assert (child.model, child.context_window) == ("other", 128000)
+        assert parent.auto_model_candidates == (old,) and old["contextWindow"] == 48000
+        assert not requests
 
 
 @pytest.mark.asyncio

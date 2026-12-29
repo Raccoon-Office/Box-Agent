@@ -10,6 +10,7 @@ from typing import Any, Iterable
 from uuid import uuid4
 
 from ..config import derive_context_token_limit
+from .capabilities import model_context_window
 
 logger = logging.getLogger(__name__)
 
@@ -440,6 +441,20 @@ def select_auto_model(
     return selected, diagnostic("catalog_order_tiebreak" if tied else "highest_score", selected)
 
 
+def _bound_candidate(
+    candidate: dict[str, Any], window: int | None, output: int | None,
+) -> dict[str, Any]:
+    bounded = dict(candidate)
+    # Missing windows retain legacy routing. Missing output limits inherit
+    # the client's allowance, including for child tasks without a task cap.
+    declared = _positive_int(candidate.get("contextWindow"))
+    if declared is not None and window is not None:
+        bounded["contextWindow"] = min(declared, window)
+    if output is not None:
+        bounded["maxTokens"] = min(_positive_int(candidate.get("maxTokens")) or output, output)
+    return bounded
+
+
 def resolve_model_client(
     llm: Any,
     *,
@@ -471,6 +486,16 @@ def resolve_model_client(
         candidates = ()
     raw_model = getattr(llm, "model", "")
     current_model = raw_model.strip() if isinstance(raw_model, str) else ""
+    # Bound a stale same-route entry before selection. Scoring and cloning
+    # must use the same limits without changing the host's frozen catalog.
+    if candidates and current_model:
+        window = model_context_window(llm)
+        output = _positive_int(getattr(llm, "max_output_tokens", None))
+        candidates = [
+            _bound_candidate(candidate, window, output)
+            if _clean_model_name(candidate.get("model")) == current_model else candidate
+            for candidate in candidates
+        ]
     routing_id = uuid4().hex
 
     def record(phase: str, decision: dict[str, Any], **fields: Any) -> None:

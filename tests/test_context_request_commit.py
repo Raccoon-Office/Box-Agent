@@ -217,6 +217,34 @@ def test_standalone_reference_projection_keeps_immediate_delivery_compatibility(
 
 
 @pytest.mark.asyncio
+async def test_cancel_during_request_write_does_not_commit_model_switch(tmp_path, monkeypatch):
+    from dataclasses import replace
+    from threading import Event
+
+    from box_agent.kernel.context_types import InitialContextTransition
+
+    stopped = Event()
+    preview = DefaultContextEngine.apreview_request
+
+    async def stop_on_write(self, *args, **kwargs):
+        projection = await preview(self, *args, **kwargs)
+        return replace(projection, on_committed=stopped.set)
+
+    monkeypatch.setattr(DefaultContextEngine, "apreview_request", stop_on_write)
+    provider = CapturingProvider()
+    agent = Agent(llm_client=provider, system_prompt="BASE", tools=[], workspace_dir=str(tmp_path),
+                  deferred_mcp_loading_enabled=False, max_steps=1)
+    agent.add_user_message("task")
+    transition = InitialContextTransition(
+        token_limit=24000, previous_token_limit=agent.token_limit, summary_llm=provider,
+        commit=lambda: pytest.fail("Cancelled switch must not be committed"),
+    )
+    options = replace(agent.default_run_options(), is_cancelled=stopped.is_set, initial_context_transition=transition)
+    _ = [event async for event in agent.run_events(options=options)]
+    assert stopped.is_set() and not provider.requests
+
+
+@pytest.mark.asyncio
 async def test_kernel_accepts_legacy_context_projection_without_commit_callback(tmp_path, monkeypatch):
     from dataclasses import fields
     from types import SimpleNamespace

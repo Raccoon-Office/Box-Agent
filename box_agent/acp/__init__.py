@@ -206,7 +206,7 @@ from box_agent.turn_runtime import sync_skill_cache_fingerprint_context
 from box_agent.client_info import ClientInfo, is_cloud_runtime, scoped_client_info
 from box_agent.llm import LLMClient, SessionBoundLLM
 from box_agent.llm.base import closing_llm_stream
-from box_agent.llm.model_routing import normalize_auto_routing, resolve_model_client
+from box_agent.llm.model_routing import ModelRoutingError, normalize_auto_routing, resolve_model_client
 from box_agent.llm.task_budgets import (
     SMALL_TASK_MAX_OUTPUT_TOKENS, TITLE_MAX_OUTPUT_TOKENS, lightweight_output_budget,
 )
@@ -1182,8 +1182,8 @@ class _PromptModel:
     client: LLMClient
     binding: dict[str, Any] | None
     hosted_target: tuple[LLMProvider, str, str] | None
-    context_window: int | None = None
-    max_output_tokens: int | None = None
+    switch_llm: SessionBoundLLM | None = None
+    summary_llm: SessionBoundLLM | None = None
     token_limit: int | None = None
 
     @property
@@ -2137,6 +2137,9 @@ class BoxACPAgent:
             binding.get("maxTokens"), getattr(llm, "max_output_tokens", None),
         ) if type(value) is int and value > 0]
         max_output_tokens = max(output_limits) if output_limits else config.llm.max_output_tokens
+        recovered_output = getattr(llm, "recovered_profile_max_output_tokens", None)
+        if recovered_output is not None:
+            max_output_tokens = min(max_output_tokens, recovered_output)
         return context_window, max_output_tokens
 
     def _summary_llm_for_session(
@@ -4542,8 +4545,28 @@ class BoxACPAgent:
                 return _PromptModel(client, target, hosted_target)
             config = state.config if state is not None else self._config
             window, output = self._context_capabilities_for_binding(binding, config=config, llm=client)
-            return _PromptModel(client, binding, hosted_target, window, output,
-                                derive_context_token_limit(window, output))
+            limit = derive_context_token_limit(window, output)
+            # Validate the isolated target before creating an implicit session,
+            # reserving a turn ID or applying any prompt-scoped state. Summary
+            # routing uses model capabilities, independent of main-turn thinking.
+            switch_llm = SessionBoundLLM(client)
+            switch_llm.context_window = window
+            switch_llm.max_output_tokens = output
+            switch_llm.set_auto_model_candidates(binding.get("autoRouting", {}).get("models", []))
+            try:
+                summary_llm = self._summary_llm_for_session(
+                    session_llm=switch_llm,
+                    session_id=(state.upstream_session_id if state else None) or session_id,
+                    title=state.upstream_title if state else "",
+                    client_info=self._client_info,
+                    required_input_tokens=limit,
+                )
+            except ModelRoutingError:
+                # Only a newly resolved profile owns a separate transport.
+                if binding["source"] == "profile" and (state is None or target != current):
+                    await client.aclose()
+                raise
+            return _PromptModel(client, binding, hosted_target, switch_llm, summary_llm, limit)
         except ValueError as exc:
             raise RequestError(-32602, "Invalid params", {"detail": str(exc)}) from exc
 
@@ -4918,7 +4941,7 @@ class BoxACPAgent:
             wake_scope = broker.wake_request(wake_turn) if wake_turn is not None else nullcontext()
             with (scoped_device_approval_turn(delegated_turn), wake_scope,
                   private_payload_scope(config.agent.memory_backend_type == "desktop")):
-                if control.cancelled and state.device_expert_id and wake_turn is None:
+                if control.cancelled:
                     return response_with_cleanup(PromptResponse(stop_reason="cancelled"))
 
                 async def execute_prompt() -> PromptResponse:
@@ -4933,6 +4956,10 @@ class BoxACPAgent:
                                 )
                             else:
                                 async with self_evolve_turn(state, **experience_options):
+                                    # Async preparation can finish after a stop. Do not publish
+                                    # connectors or model preferences for a cancelled turn.
+                                    if control.cancelled:
+                                        return PromptResponse(stop_reason="cancelled")
                                     if connectors is not None:
                                         state.apply_prompt_connectors(*connectors)
                                     reply = await self._prompt_for_session(
@@ -5478,6 +5505,7 @@ class BoxACPAgent:
                             for message in reversed(state.agent.messages))):
                 host_connector_status = _UNAVAILABLE_CONNECTOR_STATUS
         pending_llm = None
+        target_summary = None
         if prepared_model is not None:
             requested_llm_binding = prepared_model.switch_binding
             requested_llm = prepared_model.client
@@ -5491,8 +5519,8 @@ class BoxACPAgent:
                 # reselects the active model with its original effective limits.
                 if (
                     _binding_model_key(requested_llm_binding) == _binding_model_key(active)
-                    and prepared_model.context_window == state.session_llm.context_window
-                    and prepared_model.max_output_tokens == state.session_llm.max_output_tokens
+                    and prepared_model.switch_llm.context_window == state.session_llm.context_window
+                    and prepared_model.switch_llm.max_output_tokens == state.session_llm.max_output_tokens
                 ):
                     pending = None
             effort, level, next_hosted_target, target_thinking = _prompt_preferences(
@@ -5513,17 +5541,19 @@ class BoxACPAgent:
                 apply_preferences()
                 state.remember_thinking_preferences()
 
-        if prepared_model is not None and prepared_model.switch_binding is not None:
-            requested_context_window = prepared_model.context_window
-            requested_max_output_tokens = prepared_model.max_output_tokens
+        if prepared_model is not None and prepared_model.switch_llm is not None:
+            target_llm = prepared_model.switch_llm
+            target_summary = prepared_model.summary_llm
+            requested_context_window = target_llm.context_window
+            requested_max_output_tokens = target_llm.max_output_tokens
             requested_token_limit = prepared_model.token_limit
-            candidates = requested_llm_binding.get("autoRouting", {}).get("models", [])
 
             def apply_model_binding() -> None:
                 apply_preferences()
+                state.summary_llm = target_summary
                 state.session_llm.context_window = requested_context_window
                 state.session_llm.max_output_tokens = requested_max_output_tokens
-                state.session_llm.set_auto_model_candidates(candidates)
+                state.session_llm.set_auto_model_candidates(target_llm.auto_model_candidates)
                 state.agent.token_limit = requested_token_limit
                 changed = state.llm_binding != requested_llm_binding
                 state.llm_binding = requested_llm_binding
@@ -5540,13 +5570,8 @@ class BoxACPAgent:
                 )
 
             if requested_token_limit < state.agent.token_limit:
-                pending_llm = SessionBoundLLM(
-                    requested_llm, reasoning_effort=effort,
-                    raccoon_thinking_level=level, explicit_hosted=explicit_hosted,
-                )
-                pending_llm.context_window = requested_context_window
-                pending_llm.max_output_tokens = requested_max_output_tokens
-                pending_llm.set_auto_model_candidates(candidates)
+                target_llm.bind_preferences(requested_llm, effort, level, explicit_hosted=explicit_hosted)
+                pending_llm = target_llm
             else:
                 apply_model_binding()
         if state.turn_counter == 0 and not state.continuation_applied:
@@ -5627,10 +5652,11 @@ class BoxACPAgent:
             state.continuation_applied = True
         state.turn_counter += 1
         if policy_reply is not None:
+            control = state._prompt_control
             await run_session_write(
                 state.agent.session_log, record_input_reply, state.agent, prepared_input, policy_reply,
             )
-            if pending_llm is not None:
+            if pending_llm is not None and not (control and control.cancelled):
                 # Local replies never run context preflight. Keep the latest
                 # choice for the next model turn without changing the active route.
                 state.pending_model = _PendingModel(
@@ -5701,7 +5727,7 @@ class BoxACPAgent:
                 turn_id=turn_id,
                 title=state.upstream_title,
             )
-        if state.session_llm is not None:
+        if state.session_llm is not None and (target_summary is None or pending_llm is not None):
             state.summary_llm = self._summary_llm_for_session(
                 session_llm=state.session_llm,
                 session_id=billing_session_id,
@@ -5723,17 +5749,10 @@ class BoxACPAgent:
                 session_id=billing_session_id, turn_id=turn_id, title=state.upstream_title,
                 client_info=self._client_info,
             )
-            pending_summary_llm = self._summary_llm_for_session(
-                session_llm=pending_llm,
-                session_id=billing_session_id,
-                title=state.upstream_title,
-                client_info=self._client_info,
-                required_input_tokens=requested_token_limit,
+            pending_summary_llm = target_summary
+            pending_summary_llm.set_request_context(
+                session_id=billing_session_id, turn_id=turn_id, title=state.upstream_title,
             )
-
-            def commit_model_switch() -> None:
-                apply_model_binding()
-                state.summary_llm = pending_summary_llm
 
             def reject_model_switch() -> None:
                 if pending is not None and state.pending_model is pending:
@@ -5744,7 +5763,7 @@ class BoxACPAgent:
                 token_limit=requested_token_limit,
                 previous_token_limit=state.agent.token_limit,
                 summary_llm=state.summary_llm or state.session_llm,
-                commit=commit_model_switch,
+                commit=apply_model_binding,
                 thinking_enabled=target_thinking,
                 on_rejected=reject_model_switch,
             )

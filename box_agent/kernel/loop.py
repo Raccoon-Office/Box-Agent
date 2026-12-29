@@ -2190,6 +2190,10 @@ async def _run_agent_loop_impl(
             if callable(on_request_committed):
                 await run_session_write(session_log, on_request_committed)
             if initial_context_transition is not None:
+                # A stop can arrive while the session write above is draining.
+                if cancelled():
+                    yield await cancellation_done_event()
+                    return
                 initial_context_transition.commit()
                 initial_context_transition = None
                 result_storage.set_context_token_limit(token_limit)

@@ -87,9 +87,11 @@ def load_model_profile_revision(
                 validated = _validate_model_profile(key, candidate)
             except (TypeError, ValueError):
                 continue
-            # A default filled by validation is not evidence of a smaller window.
+            # Only explicit replacement limits can constrain a frozen host binding.
             if candidate.get("contextWindow") is not None:
                 validated["recoveredContextWindow"] = validated["contextWindow"]
+            if candidate.get("maxTokens") is not None:
+                validated["recoveredMaxTokens"] = validated["maxTokens"]
             created_at = candidate.get("createdAt")
             # OfficeV3 writes createdAt in UTC ISO format; registry order breaks ties.
             candidates.append((created_at if isinstance(created_at, str) else "", order, validated))
@@ -201,9 +203,14 @@ def client_for_model_profile(
     recovered = profile["profileRevision"] != binding["profileRevision"]
     # A replacement revision describes its default model only. Neither another
     # model's window nor the registry default proves the selected model's limit.
-    recovered_window = profile.get("recoveredContextWindow") if model == profile["defaultModel"] else None
-    if recovered_window is not None:
-        window = min(window, recovered_window)
+    recovered_window = recovered_output = None
+    if recovered and model == profile["defaultModel"]:
+        recovered_window = profile.get("recoveredContextWindow")
+        recovered_output = profile.get("recoveredMaxTokens")
+        if recovered_window is not None:
+            window = min(window, recovered_window)
+        if recovered_output is not None:
+            max_output_tokens = min(max_output_tokens, recovered_output)
     client = LLMClient(
         api_key=profile["apiKey"],
         provider=provider,
@@ -226,6 +233,7 @@ def client_for_model_profile(
     if recovered:
         # None distinguishes an unverified recovery from an exact revision.
         client.recovered_profile_context_window = recovered_window
+        client.recovered_profile_max_output_tokens = recovered_output
 
     # The native host freezes catalog metadata in the credential profile. Never
     # trust a renderer/ACP flag or infer hosted routing from the model's name.

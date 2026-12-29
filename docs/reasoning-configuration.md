@@ -82,6 +82,8 @@ including for delegation and batch file synthesis in that turn.
 - Explicitly reselecting the active binding, including the implicit default with
   its original limits, keeps the active preference unless overridden. A rejected
   switch keeps the previous model and preference.
+- Cancelling during prompt preparation leaves the committed model and thinking
+  preference unchanged, including when the prompt only changes the level.
 - Cancelling preflight preserves previously accepted choices across runtime
   replacement. A choice first supplied on the cancelled prompt is discarded.
   If the previous profile's safe input budget has decreased, treat that route
@@ -107,9 +109,22 @@ recovery on a single unambiguous route.
 
 When a pending profile revision is replaced on the same route, preflight uses
 the smaller of the host window and the replacement's explicit window for the
-selected model. If the replacement omits the window or declares it for another
+selected model. An explicit replacement `maxTokens` also caps the saved output
+allowance for that model. If the replacement omits the window or declares it for another
 model, supply an updated `llmBinding` with the current `profileRevision`.
 The rejected request leaves the active and pending choices unchanged.
+
+Automatic routing limits the current model's candidate window and output
+allowance to the effective session limits before checking capacity or cloning
+a client. A smaller candidate or task output cap still applies. Other models
+keep their own limits.
+
+A prompt validates the target summary route before accepting the turn, even
+when the new input budget is equal or larger. If no candidate can serve the
+route, ACP returns `-32602` without creating an implicit session, binding the
+turn ID, recording input, or changing connectors, idle recovery ownership,
+model choices or thinking preferences. Retry with the corrected binding and
+the same turn ID.
 
 If the original route is unavailable, an ordinary prompt may restore directly
 onto an explicit target or, when omitted, a verified pending target. That target

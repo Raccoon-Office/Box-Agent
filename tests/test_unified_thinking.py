@@ -1470,12 +1470,14 @@ async def profile_agent(tmp_path, monkeypatch):
     registry = tmp_path / "profiles.json"
     monkeypatch.setenv("BOX_AGENT_MODEL_PROFILES_FILE", str(registry))
 
-    def publish(*routes, windows=None, default_model="large"):
+    def publish(*routes, windows=None, outputs=None, default_model="large"):
         profiles = {rev: {"profileId": key, "profileRevision": rev, "provider": provider,
                           "apiBase": url, "apiKey": "test", "defaultModel": default_model}
                     for key, rev, url, provider in routes}
         for revision, window in (windows or {}).items():
             profiles[revision]["contextWindow"] = window
+        for revision, output in (outputs or {}).items():
+            profiles[revision]["maxTokens"] = output
         registry.write_text(json.dumps({"version": 1, "profiles": profiles}))
 
     async with wire_agent(tmp_path) as (rpc, host, requests, _):
@@ -1755,6 +1757,246 @@ async def test_reselect_active_binding_after_pending_revision_change(tmp_path, m
         assert [(req.url.host, json.loads(req.content)["model"]) for req in requests] == [
             ("active.invalid", "large"), ("active.invalid", "large"),
         ]
+
+
+@pytest.mark.parametrize("switch", [False, True])
+async def test_cancel_during_checkpoint_keeps_committed_preferences(tmp_path, monkeypatch, switch):
+    import threading
+
+    async with wire_agent(tmp_path) as (rpc, host, requests, _):
+        host._llm._client.raccoon_thinking_models = dict.fromkeys(("large", "other"), CAPABILITY)
+        active, _ = _window_bindings()
+        sid = await new(rpc, tmp_path, llmBinding=active, raccoonThinkingLevel="off")
+        state = host._sessions[sid]
+        entered, release = asyncio.Event(), threading.Event()
+        loop = asyncio.get_running_loop()
+
+        def pause(*args):
+            loop.call_soon_threadsafe(entered.set)
+            assert release.wait(5)
+            return None, None
+
+        with monkeypatch.context() as patch:
+            patch.setattr("box_agent.acp.parse_change_checkpoint_target_with_reason", pause)
+            meta = {"llmBinding": {**active, "model": "other"}} if switch else {}
+            running = asyncio.create_task(prompt(rpc, sid, turnId="stop", raccoonThinkingLevel="level_5", **meta))
+            try:
+                await asyncio.wait_for(entered.wait(), 5)
+                await rpc("session/cancel", {"sessionId": sid, "_meta": {
+                    "turnId": "stop", "cancelReason": "user",
+                }}, notify=True)
+                await asyncio.wait_for(state._prompt_control.wait_cancelled(), 2)
+            finally:
+                release.set()
+            assert (await running)["stopReason"] == "cancelled"
+        assert not _stream_bodies(requests)
+        assert state.llm_binding == active and state.raccoon_thinking_level == "off"
+        assert (await prompt(rpc, sid, turnId="again"))["_meta"]["ok"]
+        assert [(b["model"], b["raccoon_thinking_level"]) for b in _stream_bodies(requests)] == [
+            ("large", "off"),
+        ]
+
+
+async def test_cancel_during_local_reply_write_does_not_stage_new_choice(tmp_path, monkeypatch):
+    import box_agent.acp as acp
+
+    async with wire_agent(tmp_path) as (rpc, host, requests, _):
+        host._llm._client.raccoon_thinking_models = dict.fromkeys(("large", "small"), CAPABILITY)
+        active, small = _window_bindings()
+        sid = await new(rpc, tmp_path, llmBinding=active, raccoonThinkingLevel="off")
+        state = host._sessions[sid]
+        write = acp.run_session_write
+
+        async def stop_after_write(store, callback, *args, **kwargs):
+            result = await write(store, callback, *args, **kwargs)
+            if callback is acp.record_input_reply:
+                state._prompt_control.request_cancel()
+            return result
+
+        monkeypatch.setattr(acp, "run_session_write", stop_after_write)
+        reply = await _local_reply(rpc, host, sid, llmBinding=small, raccoonThinkingLevel="level_5")
+        assert reply["stopReason"] == "cancelled" and state.pending_model is None
+        assert not requests
+        assert (await prompt(rpc, sid, turnId="again"))["_meta"]["ok"]
+        body = _stream_body(requests)
+        assert (body["model"], body["raccoon_thinking_level"]) == ("large", "off")
+
+
+@pytest.mark.parametrize("saved_output", [None, 8192, 2000])
+async def test_rotated_profile_caps_stale_summary_output_before_selection(tmp_path, monkeypatch, saved_output):
+    async with profile_agent(tmp_path, monkeypatch) as (rpc, host, requests, publish):
+        endpoint = "https://target.invalid/v1"
+        publish(("target", "old", endpoint, "openai"), windows={"old": 48000}, outputs={"old": 8192})
+        active = _builtin_binding("original", maxTokens=4000)
+        target = _profile_binding("large", "old", profile_id="target", window=48000, routingMode="auto",
+                                  autoRouting={"models": [{
+                                      "model": "large", "contextWindow": 48000, "maxTokens": 8192,
+                                      "abilityLevel": 5, "tags": ["summary"],
+                                  }]})
+        if saved_output is not None:
+            target["maxTokens"] = saved_output
+        sid = await new(rpc, tmp_path, llmBinding=active)
+        await _local_reply(rpc, host, sid, llmBinding=target)
+        state = host._sessions[sid]
+        assert state.pending_llm_binding == target
+        publish(("target", "new", endpoint, "openai"), windows={"new": 24000}, outputs={"new": 4000})
+        expected = min(saved_output or 4000, 4000)
+        for turn in ("switch", "again"):
+            requests.clear()
+            assert (await prompt(rpc, sid, turnId=turn))["_meta"]["ok"]
+            body = _stream_body(requests)
+            assert body["model"] == "large" and body["max_tokens"] == expected
+            assert state.agent.token_limit == int((24000 - expected) * 0.8)
+            assert state.summary_llm.context_window == 24000
+            assert state.summary_llm.max_output_tokens == expected
+            assert state.llm_binding == target and state.pending_model is None
+            assert target["autoRouting"]["models"][0]["maxTokens"] == 8192
+
+
+@pytest.mark.parametrize("previous_window", [18000, 48000])
+async def test_summary_rejection_precedes_turn_and_connector_updates(tmp_path, monkeypatch, previous_window):
+    from copy import deepcopy
+
+    async with profile_agent(tmp_path, monkeypatch) as (rpc, host, requests, publish):
+        publish(("target", "rev", "https://target.invalid/v1", "openai"),
+                windows={"rev": 24000}, outputs={"rev": 4000})
+        active = _builtin_binding("original", previous_window, maxTokens=4000)
+        sid = await new(rpc, tmp_path, llmBinding=active, selectedConnectorIds=["alpha"], idleSessionResume=True)
+        state = host._sessions[sid]
+        original = deepcopy(state.resume_params.field_meta)
+        assert state.host_can_resume and state.selected_connector_ids == {"alpha"}
+        target = _profile_binding("large", "rev", profile_id="target", window=24000, maxTokens=4000)
+        invalid = {**target, "routingMode": "auto", "autoRouting": {"models": [{
+            "model": "tiny", "contextWindow": 8000, "maxTokens": 4000,
+            "abilityLevel": 5, "tags": ["summary"],
+        }]}}
+        with pytest.raises(RequestError) as rejected:
+            await prompt(rpc, sid, turnId="retry", llmBinding=invalid, selectedConnectorIds=["beta"])
+        assert rejected.value.code == -32602 and not requests
+        assert not state.agent.session_log.has_turn_binding("retry")
+        assert state.selected_connector_ids == {"alpha"} and state.host_can_resume
+        assert state.resume_params.field_meta == original and not state.source_text
+        assert state.llm_binding == active and state.turn_counter == 0
+
+        summaries = []
+        resolve = host._summary_llm_for_session
+
+        def capture(**kwargs):
+            summary = resolve(**kwargs)
+            if summary.model == "large":
+                assert not state.agent.session_log.has_turn_binding("retry")
+                summaries.append(summary)
+            return summary
+
+        monkeypatch.setattr(host, "_summary_llm_for_session", capture)
+        assert (await prompt(rpc, sid, turnId="retry", llmBinding=target))["_meta"]["ok"]
+        assert state.selected_connector_ids == {"alpha"} and state.source_text == "hello"
+        assert state.agent.session_log.has_turn_binding("retry")
+        assert summaries == [state.summary_llm]
+        assert [body["model"] for body in _stream_bodies(requests)] == ["large"]
+
+
+async def test_summary_rejection_does_not_create_implicit_session(tmp_path):
+    async with wire_agent(tmp_path) as (rpc, host, requests, _):
+        invalid = _builtin_binding("other", 24000, maxTokens=4000, autoRouting={"models": [{
+            "model": "tiny", "contextWindow": 8000, "maxTokens": 4000,
+            "abilityLevel": 5, "tags": ["summary"],
+        }]})
+        with pytest.raises(RequestError) as rejected:
+            await prompt(rpc, "legacy", turnId="retry", llmBinding=invalid)
+        assert rejected.value.code == -32602 and not requests
+        assert not host._sessions
+
+
+async def test_failed_replacement_route_preserves_previous_pending_model(tmp_path):
+    async with wire_agent(tmp_path) as (rpc, host, requests, _):
+        host._llm._client.raccoon_thinking_models = dict.fromkeys(("large", "small", "other"), CAPABILITY)
+        active, small = _window_bindings()
+        sid = await new(rpc, tmp_path, llmBinding=active, raccoonThinkingLevel="off")
+        await _local_reply(rpc, host, sid, llmBinding=small, raccoonThinkingLevel="level_5")
+        state = host._sessions[sid]
+        pending = state.pending_model
+        invalid = _builtin_binding("other", maxTokens=4000, autoRouting={"models": [{
+            "model": "insufficient", "contextWindow": 8000, "maxTokens": 4000,
+            "abilityLevel": 5, "tags": ["summary"],
+        }]})
+        with pytest.raises(RequestError) as rejected:
+            await prompt(rpc, sid, turnId="bad", llmBinding=invalid)
+        assert rejected.value.code == -32602 and not requests
+        assert state.pending_model is pending and state.llm_binding == active
+        assert (await prompt(rpc, sid, turnId="again"))["_meta"]["ok"]
+        body = _stream_body(requests)
+        assert (body["model"], body["raccoon_thinking_level"]) == ("small", "level_5")
+
+
+@pytest.mark.parametrize("previous_window", [18000, 24000, 48000])
+async def test_summary_route_failure_preserves_active_model_and_level(tmp_path, previous_window):
+    async with wire_agent(tmp_path) as (rpc, host, requests, _):
+        host._llm._client.raccoon_thinking_models = dict.fromkeys(("large", "other"), CAPABILITY)
+        active = _builtin_binding("large", previous_window, maxTokens=4000)
+        sid = await new(rpc, tmp_path, llmBinding=active, raccoonThinkingLevel="off")
+        state = host._sessions[sid]
+        original_limit, original_summary = state.agent.token_limit, state.summary_llm
+        target = _builtin_binding("other", 24000, maxTokens=4000)
+        invalid = {**target, "autoRouting": {"models": [{
+            "model": "insufficient", "contextWindow": 8000, "maxTokens": 4000,
+            "abilityLevel": 5, "tags": ["summary"],
+        }]}}
+        with pytest.raises(RequestError) as rejected:
+            await prompt(rpc, sid, turnId="bad", llmBinding=invalid, raccoonThinkingLevel="level_5")
+        assert rejected.value.code == -32602
+        assert "AUTO_MODEL_CONTEXT_CAPACITY_EXCEEDED" in rejected.value.data["detail"]
+        assert not requests and state.llm_binding == active and state.pending_model is None
+        assert state.agent.token_limit == original_limit and state.summary_llm is original_summary
+        assert state.raccoon_thinking_level == "off" and not state.session_llm.auto_model_candidates
+        assert (await prompt(rpc, sid, turnId="again"))["_meta"]["ok"]
+        assert (await prompt(rpc, sid, turnId="fixed", llmBinding=target, raccoonThinkingLevel="level_5"))["_meta"]["ok"]
+        assert [(b["model"], b["raccoon_thinking_level"]) for b in _stream_bodies(requests)] == [
+            ("large", "off"), ("other", "level_5"),
+        ]
+
+
+@pytest.mark.parametrize("rotate", [False, True])
+async def test_summary_respects_pending_and_committed_profile_window(tmp_path, monkeypatch, rotate):
+    from box_agent.kernel.context_engine import _SummaryInputBudgetExceeded
+
+    async with profile_agent(tmp_path, monkeypatch) as (rpc, host, requests, publish):
+        endpoint = "https://target.invalid/v1"
+        publish(("target", "old", endpoint, "openai"), windows={"old": 48000 if rotate else 24000})
+        target = _profile_binding("large", "old", profile_id="target", window=48000, maxTokens=4000,
+                                  routingMode="auto", autoRouting={"models": [{
+                                      "model": "large", "contextWindow": 48000, "maxTokens": 4000,
+                                      "abilityLevel": 5, "tags": ["summary"],
+                                  }]})
+        if not rotate:
+            del target["contextWindow"]
+        active = _builtin_binding("original", maxTokens=4000)
+        sid = await new(rpc, tmp_path, llmBinding=active)
+        await _local_reply(rpc, host, sid, llmBinding=target)
+        state = host._sessions[sid]
+        assert state.pending_llm_binding == target
+        if rotate:
+            publish(("target", "new", endpoint, "openai"), windows={"new": 24000})
+
+        observed = []
+        resolve = host._summary_llm_for_session
+
+        def capture(**kwargs):
+            client = resolve(**kwargs)
+            if client.model == "large":
+                observed.append((state.llm_binding, client.context_window))
+            return client
+
+        monkeypatch.setattr(host, "_summary_llm_for_session", capture)
+        for turn in ("switch", "again"):
+            assert (await prompt(rpc, sid, turnId=turn))["_meta"]["ok"]
+            assert state.llm_binding == target and state.agent.token_limit == 16000
+            requests.clear()
+            with pytest.raises(_SummaryInputBudgetExceeded):
+                await _create_summary(state.summary_llm, [Message(role="user", content=" word" * 26000)],
+                                      1, input_token_limit=state.agent.token_limit)
+            assert not requests
+        assert observed == [(active, 24000), (target, 24000)]
 
 
 @pytest.mark.parametrize("window,expected_limit", [(8000, 3200), (24000, 16000), (96000, 35200)])
