@@ -408,24 +408,227 @@ def todo_call(action, items, call_id="t1"):
     )])
 
 
-async def run_with_todos(tmp_path, responses, *, history=(), failed_tools=(), **limits):
-    from box_agent.tools.todo_tool import TodoStore, TodoWriteTool
+async def run_with_todos(
+    tmp_path, responses, *, history=(), failed_tools=(), extra_tools=(), stop=StopReason.END_TURN, **limits,
+):
+    from box_agent.tools.todo_tool import TodoReadTool, TodoStore, TodoWriteTool
 
     store = TodoStore()
     if history:
         store.apply_batch("create", list(history))
-    tools = [TodoWriteTool(store), ReportExecutionResultTool()]
+    tools = [TodoWriteTool(store), TodoReadTool(store), ReportExecutionResultTool(), *extra_tools]
     llm = ScriptedLLM(responses)
     messages = [Message(role="user", content="Prepare the report")]
     events = [event async for event in run_agent_loop(
         llm=llm, messages=messages, tools={tool.name: tool for tool in tools},
         workspace_dir=str(tmp_path), **limits,
     )]
-    assert events[-1].stop_reason == StopReason.END_TURN
+    assert events[-1].stop_reason == stop
     assert llm.calls == len(responses)
     assert tuple(e.tool_name for e in events if isinstance(e, ToolCallResult) and not e.success) == failed_tools
     reminders = [m.content for m in messages if m.source == "runtime" and "todo_write" in m.content]
     return store.list(), events, reminders
+
+
+def tool_response(name, call_id, **arguments):
+    return LLMResponse(content="", finish_reason="tool_calls", tool_calls=[ToolCall(
+        id=call_id, type="function",
+        function=FunctionCall(name=name, arguments=arguments),
+    )])
+
+
+@pytest.fixture
+def file_tools(tmp_path):
+    from box_agent.tools.file_tools import ReadTool, WriteTool
+
+    return [WriteTool(str(tmp_path)), ReadTool(str(tmp_path))]
+
+
+PLAN = [{"task": "Write draft", "status": "in_progress"}, {"task": "Check draft", "status": "pending"}]
+
+
+async def test_readback_checks_todos_before_the_next_action_without_changing_them(tmp_path, file_tools):
+    from box_agent.events import InjectedMessageEvent
+
+    items, events, reminders = await run_with_todos(tmp_path, [
+        todo_call("create", [*PLAN, {"task": "Independent", "status": "in_progress"}]),
+        tool_response("write_file", "w", path="draft.md", content="draft"),
+        tool_response("read_file", "r", path="draft.md"),
+        tool_response("read_file", "again", path="draft.md", refresh=True),
+        todo_call("update", [{"id": "1", "status": "completed"}, {"id": "2", "status": "in_progress"}], "t2"),
+        LLMResponse(content="Checking.", finish_reason="stop"),
+    ], extra_tools=file_tools)
+    assert len(reminders) == 1 and all(f"#{n}" in reminders[0] for n in (1, 2, 3))
+    timeline = [e.tool_name if isinstance(e, ToolCallResult) else "reminder" for e in events
+                if isinstance(e, ToolCallResult) or (
+                    isinstance(e, InjectedMessageEvent) and not e.user_visible and "todo_write" in e.content
+                )]
+    assert timeline == ["todo_write", "write_file", "read_file", "reminder", "read_file", "todo_write"]
+    assert [row["status"] for row in items] == ["completed", "in_progress", "in_progress"]
+
+
+async def test_starting_the_check_before_readback_does_not_hide_the_next_pending_task(tmp_path, file_tools):
+    # The agent starts #2 and reads the file in the same response. It has not
+    # seen the contents yet and #3 must stay pending until the model decides.
+    check = todo_call("update", [{"id": "1", "status": "completed"}, {"id": "2", "status": "in_progress"}], "t2")
+    check.tool_calls.extend(tool_response("read_file", "r", path="draft.md").tool_calls)
+    items, _, reminders = await run_with_todos(tmp_path, [
+        todo_call("create", [*PLAN, {"task": "Write summary", "status": "pending"}]),
+        tool_response("write_file", "w", path="draft.md", content="draft"),
+        check, LLMResponse(content="Checking.", finish_reason="stop"),
+    ], extra_tools=file_tools)
+    assert len(reminders) == 1 and "#1" not in reminders[0] and "#2" in reminders[0] and "#3" in reminders[0]
+    assert [row["status"] for row in items] == ["completed", "in_progress", "pending"]
+
+
+@pytest.mark.parametrize("case", ["unrelated", "temporary", "unchanged", "partial", "revised"])
+async def test_no_progress_hint_without_a_matching_output_check(tmp_path, file_tools, case):
+    (tmp_path / "other.md").write_text("draft\nmore")
+    if case == "unchanged":
+        (tmp_path / "draft.md").write_text("draft\nmore")
+    read = tool_response("read_file", "r", path="other.md" if case == "unrelated" else "draft.md",
+                         **({"limit": 1} if case == "partial" else {}))
+    if case == "revised":
+        read.tool_calls.extend(tool_response("write_file", "w2", path="draft.md", content="new").tool_calls)
+    _, _, reminders = await run_with_todos(tmp_path, [
+        todo_call("create", PLAN),
+        tool_response("write_file", "w", path="draft.md", content="draft\nmore", temporary=case == "temporary"),
+        read, LLMResponse(content="Checking.", finish_reason="stop"),
+    ], extra_tools=file_tools)
+    assert not reminders
+
+
+@pytest.mark.parametrize("first,second", [("a.md", "b.md"), ("b.md", "a.md")])
+async def test_rewriting_one_file_preserves_other_checks_in_either_order(tmp_path, file_tools, first, second):
+    batch = tool_response("read_file", "r1", path=first)
+    batch.tool_calls.extend(tool_response("read_file", "r2", path=second).tool_calls)
+    batch.tool_calls.extend(tool_response("write_file", "w3", path="b.md", content="new").tool_calls)
+    _, _, reminders = await run_with_todos(tmp_path, [
+        todo_call("create", PLAN),
+        tool_response("write_file", "w1", path="a.md", content="a"),
+        tool_response("write_file", "w2", path="b.md", content="b"),
+        batch, LLMResponse(content="Checking.", finish_reason="stop"),
+    ], extra_tools=file_tools)
+    assert len(reminders) == 1
+
+
+@pytest.mark.parametrize("path", ["a.md", "sub/b.md"])
+async def test_readback_of_either_patched_file_prompts_for_progress(tmp_path, file_tools, path):
+    from box_agent.tools.file.apply_patch_tool import ApplyPatchTool
+
+    (tmp_path / "sub").mkdir()
+    for name in ("a.md", "sub/b.md"):
+        (tmp_path / name).write_text("old\n")
+    patch = ("*** Begin Patch\n*** Update File: a.md\n@@\n-old\n+first\n"
+             "*** Update File: sub/b.md\n@@\n-old\n+second\n*** End Patch")
+    _, _, reminders = await run_with_todos(tmp_path, [
+        todo_call("create", PLAN), tool_response("apply_patch", "p", patch=patch),
+        tool_response("read_file", "r", path=path), LLMResponse(content="Checking.", finish_reason="stop"),
+    ], extra_tools=[*file_tools, ApplyPatchTool(str(tmp_path))])
+    assert len(reminders) == 1
+
+
+@pytest.mark.parametrize("matches", [True, False])
+async def test_only_a_committed_patch_invalidates_a_readback(tmp_path, file_tools, matches):
+    from box_agent.tools.file.apply_patch_tool import ApplyPatchTool
+
+    original = "draft" if matches else "missing"
+    patch = f"*** Begin Patch\n*** Update File: draft.md\n@@\n-{original}\n+edited\n*** End Patch"
+    batch = tool_response("read_file", "r", path="draft.md")
+    batch.tool_calls.extend(tool_response("apply_patch", "p", patch=patch).tool_calls)
+    _, _, reminders = await run_with_todos(tmp_path, [
+        todo_call("create", PLAN), tool_response("write_file", "w", path="draft.md", content="draft\n"),
+        batch, LLMResponse(content="Checking.", finish_reason="stop"),
+    ], extra_tools=[*file_tools, ApplyPatchTool(str(tmp_path))], failed_tools=() if matches else ("apply_patch",))
+    assert len(reminders) == int(not matches)
+
+
+@pytest.mark.parametrize("same_batch", [True, False])
+async def test_checks_do_not_survive_plan_or_batch_changes(tmp_path, file_tools, same_batch):
+    from box_agent.tools.file.apply_patch_tool import ApplyPatchTool
+
+    first = tool_response("read_file", "r1", path="a.md")
+    if same_batch:
+        boundary = todo_call("update", [{"id": "2", "task": "Check both files"}], "t2")
+    else:
+        boundary = reply_with_receipt("", PARTIAL, "report")
+    first.tool_calls.extend(boundary.tool_calls)
+    second = tool_response("read_file", "r2", path="b.md")
+    patch = "*** Begin Patch\n*** Update File: b.md\n@@\n-old\n+new\n*** End Patch"
+    second.tool_calls.extend(tool_response("apply_patch", "p", patch=patch).tool_calls)
+    batches = [first, second]
+    if same_batch:
+        first.tool_calls.extend(second.tool_calls)
+        batches = [first]
+    _, _, reminders = await run_with_todos(tmp_path, [
+        todo_call("create", PLAN),
+        tool_response("write_file", "w1", path="a.md", content="draft"),
+        tool_response("write_file", "w2", path="b.md", content="old\n"),
+        *batches, LLMResponse(content="Checking.", finish_reason="stop"),
+    ], extra_tools=[*file_tools, ApplyPatchTool(str(tmp_path))])
+    assert not reminders
+
+
+@pytest.mark.parametrize("case", ["history", "single", "parallel", "same_batch", "steps", "calls"])
+async def test_progress_requires_a_pending_transition_and_budget(tmp_path, file_tools, case):
+    tasks = PLAN[:1] if case == "single" else PLAN
+    if case == "parallel":
+        tasks = [dict(row, status="in_progress") for row in PLAN]
+    start = tool_response("todo_read", "old") if case == "history" else todo_call("create", tasks)
+    read = tool_response("read_file", "r", path="draft.md")
+    if case == "same_batch":
+        # Two items are still open, but the model has already updated this batch.
+        read.tool_calls.extend(todo_call("update", [{"id": "2", "task": "Check revised draft"}], "t2").tool_calls)
+    limits = {"steps": {"max_steps": 3, "stop": StopReason.MAX_STEPS}, "calls": {"max_tool_calls": 3}}
+    items, _, reminders = await run_with_todos(tmp_path, [
+        start, tool_response("write_file", "w", path="draft.md", content="draft"), read,
+        LLMResponse(content="Checking.", finish_reason="stop"),
+    ], history=PLAN if case == "history" else (), extra_tools=file_tools, **limits.get(case, {}))
+    assert not reminders and items[0]["status"] == "in_progress"
+
+
+@pytest.mark.parametrize("receipt", [COMPLETED, PARTIAL, MISSING_EVIDENCE])
+async def test_same_batch_receipt_owns_the_only_todo_hint(tmp_path, file_tools, receipt):
+    read = tool_response("read_file", "r", path="draft.md")
+    read.tool_calls.extend(reply_with_receipt("", receipt).tool_calls)
+    items, _, reminders = await run_with_todos(tmp_path, [
+        todo_call("create", PLAN), tool_response("write_file", "w", path="draft.md", content="draft"), read,
+        LLMResponse(content="Draft.", finish_reason="stop"),
+    ], extra_tools=file_tools, failed_tools=(EXECUTION_RESULT_TOOL_NAME,) if receipt == MISSING_EVIDENCE else ())
+    assert len(reminders) == int(receipt == COMPLETED)
+    if reminders:
+        assert "Execution result already received" in reminders[0]
+    assert [row["status"] for row in items] == ["in_progress", "pending"]
+
+
+@pytest.mark.parametrize("value,dry_run,expected", [("3", False, 1), ("bad", False, 0), ("3", True, 0)])
+async def test_only_confirmed_table_validation_prompts_for_progress(tmp_path, file_tools, value, dry_run, expected):
+    from box_agent.tools.file.validate_table_tool import ValidateTableTool
+
+    items, _, reminders = await run_with_todos(tmp_path, [
+        todo_call("create", PLAN),
+        tool_response("write_file", "w", path="draft.csv", content=f"quantity\n{value}\n"),
+        tool_response("validate_table", "v", path="draft.csv", fields={"quantity": {"type": "integer"}},
+                      dry_run=dry_run),
+        LLMResponse(content="Checked.", finish_reason="stop"),
+    ], extra_tools=[*file_tools, ValidateTableTool(str(tmp_path))])
+    assert len(reminders) == expected
+    assert [row["status"] for row in items] == ["in_progress", "pending"]
+
+
+async def test_failed_read_can_recover_and_progress_does_not_consume_final_review(tmp_path, file_tools):
+    items, _, reminders = await run_with_todos(tmp_path, [
+        todo_call("create", PLAN),
+        tool_response("write_file", "w", path="draft.md", content="draft"),
+        tool_response("read_file", "bad", path="missing.md"),
+        tool_response("read_file", "r", path="draft.md"),
+        todo_call("update", [{"id": "1", "status": "completed"}], "t2"),
+        reply_with_receipt("", COMPLETED),
+        LLMResponse(content="Check pending.", finish_reason="stop"),
+    ], extra_tools=file_tools, failed_tools=("read_file",))
+    assert len(reminders) == 2 and "#1" in reminders[0] and "#1" not in reminders[1]
+    assert "Execution result already received" in reminders[1] and "#2" in reminders[1]
+    assert [row["status"] for row in items] == ["completed", "pending"]
 
 
 @pytest.mark.asyncio

@@ -10,7 +10,7 @@ from box_agent.agent import Agent
 from box_agent.config import ToolsConfig
 from box_agent.session_history import revise_agent_history, revision_request
 from box_agent.session_log import SessionLog
-from box_agent.tools.todo_tool import TodoReadTool, TodoStore, TodoWriteTool
+from box_agent.tools.todo_tool import TodoReadTool, TodoReview, TodoStore, TodoWriteTool
 
 
 @pytest.fixture
@@ -26,6 +26,45 @@ async def create(tools, *states):
 
 async def update(tools, *changes):
     return await tools.write.invoke({"action": "update", "todos": list(changes)})
+
+
+@pytest.mark.parametrize("states,expected", [
+    (["pending"], False), (["completed", "pending"], False), (["in_progress", "pending"], True),
+])
+async def test_handoff_guidance_is_model_only_and_scoped_to_new_open_items(tools, states, expected):
+    hint = "before that action"
+    result = await create(tools, *states)
+    assert result.success and (hint in result.model_context) is expected
+    assert hint not in result.content and hint not in str(result.raw_output)
+    assert hint not in (await update(tools, {"id": str(len(states)), "status": "in_progress"})).model_context
+
+
+async def test_progress_requires_the_written_version_and_consumes_each_check_once(tmp_path, tools):
+    from box_agent.tools.file_tools import ReadTool, WriteTool
+
+    review = TodoReview(tools.write)
+    await create(tools, "in_progress", "pending", "pending")
+    writer, reader = WriteTool(str(tmp_path)), ReadTool(str(tmp_path))
+    path = tmp_path / "schedule.ics"
+
+    async def write_and_check(step, content, *, replace=False):
+        written = await writer.invoke({"path": path.name, "content": content})
+        assert written.success
+        review.observe(writer.name, written, step)
+        if replace:
+            path.write_text("different version")
+        read = await reader.invoke({"path": path.name, "refresh": True})
+        assert read.success
+        review.observe(reader.name, read, step)
+        return review.reminder(progress_step=step)
+
+    assert not await write_and_check(1, "first", replace=True)
+    assert await write_and_check(2, "second")
+    assert not await write_and_check(3, "third")
+    await update(tools, {"id": "1", "status": "completed"}, {"id": "2", "status": "in_progress"})
+    review.observe(reader.name, await reader.invoke({"path": path.name}), 4)
+    assert not review.reminder(progress_step=4)
+    assert await write_and_check(5, "fourth")
 
 
 def test_todo_contract_has_no_policy_switch(tools):

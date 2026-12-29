@@ -57,7 +57,9 @@ from ..local_tool_exposure import PLANNING_TOOL_NAMES
 from ..sub_agent_capabilities import DELEGATION_TOOLS, MAX_DELEGATION_DEPTH, active_delegation, delegation_depth
 from ..bash_tool import BashTool
 from ..jupyter_tool import JupyterSandboxTool
-from ..file_tools import ReadTool, WriteTool
+from ..file.apply_patch_tool import ApplyPatchTool
+from ..file_tools import AppendTool, EditTool, ReadTool, WriteTool
+from ..staged_file_write_tool import StagedFileWriteTool
 from ..image_generation_tool import GenerateImageTool
 from ..browser_result_adapter import (
     _prepare_browser_snapshot_output, _prepare_browser_screenshot_output,
@@ -900,6 +902,11 @@ class DefaultToolEngine:
         if text_resolution is not None:
             content, error = text_resolution.text.content, text_resolution.text.error
         hook_text_modified = bool(text_resolution and text_resolution.modified)
+        if (call.executed and result.success and not deferred and not hook_text_modified
+                and isinstance(call.target, (
+                    WriteTool, EditTool, AppendTool, StagedFileWriteTool, ApplyPatchTool, ReadTool,
+                ))):
+            self._todo_review.observe(call.name, result, control.step, workspace_dir=call.target.workspace_dir)
         outcome = await run_session_write(context.session_log, process_tool_result, ToolResultPipelineInput(
             messages=context.messages, tool_call_id=call.call_id, tool_name=call.name,
             arguments=call.arguments, result=result, visible_content=content, visible_error=error,
@@ -1320,11 +1327,16 @@ class DefaultToolEngine:
             ))
         if summary.repair_guidance:
             self._placeholder_repairs += 1
-        elif (summary.reported_outcome == "completed" and not summary.completed_turn_ending_tool
+        elif (not summary.completed_turn_ending_tool
               and (self._options.max_steps is None or control.step < self._options.max_steps)
               and (self.remaining_tool_calls is None or self.remaining_tool_calls > 0)):
-            # Check the final snapshot: the same batch may also update the list.
-            summary.repair_guidance = self._todo_review.reminder()
+            # A report owns the batch, including rejected reports with their own feedback.
+            if summary.reported_outcome == "completed":
+                summary.repair_guidance = self._todo_review.reminder()
+            elif (not any(call.name == EXECUTION_RESULT_TOOL_NAME for call in unique)
+                  and "todo_write" in self._execution_targets
+                  and (control.allowed_names is None or "todo_write" in control.allowed_names)):
+                summary.repair_guidance = self._todo_review.reminder(progress_step=control.step)
         summary.search_guidance = self._search.guidance(search, self._budget.tool_call_counts.get("web_search", 0))
         yield summary
 
