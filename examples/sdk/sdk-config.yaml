@@ -42,7 +42,7 @@ workspace_dir: "./workspace"
 system_prompt_path: "system_prompt.md"
 analysis_prompt_path: "analysis_prompt.md"
 code_prompt_path: "code_prompt.md"
-retry_on_suspected_truncation: true
+retry_on_suspected_truncation: false
 context_resource_dedup_enabled: true
 max_truncation_continuations: 3
 max_truncated_tool_call_retries: 3

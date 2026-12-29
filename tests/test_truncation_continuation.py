@@ -228,7 +228,10 @@ async def test_continuation_request_retains_real_tail_on_wire_and_masks_it_in_di
     writer = SessionTraceWriter(session_id="continuation", acp_session_id="", trace_dir=tmp_path, enabled=True)
     token = set_session_trace_writer(writer, turn_id="turn")
     try:
-        await _collect(run_agent_loop(llm=client, messages=_msgs(), tools={}, max_steps=3))
+        await _collect(run_agent_loop(
+            llm=client, messages=_msgs(), tools={}, max_steps=3,
+            truncation_continuation_enabled=finish == "stop",
+        ))
     finally:
         reset_session_trace_writer(token)
 
@@ -301,7 +304,8 @@ async def test_continuation_is_bounded():
     assert done.stop_reason == StopReason.END_TURN
 
 
-async def test_disabled_switch_skips_continuation():
+@pytest.mark.parametrize("options", [{}, {"truncation_continuation_enabled": False}])
+async def test_normal_stop_skips_continuation_unless_enabled(options):
     text = "The explanation includes the relevant details but stops in the middle of a"
     llm = MockLLM([_truncated(text)])
     events = await _collect(
@@ -310,7 +314,7 @@ async def test_disabled_switch_skips_continuation():
             messages=_msgs(),
             tools={},
             max_steps=5,
-            truncation_continuation_enabled=False,
+            **options,
         )
     )
     assert llm.calls == 1

@@ -608,7 +608,7 @@ async def _run_agent_loop_impl(
     max_parallel_tools: int = 8,
     parallel_tool_timeout_seconds: float | None = 900.0,
     provider_stale_seconds: float | None = None,
-    truncation_continuation_enabled: bool = True,
+    truncation_continuation_enabled: bool = False,
     max_truncation_continuations: int = 3,
     max_truncated_tool_call_retries: int = 3,
     truncated_tool_call_boost_cap: int = 32768,
@@ -661,7 +661,7 @@ async def _run_agent_loop_impl(
             parent turn can continue.
         artifact_detection_enabled: If False, skip cwd-rooted artifact
             snapshotting and detection.
-        truncation_continuation_enabled: If True (default), re-prompt the
+        truncation_continuation_enabled: If explicitly enabled, re-prompt the
             model once when a reply ends mid-sentence while the provider
             reported a normal finish, so the answer completes in the same
             message. See ``loop_guards.looks_like_truncated_output``.
@@ -2814,7 +2814,9 @@ async def _run_agent_loop_impl(
             and not (response.tool_calls or response.truncated_tool_calls or response.oversized_tool_calls)
             and (
                 response.finish_reason == "missing_finish"
-                or (truncation_continuation_enabled and suspected_truncation)
+                # A child hands partial evidence back without requesting any
+                # continuation. Preserve that warning even when retries are off.
+                or suspected_truncation
                 or (response.content.strip() and response.finish_reason not in {"stop", "end_turn", "stop_sequence"})
             )
         )
@@ -3889,7 +3891,7 @@ async def run_agent_loop(
     max_parallel_tools: int = 8,
     parallel_tool_timeout_seconds: float | None = 900.0,
     provider_stale_seconds: float | None = None,
-    truncation_continuation_enabled: bool = True,
+    truncation_continuation_enabled: bool = False,
     max_truncation_continuations: int = 3,
     max_truncated_tool_call_retries: int = 3,
     truncated_tool_call_boost_cap: int = 32768,

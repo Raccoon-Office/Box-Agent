@@ -309,7 +309,7 @@ class AgentConfig(BaseModel):
     # ("stop"/"end_turn") or omit it. When enabled, the loop detects this
     # conservatively (loop_guards.looks_like_truncated_output) and injects a
     # one-shot continuation so the reply finishes within the same message.
-    retry_on_suspected_truncation: bool = True
+    retry_on_suspected_truncation: bool = False
     max_truncation_continuations: int = 3
     # Truncated tool-call retry: a broken tool_call JSON stream can be
     # recovered by retrying the same turn (with the SAME messages) and
