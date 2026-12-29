@@ -8,6 +8,7 @@ import argparse
 import base64
 from concurrent.futures import ThreadPoolExecutor
 import errno
+import filecmp
 import json
 import os
 from pathlib import Path
@@ -184,6 +185,7 @@ def preview_frames(out, scene, indices, focus, *, frame=None, source=None, regio
     bounds = (410, 230) if scene['width'] >= scene['height'] else (244, 380)
     with tempfile.TemporaryDirectory(dir=out.parent) as tmp:
         stage = Path(tmp)
+        frames = []
         for i in indices:
             name = f'frame-{i:05}.png'
             if source is None:
@@ -193,6 +195,7 @@ def preview_frames(out, scene, indices, focus, *, frame=None, source=None, regio
                 path = local(source, name)
                 if not path.is_file():
                     raise ValueError(f'原预览缺少 {name}')
+            frames.append(path)
             with Image.open(path, formats=['PNG']) as image:
                 if image.size != (scene['width'], scene['height']) or image.is_animated:
                     raise ValueError(f'{name} 应为与场景尺寸一致的单帧 PNG')
@@ -201,6 +204,10 @@ def preview_frames(out, scene, indices, focus, *, frame=None, source=None, regio
                 else:
                     image.thumbnail(bounds, Image.Resampling.LANCZOS)
                     images.append((i, image.convert('RGB')))
+        # Compare original frames, not thumbnails that can hide small movements.
+        if len(frames) > 1 and all(filecmp.cmp(frames[0], path, shallow=False) for path in frames[1:]):
+            print('所选预览帧完全相同。若应有动作，请在返回的 (t, frame) => {...} 内按秒或帧号更新位置和读数，'
+                  '初始化时还没有 t 和 frame。刻意停留或循环同相位可换时刻核对。', file=sys.stderr)
         details = []
         for i, x, y, w, h in review_regions(scene, regions or {}):
             with Image.open(stage / f'frame-{i:05}.png') as image:

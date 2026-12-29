@@ -6,10 +6,10 @@ import asyncio
 import hashlib
 import os
 import stat
-from contextlib import AsyncExitStack, contextmanager
+from contextlib import AsyncExitStack
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Iterator
+from typing import TYPE_CHECKING, Any
 from uuid import uuid4
 
 from ...session_log import run_session_io
@@ -27,11 +27,12 @@ from ..file_change_receipts import (
 )
 from ..file_tools import (
     MAX_WRITE_FILE_BYTES, _binary_file_error, _decode_text, _edit_destination, _file_stamp,
+    check_child_write, record_child_write,
     _model_history_placeholder_error, _resolve_from_active_root,
 )
 from ..pptx_safety import detect_pptx_self_check_bypass
 from ..safety import backup_file, builtin_skill_write_error, validate_path_in_workspace
-from .atomic_write import open_draft, replace_preserving_access
+from .atomic_write import draft_bytes as _draft, replace_preserving_access
 from .patch_parser import Hunk, PatchError, apply_hunks, parse_patch
 
 if TYPE_CHECKING:
@@ -103,21 +104,6 @@ def _prepare(
         if error := detect_pptx_self_check_bypass(str(path), content):
             raise PatchError("UNSAFE_CHANGE", error)
     return _Update(path, original, updated, stamp, before, hashlib.sha256(updated).hexdigest(), source_version)
-
-
-@contextmanager
-def _draft(target: Path, data: bytes) -> Iterator[Path]:
-    path = target.with_name(f".box-patch-{uuid4().hex}.tmp")
-    stream = open_draft(path)
-    try:
-        with stream:
-            if stream.write(data) != len(data):
-                raise OSError("Incomplete patch write.")
-            stream.flush()
-            os.fsync(stream.fileno())
-        yield path
-    finally:
-        path.unlink(missing_ok=True)
 
 
 @dataclass(frozen=True)
@@ -341,10 +327,11 @@ class ApplyPatchTool(Tool):
         elif not self.allow_full_access:
             if error := validate_path_in_workspace(path, self.workspace_dir):
                 return ToolResult(success=False, error=error)
-        return None
+        return check_child_write(path)
 
     def _record_attachment_writes(self, updates: list[_Update], restored: bool = False) -> None:
         for update in updates:
+            record_child_write(update.path)
             digest = update.before if restored else update.after
             record_unrestricted_write(self, update.path, digest)
             if self._perm:

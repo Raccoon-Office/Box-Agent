@@ -191,6 +191,7 @@ class CliRenderer:
                     print(f"   {Colors.DIM}{line}{Colors.RESET}")
 
             case ToolCallResult(
+                tool_name=name,
                 success=ok,
                 content=text,
                 error=err,
@@ -209,6 +210,8 @@ class CliRenderer:
                     if raw_output and raw_output.get("type") == "memory_search":
                         self.render_memory_search(raw_output)
                 else:
+                    if name == "execute_code" and text and text != err:
+                        print(text)
                     print(f"{Colors.BRIGHT_RED}✗ Error:{Colors.RESET} {Colors.RED}{err}{Colors.RESET}")
 
             case ArtifactEvent(kind=kind, filename=fname, rel_path=rel, size=sz):

@@ -14,6 +14,7 @@ import yaml
 from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, StrictBool, field_validator, model_validator
 
 from .auth import should_attach_auth_header
+from .tool_interface import DEFAULT_TOOL_INTERFACE, RETIRED_DIRECT_INTERFACE, ToolInterfaceVersion
 from .user_paths import (
     box_agent_home,
     configured_box_agent_home,
@@ -171,18 +172,24 @@ class GeneralToolLimitsConfig(ToolLimitsModel):
 
 
 class WebSearchLimitsConfig(ToolLimitsModel):
-    """Per-turn web-search batching and total-call budgets."""
+    """Concurrent search capacity and per-turn search budgets."""
 
-    batch_size: int = Field(default=8, ge=1, le=32)
-    concurrency: int = Field(default=2, ge=1, le=32)
+    concurrency: int = Field(default=5, ge=1, le=32)
     total_calls: int = Field(default=80, ge=0, le=512)
     deep_research_total_calls: int = Field(default=150, ge=0, le=512)
 
-    @model_validator(mode="after")
-    def validate_concurrency(self) -> "WebSearchLimitsConfig":
-        if self.concurrency > self.batch_size:
-            raise ValueError("concurrency cannot exceed batch_size")
-        return self
+    @model_validator(mode="before")
+    @classmethod
+    def ignore_legacy_batch_size(cls, data: Any) -> Any:
+        if isinstance(data, dict) and "batch_size" in data:
+            return {key: value for key, value in data.items() if key != "batch_size"}
+        return data
+
+
+class MediaReadLimitsConfig(ToolLimitsModel):
+    """Independent capacity for one media-reading tool."""
+
+    concurrency: int = Field(default=5, ge=1, le=32)
 
 
 class SearchFilesLimitsConfig(ToolLimitsModel):
@@ -191,23 +198,22 @@ class SearchFilesLimitsConfig(ToolLimitsModel):
     consecutive_empty_limit: int = Field(default=8, ge=1, le=50)
 
 
-class SubAgentToolLimitsConfig(ToolLimitsModel):
-    """Sub-agent loop and stall-detection limits."""
-
-    general_max_steps: int = Field(default=80, ge=1, le=256)
-    general_max_tool_calls: int = Field(default=48, ge=1, le=256)
-    # Parsed for existing configs but no longer selects a separate legacy loop.
-    legacy_max_steps: int = Field(default=60, ge=1, le=256)
-    no_progress_steps: int = Field(default=8, ge=1, le=50)
-
-
 class ToolLimitsConfig(ToolLimitsModel):
     """Single typed source for user-tunable tool execution limits."""
 
     general: GeneralToolLimitsConfig = Field(default_factory=GeneralToolLimitsConfig)
     web_search: WebSearchLimitsConfig = Field(default_factory=WebSearchLimitsConfig)
+    inspect_images: MediaReadLimitsConfig = Field(default_factory=MediaReadLimitsConfig)
+    read_video: MediaReadLimitsConfig = Field(default_factory=MediaReadLimitsConfig)
     search_files: SearchFilesLimitsConfig = Field(default_factory=SearchFilesLimitsConfig)
-    sub_agent: SubAgentToolLimitsConfig = Field(default_factory=SubAgentToolLimitsConfig)
+
+    def concurrency_limits(self) -> dict[str, int]:
+        """Per-tool capacities within a single parallel group."""
+        return {
+            "web_search": self.web_search.concurrency,
+            "inspect_images": self.inspect_images.concurrency,
+            "read_video": self.read_video.concurrency,
+        }
 
 
 class MemoryHttpOperation(BaseModel):
@@ -269,7 +275,7 @@ class AgentConfig(BaseModel):
     max_steps: int | None = None
     # New host sessions pin this protocol in Session Log. Existing sessions
     # retain their recorded version; unmarked historical logs use v1.
-    tool_interface_version: Literal[1, 2] = 2
+    tool_interface_version: ToolInterfaceVersion = DEFAULT_TOOL_INTERFACE
     workspace_dir: str = Field(default_factory=default_workspace_dir)
     # Hard ceiling on how many parallel_safe tool calls (sub_agent,
     # generate_image) run concurrently within a single step, regardless of how
@@ -293,11 +299,6 @@ class AgentConfig(BaseModel):
     # using the same formula as the main agent. A positive legacy override is
     # an optional cap, never permission to exceed the selected model's capacity.
     sub_agent_token_limit: int | None = Field(default=None, gt=0)
-    # Total wall-clock cap for the tool-free synthesis call used by
-    # Tool-free synthesis used when a sub_agent request includes ``files``.
-    # Set to 0 to rely only on the provider request timeout. This remains
-    # separate from the sub-agent parallel batch timeout above.
-    sub_agent_batch_synthesis_timeout_seconds: float = 600.0
     # Continue an active durable goal after a natural end_turn, bounded so a
     # third-party outage or bad plan cannot loop forever.
     goal_autopilot_enabled: bool = True
@@ -308,7 +309,7 @@ class AgentConfig(BaseModel):
     # ("stop"/"end_turn") or omit it. When enabled, the loop detects this
     # conservatively (loop_guards.looks_like_truncated_output) and injects a
     # one-shot continuation so the reply finishes within the same message.
-    retry_on_suspected_truncation: bool = True
+    retry_on_suspected_truncation: bool = False
     max_truncation_continuations: int = 3
     # Truncated tool-call retry: a broken tool_call JSON stream can be
     # recovered by retrying the same turn (with the SAME messages) and
@@ -356,6 +357,11 @@ class AgentConfig(BaseModel):
     memory_promotion_hit_threshold: int = 5  # min explicit-search hits before suggesting promotion
     memory_promotion_cooldown_days: int = 14  # skip re-proposing for this long
 
+    @field_validator("tool_interface_version", mode="before")
+    @classmethod
+    def _upgrade_retired_protocol(cls, value):
+        return DEFAULT_TOOL_INTERFACE if value == RETIRED_DIRECT_INTERFACE else value
+
     @field_validator("memory_tenant_id", "memory_user_id", mode="before")
     @classmethod
     def normalize_memory_identity(cls, value: Any) -> str:
@@ -388,12 +394,11 @@ class ToolsConfig(BaseModel):
     enable_bash: bool = True
     enable_todo: bool = True  # Task tracking for multi-step workflows
     enable_sub_agent: bool = True  # Sub-agent for isolated context execution
-    # Offer receipts and MCP App follow-ups on trigger, device operations beyond
+    # Offer MCP App follow-ups on trigger, device operations beyond
     # device_list on search, and image generation and delegation on demand in v2.
     # False always offers these tools.
     on_demand_tool_exposure: bool = True
     bash_default_timeout_seconds: int = Field(default=300, ge=1, le=3600)
-    bash_max_timeout_seconds: int = Field(default=1200, ge=1, le=7200)
 
     # Safety
     allow_full_access: bool = False  # When False, tools are restricted to workspace
@@ -406,14 +411,6 @@ class ToolsConfig(BaseModel):
     enable_mcp: bool = True
     mcp_config_path: str = "mcp.json"
     mcp: MCPConfig = Field(default_factory=MCPConfig)
-
-    @model_validator(mode="after")
-    def validate_bash_timeouts(self) -> "ToolsConfig":
-        if self.bash_default_timeout_seconds > self.bash_max_timeout_seconds:
-            raise ValueError(
-                "bash_default_timeout_seconds cannot exceed bash_max_timeout_seconds"
-            )
-        return self
 
 
 class FilesystemPermissions(BaseModel):
@@ -664,6 +661,8 @@ class Config(BaseModel):
             raise ValueError("tool_limits must be a mapping")
         # Old installations can still pin main-turn limits in YAML. Keep
         # explicit SDK budgets separate from the unbounded CLI/desktop policy.
+        # Legacy child loop caps are superseded by the parent run policy.
+        tool_limits_data.pop("sub_agent", None)
         general = tool_limits_data.get("general")
         if isinstance(general, dict):
             general.pop("max_tool_calls", None)

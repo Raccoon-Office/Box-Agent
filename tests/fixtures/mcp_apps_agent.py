@@ -46,10 +46,10 @@ class FixtureModel:
                 name="tool_search", arguments={"tool_names": ["mcp__flight-fixture__list_flights"]}))
         elif len(self.requests) == 2:
             result = next(m for m in messages if m.role == "tool" and m.tool_call_id == "discover-flights")
-            target = next(row for row in json.loads(result.content)["activated"] if row["name"] == "mcp__flight-fixture__list_flights")
+            target = next(row for row in json.loads(result.content)["tools"] if row["name"] == "mcp__flight-fixture__list_flights")
             call = ToolCall(id="flights-original", type="function", function=FunctionCall(
-                name="call_tool", arguments={"tool_ref": target["tool_ref"],
-                    "arguments_json": json.dumps({"date": "2026-11-20"})}))
+                name="call_tool", arguments={"name": target["name"],
+                    "arguments": {"date": "2026-11-20"}}))
         elif next((m.tool_call_id for m in reversed(messages) if m.role == "tool"), None) == "flights-original":
             # Only the turn that just produced the card waits, never a peer prompt.
             while self.release is not None and not self.release.exists():
@@ -84,9 +84,9 @@ class StandardViewModel:
         elif call_id not in replies:
             discovery = replies[f"discover-{text}"]
             assert isinstance(discovery, str)
-            activated = json.loads(discovery)["activated"]
-            ref = next(row["tool_ref"] for row in activated if row["name"] == name)
-            step, tool, args = call_id, "call_tool", {"tool_ref": ref, "arguments_json": json.dumps({"text": text})}
+            definitions = json.loads(discovery)["tools"]
+            assert any(row["name"] == name and row["input_schema"] for row in definitions)
+            step, tool, args = call_id, "call_tool", {"name": name, "arguments": {"text": text}}
         elif f"stop-{text}" not in replies:
             step, tool, args = f"stop-{text}", "mcp_app_followup", {
                 "action": "stop", "tool_call_id": call_id, "disposition": "display_only", "reason": "View ready."}

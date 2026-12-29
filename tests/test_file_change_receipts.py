@@ -73,8 +73,8 @@ async def test_script_reads_never_adopt_peer_outputs_and_scripts_remain_parallel
     a = BashTool(workspace_dir=str(tmp_path), allow_full_access=True)
     b = BashTool(workspace_dir=str(tmp_path), allow_full_access=True)
     read, write = await asyncio.wait_for(asyncio.gather(
-        a.invoke({'command': 'touch ready; while [ ! -f peer.txt ]; do sleep 0.01; done; cat peer.txt', 'timeout': 5}),
-        b.invoke({'command': 'while [ ! -f ready ]; do sleep 0.01; done; printf peer > peer.txt', 'timeout': 5}),
+        a.invoke({'command': 'touch ready; while [ ! -f peer.txt ]; do sleep 0.01; done; cat peer.txt'}),
+        b.invoke({'command': 'while [ ! -f ready ]; do sleep 0.01; done; printf peer > peer.txt'}),
     ), 10)
     assert read.success and write.success
     assert not (read.raw_output or {}).get('file_changes')
@@ -101,7 +101,7 @@ async def test_bash_can_call_a_nested_sdk_writer(tmp_path, monkeypatch, disjoint
     script.write_text(source, encoding='utf-8')
     command = shlex.join([Path(sys.executable).as_posix(), script.as_posix()])
     result = await asyncio.wait_for(BashTool(workspace_dir=str(tmp_path), allow_full_access=True).invoke({
-        'command': command, 'timeout': 15,
+        'command': command,
     }), 20)
     assert result.success, result.error
     assert 'nested committed' in result.content
@@ -113,7 +113,7 @@ async def test_bash_can_call_a_nested_sdk_writer(tmp_path, monkeypatch, disjoint
 @pytest.mark.parametrize('kernel', [False, True])
 async def test_python_can_call_a_nested_sdk_writer_without_popen_patches(tmp_path, monkeypatch, kernel):
     import subprocess
-    from box_agent.tools.jupyter_tool import JupyterSandboxTool, JupyterKernelSession
+    from box_agent.tools.jupyter_tool import ExecutionStatus, JupyterSandboxTool, JupyterKernelSession, KernelResult
     monkeypatch.setenv('BOX_AGENT_HOME', str(tmp_path / 'profile'))
     original = subprocess.Popen.__init__
     tool = JupyterSandboxTool(workspace_dir=str(tmp_path))
@@ -136,9 +136,9 @@ async def test_python_can_call_a_nested_sdk_writer_without_popen_patches(tmp_pat
     else:
         def execute(code, timeout):
             exec(code, {})
-            return '', [], None
+            return KernelResult(ExecutionStatus.COMPLETED, '', [])
         session = SimpleNamespace(workspace=tmp_path, is_alive=lambda: True, execute=execute, stop=AsyncMock())
-    monkeypatch.setattr(tool, '_sessions', {'s1': session})
+    monkeypatch.setattr(tool, '_sessions', {tool._session_key('s1'): session})
     try:
         for _ in range(2):
             result = await asyncio.wait_for(tool.invoke({'code': code, 'session_id': 's1', 'timeout': 10}), 20)
@@ -247,7 +247,7 @@ async def test_publish_transaction_commits_binary_and_seals_open_script_input(tm
 
 @pytest.mark.asyncio
 async def test_publish_transaction_checks_current_permission_and_delegated_scope(tmp_path):
-    from box_agent.tools.sub_agent_tool import _WriteScopedTool
+    from box_agent.tools.background_delegation import _WriteScopedTool
     allow = True
     class Permissions:
         def check(self, **kwargs):
@@ -644,7 +644,7 @@ async def test_direct_receipts_use_the_canonical_workspace_through_aliases(tmp_p
 @pytest.mark.asyncio
 @pytest.mark.parametrize('kind', ['write', 'append', 'edit'])
 async def test_delegated_writes_through_workspace_aliases_keep_their_scope(tmp_path, kind):
-    from box_agent.tools.sub_agent_tool import _WriteScopedTool
+    from box_agent.tools.background_delegation import _WriteScopedTool
     real, alias = tmp_path / 'real', tmp_path / 'alias'
     (real / 'allowed').mkdir(parents=True)
     alias.symlink_to(real, target_is_directory=True)

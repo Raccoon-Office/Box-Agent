@@ -17,10 +17,33 @@ def _prompt() -> str:
 
 def test_system_prompt_guides_observable_background_work():
     prompt = render_system_prompt_template(_prompt())
+    assert "同批的 `bash` 和 `execute_code` 默认仍按顺序执行" in prompt
+    assert "run_in_background=true" in prompt
+    assert "复用同一 Python 内核" in prompt
     assert "可观察进度的后台执行" in prompt
-    assert "避免使用长时间固定 sleep" in prompt
-    assert "进程状态、输出变化和实际耗时" in prompt
-    assert "先做能独立推进的工作，确需等待时再单独调用" in prompt
+    assert "先推进独立工作" in prompt
+    assert "任务完成后本轮自动继续" in prompt
+    assert "避免轮询或固定 sleep" in prompt
+
+
+def test_parallel_plan_distinguishes_batching_from_background_execution():
+    prompt = render_system_prompt_template(_prompt())
+    workflow = prompt.split("<workflow>", 1)[1].split("</workflow>", 1)[0]
+    assert "独立的耗时任务一起启动" in workflow
+    assert "用户要求串行" in workflow
+    assert '第一项传 `"run_in_background": true`' in prompt.split('</workflow>', 1)[1]
+    assert "同一响应中连续调用多个 `sub_agent`" in workflow
+    assert "run_in_background" not in resolve_capability_placeholders(_raw_prompt(), {"read_file"})
+
+
+def test_background_guidance_respects_available_executors():
+    placeholder = "{BACKGROUND_EXECUTION}"
+    assert resolve_capability_placeholders(placeholder, {"read_file"}) == ""
+    python = resolve_capability_placeholders(placeholder, {"execute_code"})
+    assert "`execute_code`" in python and "bash" not in python
+    assert "第二项立即开始" not in python
+    shell = resolve_capability_placeholders(placeholder, {"bash"})
+    assert "第二项立即开始" in shell and "execute_code" not in shell
 
 
 def test_system_prompt_keeps_the_stable_template_compact():
@@ -249,19 +272,23 @@ def test_system_prompt_pauses_only_for_blocking_input_or_sensitive_decisions():
 def test_system_prompt_checks_explicit_requirements_before_completion():
     prompt = _prompt()
 
-    assert "**完成定义**" in prompt
-    assert "格式与页数（或用户点名的其他验收项）" in prompt
-    assert "产物文件存在不等于任务完成" in prompt
-    assert "须在交付中明确写出缺口与降级说明，不得宣称已完成" in prompt
-    assert "**产物降级**" in prompt
+    assert "交付前对照用户原话和后续补充" in prompt
+    assert "冲突处以最新更正为准" in prompt
+    assert "已满足、未验证和明确失败" in prompt
+    assert "非关键检查或增强失败时保留可用成果" in prompt
+    assert "如实说明未验证项和交付缺口，不得将未完成的任务宣称为已完成" in prompt
     assert "明确标记未完成和证据缺口" in prompt
 
 
 def test_verification_uses_evidence_appropriate_to_the_requested_outcome():
     workflow = _prompt().split("<workflow>", 1)[1].split("</workflow>", 1)[0]
-    assert "文字和数据优先读回" in workflow and "视觉要求看实际呈现" in workflow
-    assert "同一对象的前后状态和预期结果" in workflow
-    assert "复用已通过的校验或回执" in workflow and "同一产物最多修补 2 轮" in workflow
+    assert "先验证内容和功能，有视觉要求时再看实际呈现" in workflow
+    assert "复用有效证据，只补查缺项" in workflow
+    assert "必要的全量校验和独立审计" in workflow
+    assert "待办和自选方案只辅助执行" in workflow
+    assert "发现具体缺陷再修改" in workflow and "复核受影响的部分" in workflow
+    assert "自选方案失败可舍弃" in workflow and "先核对检查方法" in workflow
+    assert "最多修补" not in workflow
 
 
 def test_runtime_confirmation_is_explicit_and_not_duplicated_in_image_guidance():

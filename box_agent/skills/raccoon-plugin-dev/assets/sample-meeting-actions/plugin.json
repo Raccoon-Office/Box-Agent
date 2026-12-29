@@ -1,0 +1,14 @@
+{
+  "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
+  "name": "sample-meeting-actions",
+  "version": "1.0.0",
+  "description": "把会议记录中已经决定的事项整理成待办表，标出还需要确认的信息。",
+  "extensions": {
+    "com.raccoon": {
+      "displayName": "会议待办",
+      "slots": [
+        {"type": "composer_toggle", "skill": "sample-meeting-actions", "title": "提取会议待办"}
+      ]
+    }
+  }
+}

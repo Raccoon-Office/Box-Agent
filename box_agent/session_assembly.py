@@ -10,6 +10,7 @@ import asyncio
 import inspect
 import os
 from contextlib import AbstractAsyncContextManager, nullcontext
+from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -20,7 +21,6 @@ from .composition import (
 )
 from .env_context import EnvContext, build_env_context_prompt
 from .experts import ExpertSessionContext
-from .execution_profile import blocked_skills_for_profile
 from .tools.permissions import CapabilityPolicy
 from .skill_paths import managed_builtin_skills_dir
 from .tools.bash_tool import BashTool
@@ -248,7 +248,8 @@ async def prepare_tools(resources: SessionResources) -> None:
         await _bind_skill_runtime(resources)
         return
     expert = resources.state.get("expert_context")
-    if expert is not None and resources.skill_loader is not None:
+    if (expert is not None and resources.skill_loader is not None
+            and not resources.skill_loader.defer_external):
         resources.skill_loader = await resources.skill_loader.awith_expert_skill_sources(expert.skill_names())
     runtime_context = resources.state.get("skill_runtime_context") or build_skill_runtime_context(
         sandbox_mode=options.sandbox_mode,
@@ -318,15 +319,20 @@ async def prepare_tools(resources: SessionResources) -> None:
                 skill_access_filter=host.skill_access_filter,
                 **({"skill_filter": host.skill_catalog_filter}
                    if isinstance(tool, ListSkillsTool) else {}),
-                blocked_skill_names=blocked_skills_for_profile(
-                    resources.state.get("execution_profile"), getattr(tool, "blocked_skill_names", ()),
-                ),
+                blocked_skill_names=frozenset(tool.blocked_skill_names),
                 explicitly_allowed_skill_names=resources.state.setdefault("explicitly_allowed_skill_names", set()),
             )
             if isinstance(tool, (GetSkillTool, ListSkillsTool)) else tool
             for tool in resources.tools
         ]
     workspace_tools_factory = host.workspace_tools_factory or add_workspace_tools
+    if workspace_tools_factory is add_workspace_tools:
+        # A host-supplied factory (notably ACP) owns its registry across rebinds.
+        from .tools.jobs import BackgroundJobRegistry
+
+        jobs = BackgroundJobRegistry()
+        resources.cleanup.push_async_callback(jobs.aclose)
+        workspace_tools_factory = partial(add_workspace_tools, job_registry=jobs)
     log_path = getattr(host.session_log, "path", None)
     log_header = getattr(host.session_log, "header", None)
     log_id = log_header.get("id") if isinstance(log_header, dict) else None
@@ -337,7 +343,6 @@ async def prepare_tools(resources: SessionResources) -> None:
         non_interactive=options.non_interactive, output=host.output,
         llm=resources.llm_client, permission_engine=permission_engine,
         skill_runtime_context=runtime_context, skill_loader=resources.skill_loader,
-        skill_access_filter=host.skill_access_filter,
         env_context=resources.state.get("env_context"),
         **(dict(session_dir=log_path.parent)
            if isinstance(log_path, Path) and _accepts_keyword(workspace_tools_factory, "session_dir") else {}),
@@ -350,10 +355,6 @@ async def prepare_tools(resources: SessionResources) -> None:
            and _accepts_keyword(workspace_tools_factory, "auto_resolve_decisions") else {}),
         **(dict(skill_entry=options.profile)
            if _accepts_keyword(workspace_tools_factory, "skill_entry") else {}),
-        capability_state_provider=host.capability_state_provider or (lambda: (
-            "loading" if resources.mcp_task is not None and not resources.mcp_task.done()
-            else "ready"
-        )),
         # full_access means the same thing for every entry point (ACP _meta,
         # CLI --permission-mode): skip the dangerous-command approval prompt.
         **(dict(bypass_dangerous_command_approval=True)
@@ -565,10 +566,7 @@ async def finish_session(session: Any, resources: SessionResources) -> None:
             session_skill_loader,
             include_disabled=False,
             skill_filter=resources.context.host.skill_catalog_filter,
-            blocked_skill_names=blocked_skills_for_profile(
-                resources.state.get("execution_profile"),
-                getattr(agent.tools.get("get_skill"), "blocked_skill_names", ()),
-            ),
+            blocked_skill_names=frozenset(getattr(agent.tools.get("get_skill"), "blocked_skill_names", ())),
             explicitly_allowed_skill_names=resources.state.setdefault("explicitly_allowed_skill_names", set()),
         )
         selector.bind(agent.messages[0].content)
@@ -800,9 +798,7 @@ def _compose_session_prompt(
             resolve_capability_placeholders(render_system_prompt_template(text, agent_identity=agent_identity), available_tools,
                                            skill_sourcing_provided=skill_sourcing_provided),
             replacements={
-                "{SANDBOX_INFO}": build_sandbox_info_prompt(
-                    available_tools, file_delivery_included="{FILE_DELIVERY_INFO}" in text,
-                ) if sandbox_mode else "",
+                "{SANDBOX_INFO}": build_sandbox_info_prompt(available_tools) if sandbox_mode else "",
                 "{FILE_DELIVERY_INFO}": build_file_delivery_prompt(available_tools),
             },
             segments=(build_project_workspace_mode_prompt(available_tools)

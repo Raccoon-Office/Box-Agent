@@ -169,16 +169,6 @@ async def test_market_binding_requirement_survives_download_and_restore(
         host._base_tools[:], host._skill_loader = create_skill_tools(sources=[(root, "user")])
     key = "expert" if kind == "expert" else "expertTeam"
     params = {"cwd": str(tmp_path / "workspace"), key: reference(body)}
-    if required and installation_state != "matching_id":
-        with pytest.raises(RequestError) as error:
-            await host.new_session(**params)
-        assert error.value.data["code"] == "EXPERT_DEPENDENCIES_NOT_READY"
-        assert error.value.data["dependencies"][0]["name"] == "market-method"
-        if installation_state != "missing":
-            assert error.value.data["dependencies"][0]["state"] == "unavailable"
-            assert "identity" in error.value.data["dependencies"][0]["reason"]
-        assert not host._sessions
-        return
     response = await host.new_session(**params)
     for restore in (None, host.load_session, host.resume_session):
         if restore is not None:
@@ -301,26 +291,18 @@ async def test_omitted_optional_binding_is_reconsidered_when_required_expert_is_
 
 @pytest.mark.asyncio
 async def test_optional_identity_cannot_replace_required_identity_after_catalog_refresh(host, tmp_path):
-    from box_agent.tools.sub_agent_capabilities import CapabilityFailure, CapabilityResolver, parse_delegation_spec
 
     marker = _installed_market_method(host, tmp_path, identity="market-id")
     response = await host.new_session(cwd=str(tmp_path / "workspace"), **_mixed_market_team())
     state = host._sessions[response.sessionId]
-    spec = parse_delegation_spec(task="Review the material.", skills=["market-method"])
-    assert not isinstance(spec, CapabilityFailure)
-    resolver = CapabilityResolver()
-    resolved = resolver.resolve(spec, parent_tools=state.agent.tools, skill_loader=state.skill_loader)
-    assert not isinstance(resolved, CapabilityFailure)
-    assert "MARKET_BODY" in resolved.skills[0].content
+    assert "MARKET_BODY" in (await _read_session_skill(state, "market-method")).content
     path = marker.parent / "SKILL.md"
     original_body = path.read_text()
     marker.write_text(json.dumps({"source": "hub", "skillId": "other-id"}))
     path.write_text(original_body.replace("MARKET_BODY", "WRONG_OPTIONAL_BODY"))
+    await state.skill_loader.areload()
     read = await _read_session_skill(state, "market-method")
     assert not read.success and "WRONG_OPTIONAL_BODY" not in (read.content or "")
-    resolved = resolver.resolve(spec, parent_tools=state.agent.tools, skill_loader=state.skill_loader)
-    assert isinstance(resolved, CapabilityFailure)
-    assert resolved.code == "SKILL_BROKEN"
     state.agent.skill_runtime.select(["market-method"])
     assert "WRONG_OPTIONAL_BODY" not in str(state.agent.skill_runtime.materialize_selected_messages([]))
     marker.write_text(json.dumps({"source": "hub", "skillId": "market-id"}))
@@ -336,10 +318,9 @@ async def test_optional_conflict_handling_never_weakens_required_identity_checks
     if both_required:
         member = meta["expertTeam"]["members"][0]
         member["defaultSkills"] = member.pop("optionalSkills")
-    with pytest.raises(RequestError) as error:
-        await host.new_session(cwd=str(tmp_path / "workspace"), **meta)
-    assert error.value.data["code"] == "EXPERT_DEPENDENCIES_NOT_READY"
-    assert not host._sessions
+    response = await host.new_session(cwd=str(tmp_path / "workspace"), **meta)
+    read = await _read_session_skill(host._sessions[response.sessionId], "market-method")
+    assert not read.success and "MARKET_BODY" not in (read.content or "")
 
 
 @pytest.mark.asyncio
@@ -360,9 +341,6 @@ async def test_optional_market_binding_does_not_change_unbound_local_or_ordinary
 @pytest.mark.asyncio
 @pytest.mark.parametrize("other_identity", ["other-id", None, []])
 async def test_optional_team_market_conflict_cannot_be_delegated(host, tmp_path, other_identity):
-    from box_agent.tools.sub_agent_capabilities import (
-        CapabilityFailure, CapabilityResolver, parse_delegation_spec,
-    )
 
     _installed_market_method(host, tmp_path, identity="market-id")
     lead = _optional_market_expert()["expert"]
@@ -374,13 +352,6 @@ async def test_optional_team_market_conflict_cannot_be_delegated(host, tmp_path,
     })
     state = host._sessions[response.sessionId]
     assert not (await _read_session_skill(state, "market-method")).success
-    spec = parse_delegation_spec(task="Review the material.", skills=["market-method"])
-    assert not isinstance(spec, CapabilityFailure)
-    resolved = CapabilityResolver().resolve(spec, parent_tools=state.agent.tools, skill_loader=state.skill_loader)
-    assert isinstance(resolved, CapabilityFailure)
-    assert resolved.code == "SKILL_BROKEN"
-
-
 @pytest.mark.asyncio
 @pytest.mark.parametrize("restore", ["load_session", "resume_session"])
 async def test_market_identity_change_blocks_restore_selection_and_recovers_after_install(host, tmp_path, restore):
@@ -409,6 +380,7 @@ async def test_market_identity_change_blocks_restore_selection_and_recovers_afte
     marker.write_text(json.dumps({"source": "hub", "skillId": "market-id"}))
     assert (await _read_session_skill(state, "market-method")).success
     marker.unlink()
+    await state.skill_loader.areload()
     assert not (await _read_session_skill(state, "market-method")).success
     marker.write_text(json.dumps({"source": "hub", "skillId": "market-id"}))
     assert (await _read_session_skill(state, "market-method")).success
@@ -420,17 +392,16 @@ async def test_transitively_required_market_identity_failure_keeps_live_session(
     marker = _installed_market_method(host, tmp_path, required_by="root-method")
     cwd = str(tmp_path / "workspace")
     first = await host.new_session(cwd=cwd)
-    original = host._sessions[first.sessionId]
     meta = _optional_market_expert(default_skills=["root-method"])
-    ident = "stable-market-chat" if method == "new_session" else first.sessionId
-    with pytest.raises(RequestError) as error:
-        await getattr(host, method)(cwd=cwd, **binding_id(method, ident), **meta)
-    assert error.value.data["code"] == "EXPERT_DEPENDENCIES_NOT_READY"
-    assert error.value.data["dependencies"][0]["dependencyName"] == "market-method"
-    assert host._sessions[first.sessionId] is original
-    assert (await host.prompt(session_id=first.sessionId, prompt=[{"type": "text", "text": "continue"}])).stopReason == "end_turn"
+    response = await getattr(host, method)(cwd=cwd, **binding_id(method, first.sessionId), **meta)
+    session_id = response.sessionId if method == "new_session" else first.sessionId
+    state = host._sessions[session_id]
+    read = await _read_session_skill(state, "root-method")
+    assert not read.success and "market-method" in str(read.error)
+    assert "identity" in state.skill_loader.get_skill("market-method").broken_reason
+    assert (await host.prompt(session_id=session_id, prompt=[{"type": "text", "text": "continue"}])).stopReason == "end_turn"
     marker.write_text(json.dumps({"source": "hub", "skillId": "market-id"}))
-    await getattr(host, method)(cwd=cwd, **binding_id(method, ident), **meta)
+    assert (await _read_session_skill(state, "root-method")).success
 
 
 @pytest.mark.asyncio
@@ -451,62 +422,37 @@ async def test_omitted_market_binding_cannot_be_satisfied_by_another_members_ide
         )
     cwd = str(tmp_path / "workspace")
     first = await host.new_session(cwd=cwd)
-    original = host._sessions[first.sessionId]
-    before = original.agent.session_log.path.read_bytes()
     selected = _mixed_market_team(required_role=required_role, dependent_skill="member-root")
     requested = copy.deepcopy(selected)
-    ident = "transitive-market-chat" if method == "new_session" else first.sessionId
-    with pytest.raises(RequestError) as error:
-        await getattr(host, method)(cwd=cwd, **binding_id(method, ident), **selected)
-    assert error.value.data["code"] == "EXPERT_DEPENDENCIES_NOT_READY"
-    assert len(error.value.data["dependencies"]) == 1
-    failure = error.value.data["dependencies"][0]
-    assert failure["expertId"] == "optional-expert"
-    assert failure["name"] == "member-root"
-    assert failure["dependencyName"] == "market-method"
-    assert failure["state"] == "unavailable" and "identity" in failure["reason"]
-    assert "skillId" not in failure  # Do not label the root with the dependency's ID.
+    response = await getattr(host, method)(cwd=cwd, **binding_id(method, first.sessionId), **selected)
+    session_id = response.sessionId if method == "new_session" else first.sessionId
+    state = host._sessions[session_id]
+    read = await _read_session_skill(state, "member-root")
+    assert not read.success and "identity" in str(read.error)
+    assert "MARKET_BODY" not in (read.content or "")
     assert selected == requested
-    assert host._sessions[first.sessionId] is original
-    assert original.agent.session_log.path.read_bytes() == before
-    assert (await host.prompt(session_id=first.sessionId,
+    assert (await host.prompt(session_id=session_id,
                               prompt=[{"type": "text", "text": "continue"}])).stopReason == "end_turn"
     # Fix the member's binding; the same lifecycle request must now succeed.
     selected = _mixed_market_team(required_role=required_role, optional_identity="market-id",
                                   dependent_skill="member-root")
-    await getattr(host, method)(cwd=cwd, **binding_id(method, ident), **selected)
-    current = host._sessions[first.sessionId]
+    response = await getattr(host, method)(cwd=cwd, **binding_id(method, session_id), **selected)
+    current = host._sessions[response.sessionId if method == "new_session" else session_id]
     assert (await _read_session_skill(current, "member-root")).success
     assert (await _read_session_skill(current, "market-method")).success
 
 
-def _recording_skill_delegate(state):
+def _child_skill_reader(state):
     from box_agent.tools.sub_agent_tool import SubAgentTool
 
-    class RecordingLLM(DoneLLM):
-        def __init__(self):
-            self.requests = []
-
-        async def generate_stream(self, *args, **kwargs):
-            self.requests.append((args, kwargs))
-            async for event in super().generate_stream(*args, **kwargs):
-                yield event
-
-    llm = RecordingLLM()
-    tool = SubAgentTool(llm=llm, parent_tools=state.agent.tools,
-                        workspace_dir=str(state.agent.workspace_dir),
-                        parent_system_prompt=state.agent.system_prompt)
-    tool.set_skill_provider(lambda: state.skill_loader)
-    tool.set_parent_session_log(state.agent.session_log)
-    return tool, llm
+    child = SubAgentTool(llm=None, parent_tools=state.agent.tools)
+    return child._resolve_child_tools()["get_skill"]
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("indirect", [False, True])
-@pytest.mark.parametrize("skills", [["member-root"], ["market-method", "member-root"],
-                                  ["member-root", "market-method"]])
 async def test_optional_root_cannot_read_or_delegate_another_experts_market_identity(
-    host, tmp_path, indirect, skills,
+    host, tmp_path, indirect,
 ):
     _installed_market_method(host, tmp_path, identity="market-id",
                              required_by="intermediate" if indirect else "member-root")
@@ -521,13 +467,11 @@ async def test_optional_root_cannot_read_or_delegate_another_experts_market_iden
     meta["expertTeam"]["members"][0]["optionalSkills"].append("member-root")
     response = await host.new_session(cwd=str(tmp_path / "workspace"), **meta)
     state = host._sessions[response.sessionId]
-    delegate, llm = _recording_skill_delegate(state)
+    reader = _child_skill_reader(state)
     read = await _read_session_skill(state, "member-root")
-    result = await delegate.execute(task="Review the material using the member method.", skills=skills,
-                                    budget={"max_steps": 1, "max_tool_calls": 1})
+    result = await reader.execute("member-root")
     assert not read.success and "identity" in str(read.error)
-    assert not result.success and "SKILL_DEPENDENCY_IDENTITY_MISMATCH" in str(result.error)
-    assert llm.requests == []  # Reject before a child receives the wrong market Skill body.
+    assert not result.success and "identity" in str(result.error)
     leader_read = await _read_session_skill(state, "market-method")
     assert leader_read.success and "MARKET_BODY" in leader_read.content
     assert not state.skill_loader.get_skill("market-method").broken
@@ -548,28 +492,22 @@ async def test_market_dependency_added_after_start_is_rechecked_and_recovers_aft
         meta["expertTeam"]["members"][0]["optionalSkills"].append("member-root")
     response = await host.new_session(cwd=str(tmp_path / "workspace"), **meta)
     state = host._sessions[response.sessionId]
-    delegate, llm = _recording_skill_delegate(state)
+    reader = _child_skill_reader(state)
     assert (await _read_session_skill(state, "member-root")).success
-    assert (await delegate.execute(task="Review the material.", skills=["member-root"],
-                                   budget={"max_steps": 1, "max_tool_calls": 1})).success
-    assert llm.requests
-    llm.requests.clear()
+    assert (await reader.execute("member-root")).success
 
     path.write_text(dependent_body)
+    await state.skill_loader.areload()
     read = await _read_session_skill(state, "member-root")
-    result = await delegate.execute(task="Review the updated material.", skills=["member-root"],
-                                    budget={"max_steps": 1, "max_tool_calls": 1})
+    result = await reader.execute("member-root")
     assert not read.success and "identity" in str(read.error)
-    assert not result.success and "SKILL_DEPENDENCY_IDENTITY_MISMATCH" in str(result.error)
-    assert llm.requests == []
+    assert not result.success and "identity" in str(result.error)
     assert host._sessions[response.sessionId] is state
     assert (await _read_session_skill(state, "market-method")).success
 
     path.write_text(standalone_body)
     assert (await _read_session_skill(state, "member-root")).success
-    assert (await delegate.execute(task="Review the corrected material.", skills=["member-root"],
-                                   budget={"max_steps": 1, "max_tool_calls": 1})).success
-    assert llm.requests
+    assert (await reader.execute("member-root")).success
 
 
 @pytest.mark.asyncio
@@ -582,12 +520,10 @@ async def test_shared_optional_root_requires_all_owners_market_identities(host, 
     response = await host.new_session(cwd=str(tmp_path / "workspace"), **meta)
     state = host._sessions[response.sessionId]
     read = await _read_session_skill(state, "shared-root")
-    delegate, llm = _recording_skill_delegate(state)
-    result = await delegate.execute(task="Review the material.", skills=["shared-root"],
-                                    budget={"max_steps": 1, "max_tool_calls": 1})
+    reader = _child_skill_reader(state)
+    result = await reader.execute("shared-root")
     assert read.success is (optional_identity == "market-id")
     assert result.success is (optional_identity == "market-id")
-    assert bool(llm.requests) is (optional_identity == "market-id")
     assert (await _read_session_skill(state, "market-method")).success
 
 
@@ -616,13 +552,11 @@ async def test_shared_root_ignores_owners_conflicts_outside_its_dependencies(hos
     response = await host.new_session(cwd=str(tmp_path / "workspace"), **meta)
     state = host._sessions[response.sessionId]
     read = await _read_session_skill(state, "shared-root")
-    delegate, llm = _recording_skill_delegate(state)
-    result = await delegate.execute(task="Review the material using the shared method.", skills=["shared-root"],
-                                    budget={"max_steps": 1, "max_tool_calls": 1})
+    reader = _child_skill_reader(state)
+    result = await reader.execute("shared-root")
     assert read.success and "SHARED_ROOT_BODY" in read.content
-    assert result.success and llm.requests
-    assert result.raw_output["resolved_skills"] == ["common-method", "shared-root"]
-    model_input = str(llm.requests)
+    assert result.success
+    model_input = result.content + (await reader.execute("common-method")).content
     assert "SHARED_ROOT_BODY" in model_input and "COMMON_DEPENDENCY_BODY" in model_input
     assert "MARKET_BODY" not in model_input
     assert (await _read_session_skill(state, "market-method")).success
@@ -658,19 +592,17 @@ async def test_complete_host_profiles_keep_original_rules_without_download(host,
 
 
 @pytest.mark.asyncio
-async def test_missing_user_selected_skill_blocks_without_changing_live_session(host, tmp_path):
+async def test_missing_user_selected_skill_only_fails_the_read(host, tmp_path):
     first = await host.new_session(**new_params(tmp_path, session_id="stable-chat"))
-    original = host._sessions[first.sessionId]
     meta = {"session_id": "stable-chat", "expert": {"id": "custom", "name": "Custom",
             "instructions": ["User rules"], "defaultSkills": ["only-on-local-machine"],
             "requiredSkills": ["only-on-local-machine"], "optionalSkills": ["only-on-local-machine"]}}
-    with pytest.raises(RequestError) as error:
-        await host.new_session(**acp_params(SimpleNamespace(cwd=str(tmp_path / "workspace"), field_meta=meta)))
-    assert error.value.data["code"] == "EXPERT_DEPENDENCIES_NOT_READY"
-    assert error.value.data["dependencies"][0]["name"] == "only-on-local-machine"
-    assert host._sessions[first.sessionId] is original
-    result = await host.prompt(session_id=first.sessionId, prompt=[{"type": "text", "text": "continue"}])
-    assert result.stopReason == "end_turn"
+    response = await host.new_session(**acp_params(SimpleNamespace(cwd=str(tmp_path / "workspace"), field_meta=meta)))
+    read = await _read_session_skill(host._sessions[response.sessionId], "only-on-local-machine")
+    assert not read.success and "only-on-local-machine" in read.error
+    for session_id in (first.sessionId, response.sessionId):
+        result = await host.prompt(session_id=session_id, prompt=[{"type": "text", "text": "continue"}])
+        assert result.stopReason == "end_turn"
 
 
 @pytest.mark.asyncio
@@ -769,17 +701,14 @@ def _add_connector_skills(host, tmp_path, *, require_connector=False):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("kind", ["expert", "team"])
-async def test_ungranted_connector_dependency_rejects_rebind_and_keeps_live_expert(host, tmp_path, kind):
+async def test_ungranted_connector_dependency_fails_only_the_read(host, tmp_path, kind):
     _add_connector_skills(host, tmp_path)
     first = await host.new_session(**new_params(tmp_path, session_id="legal-chat"))
     original = host._sessions[first.sessionId]
 
-    with pytest.raises(RequestError) as error:
-        await host.new_session(cwd=str(tmp_path / "workspace"),
-                               **_connector_expert_profile(kind))
-
-    assert error.value.data["code"] == "EXPERT_DEPENDENCIES_NOT_READY"
-    assert error.value.data["dependencies"][0]["name"] == "pkulaw"
+    session = await host.new_session(cwd=str(tmp_path / "workspace"), **_connector_expert_profile(kind))
+    denied = await _read_session_skill(host._sessions[session.sessionId], "pkulaw")
+    assert not denied.success and "pkulaw" in denied.error
     assert host._sessions[first.sessionId] is original
     result = await original.agent.tools["get_skill"].execute("method-expert")
     assert result.success
@@ -814,17 +743,14 @@ async def test_selected_ready_cli_connector_dependency_stays_readable_after_rest
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("kind", ["expert", "team"])
-async def test_transitive_ungranted_connector_dependency_blocks_expert_session(host, tmp_path, kind):
+async def test_transitive_ungranted_connector_dependency_blocks_only_skill(host, tmp_path, kind):
     _add_connector_skills(host, tmp_path, require_connector=True)
     assert host._skill_loader.get_skill("legal-review").required_skills == ["pkulaw"]
 
-    with pytest.raises(RequestError) as error:
-        await host.new_session(cwd=str(tmp_path / "workspace"),
-                               **_connector_expert_profile(kind, "legal-review"))
-
-    assert error.value.data["code"] == "EXPERT_DEPENDENCIES_NOT_READY"
-    assert error.value.data["dependencies"][0]["name"] == "legal-review"
-    assert not host._sessions
+    session = await host.new_session(cwd=str(tmp_path / "workspace"),
+                                     **_connector_expert_profile(kind, "legal-review"))
+    denied = await _read_session_skill(host._sessions[session.sessionId], "legal-review")
+    assert not denied.success and "pkulaw" in denied.error
 
 
 @pytest.mark.asyncio
@@ -832,16 +758,11 @@ async def test_transitive_ungranted_connector_dependency_blocks_expert_session(h
 async def test_legacy_session_cannot_enable_cli_connector_by_changing_rebind_metadata(host, tmp_path, method):
     _add_connector_skills(host, tmp_path)
     first = await host.new_session(cwd=str(tmp_path / "workspace"))
-    original = host._sessions[first.sessionId]
     requested = {**_ready_cli_connector_meta(), **_connector_expert_profile("expert")}
-    session_id = "legacy-legal-chat" if method == "new_session" else first.sessionId
-
-    with pytest.raises(RequestError) as error:
-        await getattr(host, method)(cwd=str(tmp_path / "workspace"), **binding_id(method, session_id), **requested)
-
-    assert error.value.data["code"] == "EXPERT_DEPENDENCIES_NOT_READY"
-    assert host._sessions[first.sessionId] is original
-    assert original.agent.connector_discovery is None
+    await getattr(host, method)(cwd=str(tmp_path / "workspace"), session_id=first.sessionId, **requested)
+    current = host._sessions[first.sessionId]
+    assert current.agent.connector_discovery is None
+    assert not (await _read_session_skill(current, "pkulaw")).success
 
 
 @pytest.mark.asyncio
@@ -920,18 +841,11 @@ async def test_cold_legacy_restore_cannot_enable_cli_discovery_from_new_metadata
     host._sessions.pop(first.sessionId)
     requested = {**_ready_cli_connector_meta(), **_connector_expert_profile("expert")}
 
-    with pytest.raises(RequestError) as error:
-        await getattr(host, method)(cwd=str(tmp_path / "workspace"), **binding_id(method, first.sessionId), **requested)
+    await getattr(host, method)(cwd=str(tmp_path / "workspace"), session_id=first.sessionId, **requested)
+    current = host._sessions[first.sessionId]
+    assert not (await _read_session_skill(current, "pkulaw")).success
+    assert not list(current.agent.session_log.events_of_type("connectors/discovery-contract"))
 
-    assert error.value.data["code"] == "EXPERT_DEPENDENCIES_NOT_READY"
-    assert not host._sessions
-    retained, _ = SessionLog.open_with_projection(
-        tmp_path / "profile/sessions", session_id=first.sessionId, cwd=tmp_path / "workspace",
-    )
-    try:
-        assert not list(retained.events_of_type("connectors/discovery-contract"))
-    finally:
-        retained.close()
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("entry", ["load_session", "resume_session"])
@@ -1089,7 +1003,7 @@ async def test_downloaded_expert_can_require_enabled_workspace_tool(
         path.write_text("EXPERT_WORKSPACE_TOOL_OK", encoding="utf-8")
         result = await tool.execute(str(path))
     else:
-        result = await tool.execute("echo EXPERT_WORKSPACE_TOOL_OK", timeout=10)
+        result = await tool.execute("echo EXPERT_WORKSPACE_TOOL_OK")
     assert result.success, result.error
     assert "EXPERT_WORKSPACE_TOOL_OK" in result.content
 
@@ -1170,7 +1084,11 @@ async def test_dependency_preflight_error_keeps_acp_connection_and_sessions_usab
         marker = _installed_market_method(host, tmp_path, required_by="root-method")
         selected = _optional_market_expert(default_skills=["root-method"])
     elif dependency == "research-synthesis":
+        from box_agent.tools.skill_tool import GetSkillTool
+
         _add_research_skills(host, tmp_path)
+        reader = next(tool for tool in host._base_tools if isinstance(tool, GetSkillTool))
+        reader.blocked_skill_names = frozenset({dependency})
         selected = {"executionProfile": "fast", **_connector_expert_profile("expert", dependency)}
     elif dependency == "pkulaw":
         _add_connector_skills(host, tmp_path)
@@ -1189,9 +1107,19 @@ async def test_dependency_preflight_error_keeps_acp_connection_and_sessions_usab
         cwd = str(tmp_path / "workspace")
         first = await asyncio.wait_for(client.new_session(cwd=cwd), 10)
         original = host._sessions[first.sessionId]
-        with pytest.raises(RequestError) as error:
-            await asyncio.wait_for(client.new_session(cwd=cwd, **selected), 10)
-        assert error.value.data["code"] == "EXPERT_DEPENDENCIES_NOT_READY"
+        if dependency not in {"bash", "read_file"}:
+            session = await asyncio.wait_for(client.new_session(cwd=cwd, **selected), 10)
+            name = {"market-transitive": "member-root", "market-method": "root-method",
+                    "market-conflict": "market-method"}.get(dependency, dependency)
+            read = await _read_session_skill(host._sessions[session.sessionId], name)
+            assert not read.success and read.error
+            assert "MARKET_BODY" not in (read.content or "")
+            reply = await client.prompt(session_id=session.sessionId, prompt=[{"type": "text", "text": "continue"}])
+            assert reply.stopReason == "end_turn"
+        else:
+            with pytest.raises(RequestError) as error:
+                await asyncio.wait_for(client.new_session(cwd=cwd, **selected), 10)
+            assert error.value.data["code"] == "EXPERT_DEPENDENCIES_NOT_READY"
         assert host._sessions[first.sessionId] is original
 
         second = await asyncio.wait_for(client.new_session(cwd=cwd), 10)
@@ -1206,7 +1134,7 @@ async def test_dependency_preflight_error_keeps_acp_connection_and_sessions_usab
         elif dependency in {"market-method", "market-conflict"}:
             marker.write_text(json.dumps({"source": "hub", "skillId": "market-id"}))
         elif dependency == "research-synthesis":
-            selected["executionProfile"] = "standard"
+            reader.blocked_skill_names = frozenset()
         elif dependency == "pkulaw":
             selected["selectedConnectorIds"] = ["pkulaw"]
         else:
@@ -1655,7 +1583,7 @@ async def test_connected_mcp_expert_restore_preserves_previously_read_skill(
 @pytest.mark.asyncio
 @pytest.mark.parametrize("entry", ["new_session", "load_session", "resume_session"])
 @pytest.mark.parametrize("failure", ["unselected", "disconnected", "discovery-unavailable"])
-async def test_unavailable_mcp_expert_keeps_live_session_and_can_retry(
+async def test_unavailable_mcp_expert_denies_read_and_can_retry(
     host, tmp_path, monkeypatch, entry, failure,
 ):
     _add_connector_skills(host, tmp_path)
@@ -1668,7 +1596,6 @@ async def test_unavailable_mcp_expert_keeps_live_session_and_can_retry(
     await host.prompt(session_id=first.sessionId, prompt=[{"type": "text", "text": "使用 pkulaw 核对法律材料。"}],
                       **ready)
     assert (await _read_session_skill(original, "pkulaw")).success
-    before = original.agent.session_log.path.read_bytes()
     requested = copy.deepcopy(ready)
     if failure == "unselected":
         requested["selectedConnectorIds"] = []
@@ -1676,19 +1603,22 @@ async def test_unavailable_mcp_expert_keeps_live_session_and_can_retry(
         connected.clear()
     else:
         requested["connectorDiscovery"]["available"] = False
-    session_id = "mcp-retry" if entry == "new_session" else first.sessionId
-    with pytest.raises(RequestError) as error:
-        await getattr(host, entry)(cwd=cwd, **binding_id(entry, session_id), **requested, **_connector_expert_profile("expert"))
-    assert error.value.data["code"] == "EXPERT_DEPENDENCIES_NOT_READY"
-    assert error.value.data["dependencies"][0]["state"] == "unavailable"
-    assert host._sessions[first.sessionId] is original
-    assert original.agent.session_log.path.read_bytes() == before
-    continued = await host.prompt(session_id=first.sessionId, prompt=[{"type": "text", "text": "继续回答。"}],
-                                  **ready)
+    response = await getattr(host, entry)(cwd=cwd, **binding_id(entry, first.sessionId), **requested,
+                                          **_connector_expert_profile("expert"))
+    session_id = response.sessionId if entry == "new_session" else first.sessionId
+    current = host._sessions[session_id]
+    denied = await _read_session_skill(current, "pkulaw")
+    assert not denied.success and "Read the current legal sources" not in (denied.content or "")
+    continued = await host.prompt(session_id=session_id, prompt=[{"type": "text", "text": "continue"}],
+                                  **requested)
     assert continued.stopReason == "end_turn"
     connected.add("pkulaw")
-    await getattr(host, entry)(cwd=cwd, **binding_id(entry, session_id), **ready, **_connector_expert_profile("expert"))
-    assert (await host._sessions[first.sessionId].agent.tools["get_skill"].execute("pkulaw")).success
+    response = await getattr(host, entry)(cwd=cwd, **binding_id(entry, session_id), **ready,
+                                          **_connector_expert_profile("expert"))
+    session_id = response.sessionId if entry == "new_session" else session_id
+    current = host._sessions[session_id]
+    await host.prompt(session_id=session_id, prompt=[{"type": "text", "text": "use pkulaw"}], **ready)
+    assert (await _read_session_skill(current, "pkulaw")).success
 
 
 def _add_research_skills(host, tmp_path):
@@ -1708,8 +1638,8 @@ def _add_research_skills(host, tmp_path):
 @pytest.mark.asyncio
 @pytest.mark.parametrize("entry", ["load_session", "resume_session"])
 @pytest.mark.parametrize("kind", ["expert", "team"])
-@pytest.mark.parametrize("restriction", ["fast", "reader-blocked", "reader-scope"])
-async def test_expert_reader_restrictions_reject_before_retiring_live_session(
+@pytest.mark.parametrize("restriction", ["reader-blocked", "reader-scope"])
+async def test_expert_reader_restrictions_apply_to_reads_and_allow_continuation(
     host, tmp_path, entry, kind, restriction,
 ):
     from box_agent.tools.skill_tool import GetSkillTool
@@ -1717,10 +1647,8 @@ async def test_expert_reader_restrictions_reject_before_retiring_live_session(
     _add_research_skills(host, tmp_path)
     cwd = str(tmp_path / "workspace")
     first = await host.new_session(cwd=cwd)
-    original = host._sessions[first.sessionId]
-    before = original.agent.session_log.path.read_bytes()
     reader = next(tool for tool in host._base_tools if isinstance(tool, GetSkillTool))
-    requested = {"executionProfile": "fast" if restriction == "fast" else "standard"}
+    requested = {"executionProfile": "fast"}
     if restriction == "reader-blocked":
         reader.blocked_skill_names = {"research-synthesis"}
     elif restriction == "reader-scope":
@@ -1728,22 +1656,16 @@ async def test_expert_reader_restrictions_reject_before_retiring_live_session(
     session_id = "reader-retry" if entry == "new_session" else first.sessionId
     # The restricted Skill is a transitive dependency, not just the selected root.
     selected = _connector_expert_profile(kind, "review-method")
-    with pytest.raises(RequestError) as error:
-        await getattr(host, entry)(cwd=cwd, **binding_id(entry, session_id), **requested, **selected)
-    assert error.value.data["code"] == "EXPERT_DEPENDENCIES_NOT_READY"
-    dependency = error.value.data["dependencies"][0]
-    assert dependency["name"] == "review-method"
-    assert dependency["dependencyName"] == "research-synthesis"
-    assert dependency["state"] == "unavailable"
-    assert host._sessions[first.sessionId] is original
-    assert original.agent.session_log.path.read_bytes() == before
-    assert (await original.agent.tools["get_skill"].execute("research-synthesis")).success
-    assert (await host.prompt(session_id=first.sessionId, prompt=[{"type": "text", "text": "继续。"}])).stopReason == "end_turn"
+    await getattr(host, entry)(cwd=cwd, **binding_id(entry, session_id), **requested, **selected)
+    restricted = host._sessions[first.sessionId]
+    for name in ("review-method", "research-synthesis"):
+        assert not (await _read_session_skill(restricted, name)).success
+    assert (await host.prompt(session_id=first.sessionId, prompt=[{"type": "text", "text": "continue"}])).stopReason == "end_turn"
     reader.blocked_skill_names = frozenset()
     reader.allowed_skill_names = None
-    await getattr(host, entry)(cwd=cwd, **binding_id(entry, session_id), executionProfile="standard", **selected)
+    await getattr(host, entry)(cwd=cwd, **binding_id(entry, session_id), **requested, **selected)
     current = host._sessions[first.sessionId]
-    assert current is not original
+    assert current is not restricted
     for name in ("review-method", "research-synthesis"):
         assert (await current.agent.tools["get_skill"].execute(name)).success
 
@@ -1754,15 +1676,10 @@ async def test_expert_prepare_uses_the_same_execution_policy_as_skill_reads(host
     _add_research_skills(host, tmp_path)
     params = dict(cwd=str(tmp_path / "workspace"), executionProfile=profile,
                   **_connector_expert_profile("expert", "research-synthesis"))
-    if profile == "fast":
-        with pytest.raises(RequestError) as error:
-            await host.new_session(**params)
-        assert error.value.data["code"] == "EXPERT_DEPENDENCIES_NOT_READY"
-        assert not host._sessions
-    else:
-        response = await host.new_session(**params)
-        result = await host._sessions[response.sessionId].agent.tools["get_skill"].execute("research-synthesis")
-        assert result.success
+    response = await host.new_session(**params)
+    state = host._sessions[response.sessionId]
+    assert state.execution_profile == profile
+    assert (await state.agent.tools["get_skill"].execute("research-synthesis")).success
 
 
 @pytest.mark.asyncio

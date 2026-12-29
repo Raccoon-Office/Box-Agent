@@ -66,7 +66,9 @@ export function createStudio(T,renderer) {
   }
 
   const textures=new T.TextureLoader();
-  async function maps({repeat,flipY=true,...files}) {
+  async function maps({repeat,flipY=true,saturation,...files}) {
+    if (saturation!==undefined && (!files.color || !Number.isFinite(saturation) || saturation<0 || saturation>1))
+      throw Error('saturation needs a color texture and a value from 0 to 1');
     if(repeat!==undefined && tuple(repeat,2,'repeat').some(x=>x<=0))
       throw Error('Texture repeat must be positive');
     if(typeof flipY!=='boolean') throw Error('flipY must be a boolean');
@@ -80,6 +82,17 @@ export function createStudio(T,renderer) {
       try { map=await textures.loadAsync(url); }
       catch { throw Error('Could not load '+role+' texture: '+file); }
       map.colorSpace=role==='color' || role==='emissive' ? T.SRGBColorSpace : T.NoColorSpace;
+      // Tint the albedo once at load time. Keep the source pixels and data maps untouched.
+      if (role==='color' && saturation!==undefined && saturation!==1) {
+        const layer=document.createElement('canvas');
+        layer.width=map.image.width;
+        layer.height=map.image.height;
+        const ctx=layer.getContext('2d');
+        ctx.filter='saturate('+saturation+')';
+        ctx.drawImage(map.image,0,0);
+        map.image=layer;
+        map.needsUpdate=true;
+      }
       map.flipY=flipY;
       map.anisotropy=Math.min(8,renderer.capabilities.getMaxAnisotropy());
       if(repeat) {

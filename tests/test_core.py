@@ -512,6 +512,35 @@ async def test_nested_tool_calls_do_not_consume_parent_tool_budget(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("managed", [False, True])
+async def test_child_loop_rejects_delegation_and_parent_state_without_changing_parent_tools(managed):
+    from box_agent.tools.todo_tool import TodoReadTool, TodoStore
+    from tests.test_managed_kernel_services import managed_services
+
+    child = SubAgentTool(llm=MockLLM([]), parent_tools={})
+    tools = {child.name: child, "plugin_delegate": child.plugin_delegate, "echo": EchoTool(),
+             "todo_read": TodoReadTool(TodoStore())}
+    calls = [
+        ToolCall(id=name, type="function", function=FunctionCall(name=name, arguments={"task": "nested"}))
+        for name in ("sub_agent", "delegate_task", "sessions_spawn", "plugin_delegate")
+    ]
+    calls.append(ToolCall(id="todo", type="function", function=FunctionCall(name="todo_read", arguments={})))
+    llm = MockLLM([
+        LLMResponse(content="", tool_calls=calls, finish_reason="tool"),
+        LLMResponse(content="", tool_calls=_echo_tool_calls(1), finish_reason="tool"),
+        LLMResponse(content="done", finish_reason="stop"),
+    ])
+    events = await collect(run_agent_loop(
+        llm=llm, messages=_msgs(), tools=tools, call_kind="subagent_step", max_steps=4,
+        kernel_services=managed_services(llm=llm, tools=tools) if managed else None,
+    ))
+    results = [e for e in events if isinstance(e, ToolCallResult)]
+    assert len(results) == len(calls) + 1 and all("Unknown tool" in r.error for r in results[:-1])
+    assert results[-1].success and events[-1].final_content == "done"
+    assert tools["sub_agent"] is child and tools["plugin_delegate"] is child.plugin_delegate
+
+
+@pytest.mark.asyncio
 async def test_hard_delegated_budget_rejects_unintegrated_subagents(tmp_path) -> None:
     messages = _msgs()
     llm = MockLLM(
@@ -765,6 +794,8 @@ class CountingWebSearchTool(Tool):
 
 
 class ConcurrentWebSearchTool(CountingWebSearchTool):
+    parallel_safe = True
+
     def __init__(self):
         super().__init__()
         self.current = 0
@@ -1601,8 +1632,7 @@ async def test_tool_result_preserves_raw_output_for_cli_and_hosts():
 async def test_repeated_sub_agent_framework_error_is_compacted_only_for_model_history():
     malformed = {
         "task": "Render a slide",
-        "required_tools": '["file", "terminal", "vision"]',
-        "capabilities": "",
+        "required_tools": ["read_file"],
     }
     messages = _msgs()
     llm = CapturingStreamLLM(
@@ -1645,7 +1675,7 @@ async def test_repeated_sub_agent_framework_error_is_compacted_only_for_model_hi
 
     results = [event for event in events if isinstance(event, ToolCallResult)]
     assert len(results) == 2
-    assert all(result.raw_output["code"] == "INVALID_DELEGATION_SPEC" for result in results)
+    assert all(result.raw_output["code"] == "INVALID_TOOL_ARGUMENTS" for result in results)
     assert all("Traceback" not in (result.error or "") for result in results)
 
     third_request_results = [
@@ -1653,9 +1683,9 @@ async def test_repeated_sub_agent_framework_error_is_compacted_only_for_model_hi
         for message in llm.message_calls[2]
         if message.role == "tool" and message.name == "sub_agent"
     ]
-    assert "minimal_valid_example" in third_request_results[0]
+    assert "required_tools" in third_request_results[0]
     assert "REPEATED_FRAMEWORK_FAILURE" in third_request_results[1]
-    assert "minimal_valid_example" not in third_request_results[1]
+    assert "required_tools" not in third_request_results[1]
 
 
 @pytest.mark.asyncio
@@ -3249,6 +3279,49 @@ async def test_empty_step_summary_is_not_saved_and_closes_its_step(content, thin
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("delegated", [False, True])
+@pytest.mark.parametrize("invalid", [{"limit300": 400}, {"limit": 0}])
+async def test_read_file_rejects_bad_arguments_and_accepts_corrected_page(tmp_path, delegated, invalid):
+    from box_agent.tools.delegated_budget import DelegatedBudget, bind_budgets
+
+    (tmp_path / "input.txt").write_text("first\nsecond\nthird\n")
+    tool = ReadTool(workspace_dir=str(tmp_path), allow_full_access=False)
+
+    def read(index, fields):
+        return LLMResponse(content="", finish_reason="tool", tool_calls=[
+            ToolCall(id=f"r{index}", type="function", function=FunctionCall(
+                name="read_file", arguments={"path": "input.txt", **fields},
+            )),
+        ])
+
+    llm = CapturingStreamLLM([
+        *(read(i, invalid) for i in range(4)),
+        read(4, {f"limit{i}": 0 for i in range(400)}),
+        read(5, {"offset": 2, "limit": 1}),
+        LLMResponse(content="done", finish_reason="stop"),
+    ])
+    budget = DelegatedBudget(10)
+    with bind_budgets((budget,) if delegated else ()):
+        events = await collect(run_agent_loop(
+            llm=llm, messages=_msgs(), tools={tool.name: tool}, workspace_dir=str(tmp_path),
+        ))
+    results = [e for e in events if isinstance(e, ToolCallResult)]
+    replies = {m.tool_call_id: m.content for m in llm.message_calls[-1] if m.role == "tool"}
+    for i in (0, 1, 2, 4):
+        assert "INVALID_TOOL_ARGUMENTS" in replies[f"r{i}"]
+        assert "Traceback" not in replies[f"r{i}"]
+    if "limit300" in invalid:
+        assert "limit300" in replies["r0"] and '"limit": 400' in replies["r0"]
+    else:
+        assert "undeclared" not in replies["r0"]
+    assert "REPEATED_TOOL_FAILURE" in replies["r3"]
+    assert '"limit": 400' in replies["r4"] and "limit399" not in replies["r4"]
+    assert results[5].success and "second" in replies["r5"] and "third" not in replies["r5"]
+    assert budget.used == int(delegated)
+    assert events[-1].stop_reason == StopReason.END_TURN
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("parallel", [False, True])
 async def test_repeated_failure_only_skips_the_unchanged_operation(tmp_path, parallel):
     class CountingRead(ReadTool):
@@ -3880,7 +3953,7 @@ async def test_explicit_web_search_budget_can_expand_the_default():
 
 
 @pytest.mark.asyncio
-async def test_tool_limits_config_controls_web_search_batch_and_total():
+async def test_web_search_turn_budget_applies_across_responses_despite_legacy_batch_size():
     first_batch = [
         ToolCall(
             id=f"configured-web-{index}",
@@ -3918,15 +3991,18 @@ async def test_tool_limits_config_controls_web_search_batch_and_total():
             tools={"web_search": web_search},
             max_steps=5,
             tool_limits=ToolLimitsConfig(
-                web_search={"batch_size": 2, "total_calls": 3}
+                web_search={"batch_size": 2, "total_calls": 5}
             ),
         )
     )
 
-    assert web_search.calls == 3
+    assert web_search.calls == 5
+    results = [event for event in events if isinstance(event, ToolCallResult)]
+    assert [result.success for result in results] == [True] * 5 + [False]
+    assert "budget reached" in results[-1].error
     injected = [event for event in events if isinstance(event, InjectedMessageEvent)]
-    assert any("total executed this turn: 2/3; batch size: 2" in event.content for event in injected)
-    assert any("web_search 调用已达到预算上限（3 次）" in event.content for event in injected)
+    assert any("total executed this turn: 4/5" in event.content for event in injected)
+    assert any("web_search 调用已达到预算上限（5 次）" in event.content for event in injected)
 
 
 @pytest.mark.asyncio
@@ -4014,7 +4090,7 @@ async def test_explicitly_mergeable_tool_calls_in_one_response_execute_only_once
 
 
 @pytest.mark.asyncio
-async def test_web_search_fanout_is_batched_with_hidden_deferrals():
+async def test_serial_web_search_returns_all_results_without_deferring_queries():
     tool_calls = [
         ToolCall(
             id=f"web-{i}",
@@ -4040,33 +4116,24 @@ async def test_web_search_fanout_is_batched_with_hidden_deferrals():
         )
     )
 
-    assert web_search.calls == 8
-    starts = [e for e in events if isinstance(e, ToolCallStart) and e.tool_name == "web_search"]
-    assert len([e for e in starts if e.user_visible]) == 8
-    assert len([e for e in starts if not e.user_visible]) == 2
-    hidden_errors = [
-        e
-        for e in events
-        if isinstance(e, ToolCallResult)
-        and e.tool_name == "web_search"
-        and not e.user_visible
-        and not e.success
-    ]
-    assert len(hidden_errors) == 2
-    assert all("deferred by runtime batching" in (e.error or "") for e in hidden_errors)
-    injected = [e for e in events if isinstance(e, InjectedMessageEvent) and not e.user_visible]
-    assert any("Deferred this batch: 2" in e.content for e in injected)
+    assert web_search.calls == 10
+    results = [e for e in events if isinstance(e, ToolCallResult)]
+    assert [r.tool_call_id for r in results] == [call.id for call in tool_calls]
+    assert all(r.user_visible and r.success for r in results)
+    guidance = [e.content for e in events if isinstance(e, InjectedMessageEvent)]
+    assert any("total executed this turn: 10/80" in text for text in guidance)
+    assert all("batch size:" not in text and "issue at most 8" not in text for text in guidance)
 
 
 @pytest.mark.asyncio
-async def test_web_search_concurrency_defaults_to_two():
+async def test_web_search_runs_all_ten_queries_with_five_concurrent_by_default():
     tool_calls = [
         ToolCall(
-            id=f"web-sequential-{index}",
+            id=f"web-default-{index}",
             type="function",
             function=FunctionCall(name="web_search", arguments={"query": f"q{index}"}),
         )
-        for index in range(3)
+        for index in range(10)
     ]
     web_search = ConcurrentWebSearchTool()
 
@@ -4084,8 +4151,8 @@ async def test_web_search_concurrency_defaults_to_two():
         )
     )
 
-    assert web_search.calls == 3
-    assert web_search.peak == 2
+    assert web_search.calls == 10
+    assert web_search.peak == 5
 
 
 @pytest.mark.asyncio
@@ -4111,9 +4178,7 @@ async def test_web_search_concurrency_caps_parallel_search_only_batch():
             messages=_msgs(),
             tools={"web_search": web_search},
             max_steps=3,
-            tool_limits=ToolLimitsConfig(
-                web_search={"batch_size": 6, "concurrency": 3}
-            ),
+            tool_limits=ToolLimitsConfig(web_search={"concurrency": 3}),
         )
     )
 
@@ -4172,9 +4237,7 @@ async def test_web_search_concurrency_preserves_mixed_tool_order():
             messages=_msgs(),
             tools={"web_search": OrderedWebSearchTool(), "echo": OrderedEchoTool()},
             max_steps=3,
-            tool_limits=ToolLimitsConfig(
-                web_search={"batch_size": 6, "concurrency": 3}
-            ),
+            tool_limits=ToolLimitsConfig(web_search={"concurrency": 3}),
         )
     )
 
@@ -5398,12 +5461,13 @@ async def test_max_parallel_tools_caps_concurrency():
 
 
 @pytest.mark.asyncio
-async def test_parallel_tool_timeout_keeps_completed_siblings():
+async def test_parallel_tool_timeout_keeps_completed_siblings(monkeypatch):
     class PartlyHangingTool(Tool):
         parallel_safe = True
 
         def __init__(self):
             self.cancelled = False
+            self.fast_completed = False
 
         @property
         def name(self):
@@ -5424,9 +5488,14 @@ async def test_parallel_tool_timeout_keeps_completed_siblings():
                 finally:
                     self.cancelled = True
             await asyncio.sleep(0.01)
+            self.fast_completed = True
             return ToolResult(success=True, content=f"ok:{task}")
 
     probe = PartlyHangingTool()
+    # The timeout must occur after the fast sibling finishes, regardless of event-loop load.
+    monkeypatch.setattr(
+        "box_agent.tools.engine.scheduler.perf_counter", lambda: 0.04 if probe.fast_completed else 0.0,
+    )
     responses = [
         LLMResponse(
             content="",

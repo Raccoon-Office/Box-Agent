@@ -766,6 +766,20 @@ prepare_resume 修复未闭合生命周期后写入的恢复边界；不是关�
 
 写入位置：[box_agent/acp/__init__.py:2668](https://github.com/Raccoon-Office/Box-Agent/blob/9f0db4746fd9fba08adbe5580811bab946b6f069/box_agent/acp/__init__.py#L2668)。
 
+### 3.27 job/registered、job/settled、job/notice
+
+记录会话内后台工具调用（`BackgroundJobRegistry`）的注册、结算与完成通知投递，均在 `KNOWN_EVENT_TYPES` 中：
+
+- `job/registered`：`job_id`、`kind`、`label`、`lifetime`（`turn` / `runtime`）、`owner`、`entry`（`explicit` / `handoff`）、`origin{turn_id, step, tool_call_id, tool_name}`、`started_at`。
+- `job/settled`：`job_id`、`status`（`completed` / `failed` / `cancelled` / `lost`）、`cause`（`producer` / `model_kill` / `user_kill` / `turn_cancel` / `session_end` / `shutdown` / `interrupted`）、`exit_code`、`finished_at`、`awaited`、`cancel_reason`。
+- `job/notice`：`job_ids`、`delivered_turn_id`、`step`，记录已投递给模型的完成或丢失通知。
+
+这三种事件在落盘时标记 `ignorable: true`，旧版本可跳过未知的任务事件并继续读取会话。新版仍将它们放入可靠写入队列，不受可选诊断队列上限影响。下次 `flush()` 或关闭日志时由同一个写入者分配序号并落盘。进程在此之前意外退出可能丢失尚未落盘的事件。
+
+恢复时，`prepare_resume` 会检查只有注册记录的任务。例如，同一运行时重新绑定 ACP 会话时，仍在运行的 Bash 服务沿用原任务 ID。服务在两个句柄交接期间结束时，补记实际结果。找不到原任务时才补记 `status="lost", cause="interrupted"`，不会自动重跑。
+
+写入位置：`box_agent/tools/jobs/registry.py`、`box_agent/session_log.py`、`box_agent/kernel/loop.py`。
+
 ## 4. 消息及附加字段
 
 ### 4.1 Message
@@ -830,7 +844,7 @@ prepare_resume 修复未闭合生命周期后写入的恢复边界；不是关�
 | blocks | 原始顺序的 text/resource_link/image；内联 image 保存 `{type:"image",mimeType,sha256,imageIndex}`，不保存 data |
 | context | 规范化 input_context/selection_context/database_context 及 files |
 | workspace | 准备输入时的绝对工作区 |
-| policy | 例如 ui_language、user_decision_response、turn_hints；普通直接 API 可为空 |
+| policy | 例如 ui_language、user_decision_response、turn_hints。补充消息若在上一答完成后消费，记录 `after_answer: true`，回放时仍按普通用户消息发送。普通直接 API 可为空 |
 | resourceImages | 原始图片 link URI → images 中对应的零基索引 |
 | kind | 补充时 user_supplement；普通输入通常没有 |
 | images | 可选 ImageRef[]，与本条输入绑定的持久图片引用 |
@@ -951,7 +965,7 @@ selected 的每项按存在性选择 imageId/contentRef/sha256/media_type/width/
 
 - goal 快照：objective/status/createdAt/updatedAt/evidence/progress/blockedReason/completedBy。replay 只恢复 dict 或 null；后续 GoalState 还会归一化，不应把日志读取器当作目标状态业务校验器。
 - plan.status：draft/active/revised/complete；steps 每项 id/title/details，verification/risks/assumptions 为字符串数组；created_at/updated_at 为ISO字符串。
-- todo.status：pending/in_progress/completed；priority：high/medium/low；id 是正整数的规范字符串，task 非空，created_at 必填。正常未完成列表要求恰好一个 in_progress；旧状态另有迁移逻辑。
+- todo.status 支持 pending、in_progress、completed、blocked 和 cancelled。后两种状态需要提供 reason。允许零项、一项或多项同时处于 in_progress，恢复时保留各项状态。priority 支持 high、medium 和 low，id 是正整数的规范字符串，task 非空，created_at 必填。
 - skill/change 保存读取来源及已交付范围。旧记录可能只有 name/sha256/loadOrder，恢复兼容路径不得把缺失的可选新字段视为日志损坏。
 
 | 来源 | turn/end.reason.kind |
@@ -960,7 +974,7 @@ selected 的每项按存在性选择 imageId/contentRef/sha256/media_type/width/
 | 主 Agent 取消 | aborted，同时 message:cancelled |
 | 主 Agent 其他停止 | error/interrupted/max_steps/max_tokens/waiting_for_user |
 | 恢复补闭 | interrupted |
-| 子代理流式分支 | end_turn→completed；其他保留 StopReason.value，因此取消可能是 cancelled |
+| 子代理流式分支 | 正常 end_turn 记为 completed，进入限时收尾后的 end_turn 记为 interrupted。其他情况保留 StopReason.value，包括 max_steps 和 cancelled |
 | 子代理简化分支 | completed 或 error |
 
 这些是内部日志值，不等同 ACP stopReason，也不能只用 kind 判断目标完成。step、turn 为数字，业务 turn_id 为字符串，模型 modelRound 为另一条计数轴。

@@ -19,6 +19,7 @@ from box_agent.schema import FunctionCall, LLMResponse, StreamEvent, TokenUsage,
 from box_agent.tools.base import Tool, ToolResult
 from box_agent.tools.delegated_budget import DelegatedBudget, bind_budgets, current_budgets
 from box_agent.tools.engine.execution import invoke_tool_once
+from box_agent.tools.jobs import default_job_registry
 
 
 scenario = ContextVar("desktop_test_scenario", default="normal")
@@ -119,6 +120,34 @@ class FixtureLLM:
         results = [message for message in messages if message.role == "tool"]
         has_results = bool(results)
         mode = scenario.get()
+        if mode == "named_discovery":
+            offered = {tool.name for tool in tools}
+            assert "query_jsonl" not in offered and "call_tool" in offered
+            search = next(tool for tool in tools if tool.name == "tool_search")
+            assert "query" not in search.parameters["properties"]
+            assert any("query_jsonl" in json.loads(m.content).get("tool_catalog", {}).get("local", [])
+                       for m in messages if m.name == "tool_descriptions")
+            if not results:
+                # Force one rejection before discovery and verify the turn recovers.
+                invocation = call("query_jsonl", {"path": "orders.jsonl"}, 0)
+            elif len(results) == 1:
+                assert "not offered" in results[-1].content
+                invocation = call("tool_search", {"queries": ["query_jsonl"]}, 1)
+            elif len(results) == 2:
+                payload = json.loads(results[-1].content)
+                descriptor, = payload["tools"]
+                assert set(payload) == {"total", "activate", "tools"}
+                assert payload["total"] >= payload["activate"] == 1
+                assert descriptor["name"] == "query_jsonl" and "tool_ref" not in descriptor
+                arguments = {"path": "orders.jsonl", "where": {"/id": 42}}
+                invocation = call("call_tool", {"name": "query_jsonl", "arguments": arguments}, 2)
+            else:
+                assert "ORDER-42" in results[-1].content and "ORDER-41" not in results[-1].content
+                yield StreamEvent(type="text", delta="verified ORDER-42")
+                yield StreamEvent(type="finish", finish_reason="stop")
+                return
+            yield StreamEvent(type="finish", finish_reason="tool_use", tool_calls=[invocation])
+            return
         if mode in {"decision_defaults", "decision_manual", "decision_cancel"}:
             completed = {message.tool_call_id for message in results}
             if ("fixture-request_user_decision-0" not in completed
@@ -241,13 +270,12 @@ class FixtureLLM:
             ])
             return
         if mode in {"budget", "nested", "stop_tree"} and results[-1].name == "tool_search":
-            descriptor, = json.loads(results[-1].content)["activated"]
+            descriptor, = json.loads(results[-1].content)["tools"]
             assert descriptor["name"] == "sub_agent"
-            required = {"nested": "fixture_nested", "stop_tree": "fixture_slow_cleanup"}.get(mode, "fixture_count")
             yield StreamEvent(type="finish", finish_reason="tool_use", tool_calls=[
                 call("call_tool", {
-                    "tool_ref": descriptor["tool_ref"],
-                    "arguments_json": json.dumps({"task": f"fixture-leaf {index}", "required_tools": [required]}),
+                    "name": descriptor["name"],
+                    "arguments": {"task": f"fixture-leaf {index}"},
                 }, index)
                 for index in range(2)
             ])
@@ -297,7 +325,7 @@ class SmallService(AgentService):
 def install_fixture(acp, root):
     from box_agent.acp import stdio_compat
     from box_agent.session_log import SessionLog
-    from box_agent.tools.sub_agent_capabilities import BUILTIN_TOOL_CAPABILITIES, ToolCapabilityMetadata
+    from box_agent.tools.sub_agent_capabilities import DELEGABLE_TOOLS
     from time import sleep
 
     history_messages = SessionLog.history_messages
@@ -362,8 +390,7 @@ def install_fixture(acp, root):
 
         acp.stdio_streams_largebuf = windows_streams
 
-    for name in ("fixture_count", "fixture_nested", "fixture_slow_cleanup"):
-        BUILTIN_TOOL_CAPABILITIES[name] = ToolCapabilityMetadata(read=True)
+    DELEGABLE_TOOLS.update({"fixture_count", "fixture_nested", "fixture_slow_cleanup"})
 
     class Connection:
         def __init__(self, wrapped):
@@ -440,6 +467,16 @@ def install_fixture(acp, root):
                 return {"sent": sent}
             if method == "fixture_host_request":
                 return await self._conn.ext_method(params["method"], params["params"])
+            if method == "fixture_start_jobs":
+                def start(registry, label):
+                    async def cancel(reason, preserve_output):
+                        record_lifecycle("job_cancelled", label=label, cause=job.cancel_cause)
+
+                    job = registry.register_job(kind="service", label=label, lifetime="runtime", cancel_fn=cancel)
+
+                start(self._sessions[params["sessionId"]].job_registry, "session")
+                start(default_job_registry(), "default")
+                return {}
             if method == "fixture_rpc_state":
                 connection = self._conn._conn
                 return {

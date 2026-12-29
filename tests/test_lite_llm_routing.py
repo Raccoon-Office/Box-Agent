@@ -567,7 +567,8 @@ async def test_routed_child_checks_full_input_against_its_selected_model_window(
             "contextWindow": 8_000, "maxTokens": 1_000,
         }])
         tool = SubAgentTool(llm=parent, parent_tools={}, artifact_detection_enabled=False)
-        child, routing = tool._resolve_task_llm(task="hello", strategy="general_loop")
+        from box_agent.llm.model_routing import resolve_model_client
+        child, routing = resolve_model_client(parent, task="hello", strategy="general_loop")
         reference = "Reference: " + "龘 " * reference_repetitions
         queue = asyncio.Queue()
         result = await tool._run_general_loop(
@@ -576,7 +577,7 @@ async def test_routed_child_checks_full_input_against_its_selected_model_window(
             child_tools={}, max_steps=1, max_tool_calls=None,
             diagnostic={"strategy": "general_loop"}, queue=queue,
             parent_tool_call_id="test-child", task_preview="hello",
-            sub_agent_id="routed-child", title="routed child",
+            sub_agent_id="routed-child",
         )
         assert routing["input_token_budget"] == 5_600
         assert child.context_window == 8_000

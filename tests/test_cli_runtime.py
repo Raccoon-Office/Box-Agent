@@ -406,9 +406,10 @@ def test_cli_resumes_messages_from_session_log(tmp_path: Path, monkeypatch) -> N
         session_id="cli-resume",
         cwd=workspace,
     )
-    assert [
-        (message.role, message.content) for message in restored.replay().messages
-    ] == [
+    messages = restored.replay().messages
+    catalog, = [m for m in messages if m.source == "runtime" and m.runtime_kind == "tool_descriptions"]
+    assert "tool_catalog" in json.loads(catalog.content)
+    assert [(message.role, message.content) for message in messages if message.source != "runtime"] == [
         ("user", "first request"),
         ("assistant", "done."),
         ("user", "second request"),

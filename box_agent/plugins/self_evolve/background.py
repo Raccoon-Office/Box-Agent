@@ -8,6 +8,7 @@ from functools import partial
 import logging
 from uuid import uuid4
 
+from box_agent.desktop_proxy import desktop_resolver
 from box_agent.llm import LLMClient, SessionBoundLLM
 from box_agent.retry import RetryConfig
 from box_agent.session_log import run_session_io
@@ -64,7 +65,9 @@ class LearningWorker:
         self._pending_paths = set()
         self.wake()
         # Do not inherit prompt cancellation, run bindings or session trace sinks.
-        self.task = Context().run(asyncio.create_task, self._run(), name="self-evolve-qa-queue")
+        context = Context()
+        context.run(desktop_resolver.set, desktop_resolver.get())
+        self.task = context.run(asyncio.create_task, self._run(), name="self-evolve-qa-queue")
 
     @property
     def active(self) -> bool:

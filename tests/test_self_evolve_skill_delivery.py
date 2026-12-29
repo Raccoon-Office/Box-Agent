@@ -286,7 +286,8 @@ async def test_user_views_isolate_native_pages_host_selection_and_assets(tmp_pat
         assert not experience.documents.path(loader.get_skill("demo"), version).exists()
         rewrite(origin, source_text)
         assert "ALICE_ONLY" not in (await reader.execute("demo")).content
-        assert not (await reader.execute("demo", offset=meta["next_offset"], revision=meta["revision"])).success
+        page = await reader.execute("demo", offset=meta["next_offset"], revision=meta["revision"])
+        assert page.success and "ALICE_ONLY" not in page.content
         fresh = await reader.execute("demo")
         assert "ALICE_ONLY" not in fresh.content and "Author note." in fresh.content
         assert fresh.raw_output["skill_reference"]["base_revision"] == version
@@ -363,7 +364,8 @@ async def test_same_stamp_skill_upgrade_refreshes_before_using_experience(tmp_pa
         assert result.success, result.error
         assert result.raw_output["skill_reference"]["base_revision"] == "2.0.0"
         assert "PUBLISHED" not in result.content and not copy.exists()
-        assert not (await tool.execute("demo", revision=first.raw_output["skill_reference"]["revision"])).success
+        page = await tool.execute("demo", revision=first.raw_output["skill_reference"]["revision"])
+        assert page.success and "PUBLISHED" not in page.content
     finally:
         await app.aclose()
 

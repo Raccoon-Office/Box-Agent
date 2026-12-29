@@ -10,7 +10,9 @@ from zipfile import ZipFile
 
 import pytest
 
+from box_agent.skill_runtime import SkillRuntime
 from box_agent.tools.skill_loader import SkillLoader, SkillSelector
+from box_agent.tools.skill_preload import build_auto_loaded_skills_prompt
 from box_agent.tools.skill_tool import GetSkillTool
 
 
@@ -54,6 +56,13 @@ def test_clip_search_finds_both_skills_without_expanding_related_skills(plugin, 
     assert {ENTRY, DIRECTOR} <= {skill.name for skill in plugin.search_skills(query)}
 
 
+def test_catalog_advertises_local_3d_before_choosing_a_renderer(plugin):
+    catalog = SkillSelector(plugin).render_catalog("用附件做一段 3D 贴图动画", refresh=False)
+    for key in (ENTRY, DIRECTOR):
+        description = plugin.get_skill(key).description
+        assert description in catalog and "3D" in description and "GLB" in description
+
+
 def test_director_is_discoverable_from_its_own_keywords(plugin):
     selector = SkillSelector(plugin)
     selector.render_catalog("把这批素材剪成一条小红书 Vlog", refresh=False)
@@ -83,8 +92,9 @@ async def test_video_request_discovers_the_installed_director_and_its_tools(plug
     assert "await contact(" in example and "fx.surface(" in example
     assert "fx.trail" in director.content and "DETAIL" in director.content
     for file in ("scripts/produce.py", "scripts/render.py", "scripts/motion.py", "scripts/scene_spec.py",
-                 "assets/contact.js", "assets/continuity.js", "scripts/blender_render.py",
-                 "assets/examples/race/lib/kemmel.js", "assets/vendor/LICENSE-three.txt"):
+                 "assets/contact.js", "assets/continuity.js", "scripts/blender_render.py", "scripts/actors.py",
+                 "assets/examples/race/lib/kemmel.js", "assets/examples/motion/lib/motion.js",
+                 "assets/vendor/LICENSE-three.txt"):
         assert (root / file).is_file(), file
 
 
@@ -122,6 +132,48 @@ async def test_first_video_steps_do_not_prompt_for_a_library_of_extra_reads(plug
     # The general entry stays independent of the 3D renderer's checks.
     three = (root / "references/three.md").read_text(encoding="utf-8")
     assert "watchJoint" in three and "check(t)" in three and "编码前" in three
+    assert "three.py make" in entry.content and "make plan.json --out" in body
+    public = plugin.get_skill(ENTRY).skill_path.parent / "scripts/make3d.py"
+    assert public.is_file() and str(public) in entry.content
+    selected = build_auto_loaded_skills_prompt(plugin, "base", [ENTRY])
+    assert selected.loaded_names == (ENTRY,)
+    assert str(public) in selected.system_prompt and "plan.json" in selected.system_prompt
+    runtime = SkillRuntime(plugin)
+    runtime.select((ENTRY,))
+    ((selected_name, instructions),) = runtime.materialize_selected_messages([])
+    assert selected_name == ENTRY and str(public) in instructions
+    assert "detail" in instructions and "detail" in director.content
+    for keyword in ('--check-plan', '"on"', '"layout":"row"', 'focusAt', 'rebounds'):
+        assert keyword in instructions and keyword in director.content
+    assert "make3d.py" in entry.content and "写实" in plugin.get_skill(ENTRY).description
+    assert entry.content.index("make3d.py") < entry.content.index('get_skill("hyperframes-video-director")')
+    first_plan = json.loads(entry.content.split("```json")[1].split("```")[0])
+    assert first_plan['actors'][0]['parts'] and first_plan['view']
+    assert '--archive' in body and 'lib/director.json' in three
+    assert '--design design.js' in body and '--design design.js' in three
+    assert '"saturation":0' in body
+    example = json.loads(body.split("```json")[1].split("```")[0])
+    assert example["view"] and example["actors"][0]["parts"]
+    assert any(part.get("count", 1) > 1 and "step" in part for part in example["actors"][0]["parts"])
+    assert (root / "assets/parts.js").is_file()
+    assert "--example motion" in body and "--example motion" in three
+    assert "rollRadius" in three and "direct(ctx,build)" in three
+    guide = root / "references/actors.md"
+    assert str(guide) in body and "actors.md" in three
+    motion = guide.read_text(encoding="utf-8")
+    for name in ("three", "actors", "materials", "scene"):
+        text = (root / "references" / f"{name}.md").read_text(encoding="utf-8")
+        assert "make " in text[:450]
+        assert "新工程用 init" not in text and '{"entry":"scene"}' not in text
+    assert body.index("make plan.json") < body.replace("\\", "/").index("references/three.md")
+    assert str(root / "scripts/three.py") in body and '--model "附件.glb" --draft' in body
+    assert "--plan plan.json --draft" in body and "--plan plan.json --draft" in motion
+    assert "rollAxis" in motion and "bounds overlap" in motion and "subjectSizes" in motion
+    assert "rebounds" in motion and "rebounds" in body
+    assert "lib/design.js" in motion and "lib/motion.js" in motion
+    plan = json.loads(motion.split("```json")[1].split("```")[0])
+    assert {"model", "path", "lift", "turn"} <= plan["actors"][0].keys()
+    assert plan["view"] and (root / "assets/examples/motion/lib/design.js").is_file()
     assert "watchJoint" not in body and "stateFramesChecked" not in body
     guide = (root / "references/slides.md").read_text(encoding="utf-8")
     scene = json.loads(guide.split("```json")[1].split("```")[0])

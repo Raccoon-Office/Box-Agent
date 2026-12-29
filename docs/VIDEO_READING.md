@@ -5,6 +5,11 @@ sessions, including sessions without Bash or Jupyter. It reads local files and
 reuses `inspect_images` for visual understanding. It does not change the source
 video. Remote video URLs and native video-model APIs are outside this version.
 
+The default limit is five concurrent `read_video` calls per tool group.
+Set `tool_limits.read_video.concurrency` independently of
+`tool_limits.inspect_images.concurrency`. A video uses one video slot throughout
+decoding and frame analysis. Both tools also count toward `max_parallel_tools`.
+
 ```json
 {
   "path": "recording.mp4",

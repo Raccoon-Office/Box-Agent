@@ -19,9 +19,14 @@ only—do not parse them as the source of truth for files.
 
 Workspace changes alone never establish task ownership: concurrent tasks may
 share the same cwd. A publication record describes a file's delivery placement,
-not which task produced it. Changed-file discovery requires both complete
-pre/post snapshots and an exact absolute or workspace-relative path in the
-current tool result. A directory or a nested file's basename is insufficient.
+not which task produced it. Read, planning and structured write tools skip
+recursive snapshots. For patch and email attachment writes, verify the current
+bytes against the tool's committed change receipts. For shell commands, code
+execution and unknown extensions, retain bounded pre/post snapshots on worker
+threads. A parallel batch shares snapshots only among calls that need them.
+Both receipt and snapshot discovery require the exact absolute or
+workspace-relative path in the current result. A directory or a nested file's
+basename is insufficient.
 Parallel results are attributed to their own tool call, never to the first call
 in the batch. Files only changed by another task are not emitted or registered.
 
@@ -108,6 +113,12 @@ unrelated publication/intermediate history. Internal-path
 classification is relative to the workspace: a workspace itself beneath the
 user's `.box-agent` profile still contains ordinary deliverables.
 
+Ordinary reads and missing references skip directory traversal. Explicitly
+published files use their own publication decision. An existing unmarked candidate
+can be a copy of a private asset, so discovery enumerates metadata names in
+the workspace, including nested stores and legacy markers. This lookup does
+not collect signatures or stat unrelated business files. If it cannot complete
+within its budget, keep the tool result and omit the unverified file card.
 Legacy adjacent sidecars and `.artifact-delivery.json` scopes remain readable.
 Existing markers are not rewritten or deleted; later metadata updates use the
 internal store. This storage change

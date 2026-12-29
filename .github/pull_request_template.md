@@ -1,4 +1,4 @@
-Target release branch: <!-- Enter the designated branch name -->
+Target release branch: <!-- Enter the branch listed under "版本分支与 PR" in AGENTS.md and select it as the GitHub base. -->
 
 ## TPR
 

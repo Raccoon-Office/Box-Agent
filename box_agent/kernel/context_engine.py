@@ -9,13 +9,13 @@ import logging
 import math
 import re
 from collections import Counter
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from pathlib import Path, PurePath
 from typing import Any, Callable, Final
 from uuid import uuid4
 
 from ..cache_fingerprint import sha256_fingerprint
-from ..config import OUTPUT_RESERVE_CAP_TOKENS
+from ..config import CONTEXT_INPUT_SAFETY_RATIO, OUTPUT_RESERVE_CAP_TOKENS
 from ..events import CompactionDegradation, ErrorEvent
 from ..image_context import limit_projected_image_count
 from ..llm.capabilities import image_input_support, model_context_window
@@ -359,9 +359,10 @@ def accepts_request_output_tokens(llm: Any, *, allow_kwargs: bool = True) -> boo
 
 
 def request_output_room(window: int, input_tokens: int, configured_output: int) -> int:
-    """Get output room after input preflight, retaining the reserved output."""
-    reserve = min(configured_output, OUTPUT_RESERVE_CAP_TOKENS)
-    return max(reserve, window - input_tokens - REQUEST_INPUT_HEADROOM_TOKENS)
+    """Leave space for estimation error even inside the normal output reserve."""
+    remaining = window - input_tokens
+    headroom = min(REQUEST_INPUT_HEADROOM_TOKENS, max(0, remaining // 2))
+    return max(1, min(configured_output, remaining - headroom))
 
 
 def _summary_output_tokens(llm: Any) -> int:
@@ -801,11 +802,53 @@ def _matches_usage_route(llm: Any, stored: str) -> bool:
     return any(stored == sha256_fingerprint((writer, provider, model, api_base)) for writer in writers)
 
 
+@dataclass
+class ProviderContextLimits:
+    """Explicit provider ceilings, distinct from a measured prompt size."""
+
+    window: int | None = None
+    input_cap: int | None = None
+
+    def observe(self, details: dict[str, object]) -> None:
+        window = details.get("contextWindowTokens")
+        if type(window) is int and window > 0:
+            self.window = min(self.window or window, window)
+        cap = details.get("inputLimitTokens")
+        if type(cap) is int and cap > 0:
+            self.input_cap = min(self.input_cap or cap, cap)
+
+    def bound_input(self, limit: int, output_tokens: int) -> int:
+        """Proactive compaction target with the normal output reserve."""
+        if self.window is None:
+            return self.request_limit(limit, 0)
+        reserve = min(output_tokens, OUTPUT_RESERVE_CAP_TOKENS, self.window // 2)
+        target = int((self.window - reserve) * CONTEXT_INPUT_SAFETY_RATIO)
+        return self.request_limit(min(limit, target), reserve)
+
+    def request_limit(self, limit: int, required_output: int) -> int:
+        """Admit fixed input above the target only if the complete request fits."""
+        room = self.input_cap
+        if self.window is not None:
+            available = self.window - required_output
+            room = min(room or available, available)
+        if room is not None:
+            # An input-only ceiling includes no output reservation.
+            limit = min(limit, room - min(REQUEST_INPUT_HEADROOM_TOKENS, room // 2))
+        return max(1, limit)
+
+
 class ContextTokenCalibration:
-    """Keep the most recent measured input-to-estimate ratio per session route."""
+    """Keep token estimates and provider ceilings per route in this session."""
 
     def __init__(self) -> None:
         self._ratios: dict[str, float] = {}
+        self._limits: dict[str, ProviderContextLimits] = {}
+
+    def limits(self, llm: Any) -> ProviderContextLimits:
+        route = _usage_route(llm)
+        if route is None:
+            return ProviderContextLimits()
+        return self._limits.setdefault(route, ProviderContextLimits())
 
     def record(self, llm: Any, actual_input_tokens: int, local_input_tokens: int) -> None:
         if actual_input_tokens > 0 and local_input_tokens > 0 and (route := _usage_route(llm)) is not None:
@@ -1230,9 +1273,17 @@ async def _fit_compacted_history(
     earlier_users, earlier_entries, protected = archive()
     max_skill_bodies: int | None = None
     try:
-        can_limit_skills = projector is not None and "max_skill_bodies" in inspect.signature(projector).parameters
+        parameters = inspect.signature(projector).parameters if projector is not None else {}
     except (TypeError, ValueError):
-        can_limit_skills = False
+        parameters = {}
+    can_limit_skills = "max_skill_bodies" in parameters
+
+    def skill_budget(messages: list[Message]) -> int:
+        # The target already reserves headroom. Count the rebuilt history, not
+        # the provider usage of an earlier response from before compaction.
+        ratio = calibration.ratio(llm) if calibration is not None else 1.0
+        used = _fallback_context_estimate(messages, budget_tools, llm=llm)
+        return max(0, math.floor(target / ratio) - used)
 
     async def rebuild() -> tuple[list[Message], int]:
         record = _summary_with_users(summary, earlier_users, earlier_entries, protected, log_hint)
@@ -1242,6 +1293,8 @@ async def _fit_compacted_history(
             history.append(state)
         if projector is not None:
             kwargs = {"max_skill_bodies": max_skill_bodies} if can_limit_skills else {}
+            if "skill_budget" in parameters:
+                kwargs["skill_budget"] = skill_budget
             projected = projector(history, **kwargs)
             history = await projected if inspect.isawaitable(projected) else projected
         return history, _calibrated_context_estimate(history, budget_tools, llm=llm, calibration=calibration)
@@ -1249,6 +1302,15 @@ async def _fit_compacted_history(
     history, tokens = await rebuild()
     if tokens <= target:
         return history, tokens, None, cut
+
+    if can_limit_skills:
+        body_count = sum(bool(entry.get("has_body", entry.get("spans")))
+                         for message in history for entry in message.skill_compaction_ranges or ())
+        for max_skill_bodies in range(body_count - 1, -1, -1):
+            degradation["droppedSkillBodies"] += 1
+            history, tokens = await rebuild()
+            if tokens <= target:
+                break
 
     for group in tool_message_groups(original, cut):
         if tokens <= target:
@@ -1260,15 +1322,6 @@ async def _fit_compacted_history(
         earlier_users, earlier_entries, protected = archive()
         degradation["droppedRounds"] += int(original[group.start].is_model_response)
         history, tokens = await rebuild()
-
-    if tokens > target and can_limit_skills:
-        body_count = sum(bool(entry.get("has_body", entry.get("spans")))
-                         for message in history for entry in message.skill_compaction_ranges or ())
-        for max_skill_bodies in range(body_count - 1, -1, -1):
-            degradation["droppedSkillBodies"] += 1
-            history, tokens = await rebuild()
-            if tokens <= target:
-                break
 
     while tokens > target and earlier_entries:
         earlier_entries = earlier_entries[1:]
@@ -1662,8 +1715,7 @@ async def _maybe_summarize(
     summary_input: tuple[int, int] | None = None
     last_summary_request: list[Message] = []
     summary_image_count_limit = None
-    reported_input_limit = None
-    reported_window = None
+    limits = calibration.limits(summary_client) if calibration is not None else ProviderContextLimits()
 
     def record_summary_input(source: list[Message]) -> None:
         nonlocal summary_input, last_summary_request
@@ -1691,7 +1743,7 @@ async def _maybe_summarize(
                 on_request=record_summary_input, input_estimate=input_estimate,
                 prefix_local_tokens=prefix_local_tokens if summary_retries == 0 else None,
                 max_image_count=summary_image_count_limit,
-                reported_input_limit=reported_input_limit, reported_window=reported_window,
+                reported_input_limit=limits.input_cap, reported_window=limits.window,
                 # The final independent attempt can use the reported hard limits directly.
                 reported_limit_headroom=0 if summary_path == "independent" else REQUEST_INPUT_HEADROOM_TOKENS,
             )
@@ -1713,10 +1765,7 @@ async def _maybe_summarize(
             if not local_overflow and input_overflow:
                 if type(actual := details.get("actualInputTokens")) is int:
                     input_estimate.record_reported_input(actual)
-                if type(cap := details.get("inputLimitTokens")) is int:
-                    reported_input_limit = min(reported_input_limit or cap, cap)
-                if type(window := details.get("contextWindowTokens")) is int:
-                    reported_window = min(reported_window or window, window)
+                limits.observe(details)
             if not (input_overflow or isinstance(exc, (_SummaryOutputInvalid, _SummaryOutputTruncated))):
                 failure = ErrorEvent(
                     message=str(details["message"]), is_fatal=True, exception=exc,
@@ -1959,7 +2008,8 @@ def request_input_tokens(messages: list[Message], tools: Any, *, llm: Any | None
 
 def skill_reference_budget_chars(messages: list[Message], tools: Any, token_limit: int,
                                  output_tokens: int = 0, *, llm: Any | None = None,
-                                 calibration: ContextTokenCalibration | None = None) -> int:
+                                 calibration: ContextTokenCalibration | None = None,
+                                 explicit_read: bool = False) -> int:
     """Allocate from the safe *input* limit; model output was already reserved.
 
     ``output_tokens`` remains accepted for caller compatibility. The fixed
@@ -1968,4 +2018,6 @@ def skill_reference_budget_chars(messages: list[Message], tools: Any, token_limi
     estimated = request_input_tokens(messages, tools, llm=llm, calibration=calibration)
     spare_tokens = max(0, token_limit - estimated - REQUEST_INPUT_HEADROOM_TOKENS)
     ratio = calibration.ratio(llm) if calibration is not None else 1.0
-    return min(SKILL_REFERENCE_BUDGET_CHARS, math.floor(spare_tokens / ratio) * 4)
+    available = math.floor(spare_tokens / ratio) * 4
+    # Limit automatic injection. A requested page can use the actual remaining input.
+    return available if explicit_read else min(SKILL_REFERENCE_BUDGET_CHARS, available)

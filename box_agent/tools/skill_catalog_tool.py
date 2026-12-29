@@ -95,8 +95,9 @@ class ListSkillsTool(Tool):
         )
         if issues:
             return self._invalid_arguments_result(issues)
-        await self.skill_loader.areload()
         query = query.strip()
+        if not query or not self.skill_loader.can_read_directly((query,)):
+            await self.skill_loader.areload()
         skills = [
             skill for skill in self.skill_loader.search_skills(include_disabled=True)
             if self.skill_filter is None or self.skill_filter(skill.declared_skill or skill)

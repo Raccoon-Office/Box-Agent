@@ -46,8 +46,9 @@ SKILL_RUNTIME_MARKER = "## Skill Runtime Context\n<skill runtime facts>"
 # Tool names a default session registers (plus ripgrep-backed grep/glob and a
 # configured image service). Prompts only mention tools the session has.
 FULL_TOOLS = frozenset("""
-    append_file bash bash_kill bash_output create_scheduled_task edit_file execute_code extract_email_attachment
-    generate_image get_skill glob goal_read goal_write grep inspect_images list_skills mcp_config memory_read memory_search
+    append_file bash create_scheduled_task edit_file execute_code extract_email_attachment
+    generate_image get_skill glob goal_read goal_write grep inspect_images job_kill job_list job_output
+    list_skills mcp_config memory_read memory_search
     memory_write publish_artifact query_jsonl read_email read_file report_execution_result
     request_user_decision request_user_input sandbox_status search_files sub_agent todo_read todo_write
     tool_search validate_table write_file
@@ -55,7 +56,7 @@ FULL_TOOLS = frozenset("""
 # No image service, no ripgrep, task tracking/delegation and bash disabled by config.
 MINIMAL_TOOLS = FULL_TOOLS - {
     "generate_image", "glob", "grep", "todo_read", "todo_write",
-    "sub_agent", "bash", "bash_output", "bash_kill",
+    "sub_agent", "bash", "job_output", "job_list", "job_kill",
 }
 
 # name -> (profile, session_mode, utility, sandbox_mode, follow_up, tools)
@@ -500,7 +501,7 @@ def test_python_builder_and_child_keep_sourcing_without_a_suffix(tmp_path):
 
 @pytest.mark.parametrize("with_delivery", [True, False])
 @pytest.mark.parametrize("with_search", [True, False])
-def test_parent_and_child_have_one_actionable_attachment_lookup(tmp_path, with_delivery, with_search):
+def test_parent_and_child_keep_attachment_lookup_in_delivery_only(tmp_path, with_delivery, with_search):
     from box_agent.session_assembly import build_session_prompt
 
     template = "{SANDBOX_INFO}"
@@ -514,8 +515,11 @@ def test_parent_and_child_have_one_actionable_attachment_lookup(tmp_path, with_d
     prompt = build_session_prompt(config, template, workspace=tmp_path, session_mode=None,
                                   available_tools=frozenset(tools), child_prompt_segments=child)
     for text in (prompt, "\n".join(child)):
-        assert ("上传文件按「附件定位」规则读取。" in text) == with_delivery
-        if with_search:
+        assert text.count("## Python 计算环境") == 1
+        assert text.count("**附件定位**") == int(with_delivery)
+        if not with_delivery:
+            assert "search_files" not in text
+        elif with_search:
             assert text.count("将搜索 `path` 与返回的相对路径拼接为绝对路径再重试") == 1
             assert text.count("无结果或多个同名结果时请用户确认") == 1
         else:

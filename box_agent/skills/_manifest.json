@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "box_agent_version": "1.0.10",
-  "generated_at": "2026-12-22T18:57:57Z",
+  "generated_at": "2026-12-28T11:33:33Z",
   "skills": [
     {
       "name": "browser-use",
@@ -34,10 +34,6 @@
     {
       "name": "ppt-fast",
       "path": "document-skills/pptx/SKILL.md"
-    },
-    {
-      "name": "xlsx",
-      "path": "document-skills/xlsx/SKILL.md"
     },
     {
       "name": "html-templates",
@@ -118,6 +114,10 @@
     {
       "name": "scheduled-task",
       "path": "scheduled-task/SKILL.md"
+    },
+    {
+      "name": "visual-design",
+      "path": "visual-design/SKILL.md"
     }
   ]
 }

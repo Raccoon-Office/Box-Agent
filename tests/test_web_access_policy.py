@@ -186,8 +186,11 @@ async def test_routing_contract_reaches_model_requests_on_initial_and_follow_up_
             await session.agent.run()
         assert len(captured) == 2
         lookup = await session.agent.tools["tool_search"].execute(tool_names=["cua_repl_js"])
-        matches = json.loads(lookup.content)["activated"]
-        assert any(entry["name"] == "cua_repl_js" and entry.get("tool_ref") for entry in matches) is desktop_tool_available
+        assert lookup.success is desktop_tool_available
+        if not desktop_tool_available:
+            assert json.loads(lookup.content) == {"total": 0, "activate": 0, "error": lookup.error}
+        matches = json.loads(lookup.content).get("tools", [])
+        assert any(entry["name"] == "cua_repl_js" and entry.get("input_schema") for entry in matches) is desktop_tool_available
         for prompt, tool_names in captured:
             assert {"tool_search", "call_tool"} <= tool_names
             assert "ensure_cua_ready" not in tool_names
@@ -297,12 +300,11 @@ async def test_real_subagent_request_respects_its_restricted_tool_bundle(tmp_pat
             child.set_parent_system_prompt(session.agent.system_prompt)
         result = await child.execute(
             task="Read the assigned public article. Report any missing capabilities.",
-            required_tools=["web_extract"],
         )
         assert result.success, result.error
         assert llm.requests
         prompt, tools = llm.requests[0]
-        assert tools == {"web_extract"}
+        assert "web_extract" in tools and "sub_agent" not in tools
         assert prompt.count("## Web Access Routing") == 1
         assert "先用 `tool_search`" not in prompt
         assert "已注册的通道工具" not in prompt

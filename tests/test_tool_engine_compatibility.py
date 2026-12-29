@@ -70,13 +70,14 @@ _ALWAYS_WORKSPACE = {
     "publish_artifact", "read_video",
 }
 _FILES = {
-    "read_file", "query_jsonl", "validate_table", "search_files", "write_file", "append_file", "edit_file", "apply_patch",
+    "read_file", "query_jsonl", "validate_table", "verify_excel", "search_files", "write_file", "append_file", "edit_file", "apply_patch",
     "read_email", "extract_email_attachment",
 }
-_BASH = {"bash", "bash_output", "bash_kill"}
+_JOB_CONTROLS = {"job_output", "job_list", "job_kill"}
+_BASH = {"bash"} | _JOB_CONTROLS
 _TODO = {"todo_read", "todo_write"}
 _MEMORY = {"memory_read", "memory_write", "memory_search", "memory_list_corrections", "memory_write_correction", "memory_supersede_correction", "memory_delete_correction"}
-_SANDBOX = {"execute_code", "sandbox_status"}
+_SANDBOX = {"execute_code", "sandbox_status", "install_python_packages"}
 _GOALS = {"goal_read", "goal_write"}
 _FLAGS_OFF = {
     "enable_file_tools": False,
@@ -211,25 +212,16 @@ _EMAIL_SCHEMAS = json.loads(
 _VIDEO_SCHEMA = json.loads(
     (Path(__file__).parent / "fixtures/tool_engine/video_schema.json").read_text(encoding="utf-8")
 )
-_BASH_LIFETIME_PARAMETER = (
-    "Optional background-process lifetime. 'turn' (default) is for the agent's own checks, such as "
-    "previewing a page it built: bash_kill it as soon as the check is done; anything left is reclaimed "
-    "when the turn ends. Use 'runtime' only when the user explicitly wants to use the service or command "
-    "after the final response (e.g. 'start it so I can look'): after validating, close only the automation "
-    "browser and keep the shell running; the final response gives the URL and bash_id and says it runs "
-    "until bash_kill, a Box-Agent restart or client exit. Fully consumed, completed shell history is "
-    "limited to the most recent 128 records per runtime."
-)
 _COMPACT_EXECUTOR_DESCRIPTIONS = json.loads(
     (Path(__file__).parent / "fixtures/tool_engine/compact_executor_descriptions.json").read_text(encoding="utf-8")
 )
 _C5_DISCOVERABLE = {
     "append_file", "query_jsonl", "sandbox_status",
-    "mcp_config", "report_execution_result",
+    "mcp_config",
     "todo_read", "todo_write", "goal_read", "goal_write",
     "memory_read", "memory_search", "memory_write", "memory_list_corrections", "memory_write_correction", "memory_supersede_correction", "memory_delete_correction", "obsidian_create_note",
     "obsidian_update_note", "obsidian_daily_note", "search_skillhub", "install_skillhub_skill",
-    "validate_table",
+    "validate_table", "verify_excel",
 }
 
 
@@ -368,7 +360,9 @@ async def _assemble(env, *, flags=None, defaults=False, llm_mode="none",
 
 
 def _agent(assembly, *, deferred=False):
+    # This fixture compares the pre-stable tool registry and schema snapshots.
     return Agent(
+        tool_interface_version=1,
         llm_client=assembly.llm, system_prompt="Fixture system prompt.",
         tools=assembly.tools, workspace_dir=str(assembly.workspace),
         deferred_mcp_loading_enabled=deferred,
@@ -424,6 +418,29 @@ def _assert_schema_contract(tools, profile):
     ]
     expected.update(_TODO_SCHEMAS)
     # Preserve the old fixture and enumerate the Skill Engine's public additions.
+    expected["install_python_packages"] = {
+        "aliases": [],
+        "schema": {
+            "name": "install_python_packages",
+            "description": (
+                "Install missing Python distributions for execute_code. Use PyPI names, "
+                "e.g. python-slugify for import slugify. Does not rerun code. "
+                "After success, retry the import and continue from the failed step."
+            ),
+            "input_schema": {
+                "type": "object",
+                "properties": {
+                    "packages": {
+                        "type": "array", "minItems": 1,
+                        "items": {"type": "string"},
+                        "description": "Distribution names only, without pip options, URLs or paths.",
+                    },
+                },
+                "required": ["packages"],
+                "additionalProperties": False,
+            },
+        },
+    }
     expected["apply_patch"] = {
         "aliases": [],
         "schema": {
@@ -472,6 +489,9 @@ def _assert_schema_contract(tools, profile):
     expected.update(json.loads(
         (Path(__file__).parent / "fixtures/tool_engine/table_validation_schema.json").read_text(encoding="utf-8")
     ))
+    expected.update(json.loads(
+        (Path(__file__).parent / "fixtures/tool_engine/verify_excel_schema.json").read_text(encoding="utf-8")
+    ))
     expected["get_skill"]["schema"]["description"] = (
         "Read a Skill's method and resource paths. Follow next_offset with the returned revision "
         "when paged. Read required_skills before their steps; related_skills are optional. "
@@ -484,8 +504,9 @@ def _assert_schema_contract(tools, profile):
     expected["get_skill"]["schema"]["input_schema"]["properties"].update({
         "offset": {"type": "integer", "minimum": 0, "description": "Zero-based line offset; omit to read the whole Skill when it fits."},
         "limit": {"type": "integer", "minimum": 1, "description": "Maximum lines for a bounded page."},
-        "revision": {"type": "string", "description": "Version returned by a previous page; restart if it changed."},
+        "revision": {"type": "string", "description": "Optional reference from a previous page."},
     })
+    expected.update(deepcopy(_BACKGROUND_OUTPUT_SCHEMA_CHANGES["controls"]))
     index = build_tool_name_index(tools)
     expected_call_names = set()
     for tool in tools:
@@ -506,7 +527,6 @@ def _assert_schema_contract(tools, profile):
             *_BROWSER_MODE_SCHEMA_CHANGES.get(tool.name, ()),
             *_IMAGE_CONTEXT_SCHEMA_CHANGES.get(tool.name, ()),
             *_IMAGE_LABEL_SCHEMA_CHANGES.get(tool.name, ()),
-            *_BACKGROUND_OUTPUT_SCHEMA_CHANGES.get(tool.name, ()),
             *_JSONL_DESCRIPTION_CHANGES.get(tool.name, ()),
         ):
             target = entry["schema"]
@@ -532,20 +552,6 @@ def _assert_schema_contract(tools, profile):
             }
         if tool.name == "tool_search":
             entry["schema"] = _CONNECTOR_SEARCH_SCHEMA
-        if tool.name == "get_skill":
-            anchor = "Use list_skills for names and availability. "
-            entry["schema"]["description"] = entry["schema"]["description"].replace(anchor, anchor + (
-                "After compaction, reread a missing method before resuming its work; a summary is insufficient. "
-                "Only for an unrelated method, set not_needed_reason to explicitly defer it for this turn. "
-                "Track every required deliverable in the method and verify each once, including separate audit "
-                "receipts and sidecar files; values embedded in another report do not replace required files. "
-                "Reuse successful checks for unchanged inputs and files only when they cover the same requirements; "
-                "confirm the delivery checklist before finishing without repeating those checks. "
-            ))
-            entry["schema"]["input_schema"]["properties"]["not_needed_reason"] = {
-                "type": "string", "minLength": 1,
-                "description": "Only when a previously read method is missing after compaction AND unrelated to this turn: explain why it is not needed instead of reading it. Do not use this for a method the user asks to resume.",
-            }
         if tool.name == "query_jsonl":
             items = entry["schema"]["input_schema"]["properties"]["fields"]["items"]
             assert items.pop("pattern") == "^/"
@@ -583,6 +589,7 @@ def _assert_schema_contract(tools, profile):
                 "description": "Replace every non-overlapping occurrence.",
             }
         if tool.name == "read_file":
+            entry["schema"]["input_schema"]["additionalProperties"] = False
             anchor = "Read a text file with line numbers and bounded pagination. "
             assert entry["schema"]["description"].count(anchor) == 1
             entry["schema"]["description"] = entry["schema"]["description"].replace(
@@ -624,65 +631,10 @@ def _assert_schema_contract(tools, profile):
                     "Overrides offset/limit."
                 ),
             }
-        if tool.name == "sub_agent":
-            read_tools = "read/search tools (`read_file`, `query_jsonl`, "
-            assert entry["schema"]["description"].count(read_tools) == 1
-            entry["schema"]["description"] = entry["schema"]["description"].replace(
-                read_tools, "read/search tools (`read_file`, `read_email`, `query_jsonl`, ",
-            )
-            anchor = (
-                "`bash` is available only when named explicitly and every delegated "
-                "command requires one-shot parent-session approval. "
-            )
-            description = entry["schema"]["description"]
-            assert description.count(anchor) == 1
-            entry["schema"]["description"] = description.replace(
-                anchor,
-                "`bash` and `execute_code` may be named explicitly when the parent has them. "
-                "Bash uses the parent's existing permissions and approval rules; Python "
-                "uses a child-isolated kernel with the parent's runtime and workspace. "
-                "`sandbox_status` reports only this child's kernels. ",
-            )
-            entry["schema"]["description"] += (
-                " For long multi-item work, supply distinct `work_items` so the child can checkpoint "
-                "finished items. Reuse the completed results in a timeout handoff. "
-                "If it supplies `resume_from`, pass that value with `task: 'Continue pending items'` "
-                "to resume only the checkpoint's pending items, once."
-            )
-            entry["schema"]["input_schema"]["properties"].update({
-                "work_items": {
-                    "type": "array",
-                    "minItems": 1,
-                    "maxItems": 12,
-                    "description": (
-                        "Independently verifiable items for long multi-item work. Give each item a stable, distinct ID "
-                        "and a self-contained brief so the child can checkpoint it and only pending items can be resumed."
-                    ),
-                    "items": {
-                        "type": "object",
-                        "properties": {
-                            "id": {"type": "string", "minLength": 1, "maxLength": 64},
-                            "task": {"type": "string", "minLength": 1, "maxLength": 800},
-                        },
-                        "required": ["id", "task"],
-                        "additionalProperties": False,
-                    },
-                },
-                "resume_from": {
-                    "type": "string",
-                    "maxLength": 80,
-                    "description": (
-                        "One-use reference from a sub-agent handoff. Pass this with a task placeholder; "
-                        "the original permissions and pending work items are restored by the runtime."
-                    ),
-                },
-            })
         if tool.name == "bash":
+            entry["schema"]["input_schema"]["required"] = ["run_in_background", "command"]
             properties = entry["schema"]["input_schema"]["properties"]
-            properties["temporary_files"] = {
-                "type": "array", "items": {"type": "string"}, "maxItems": 64,
-                "description": "New disposable output files this foreground command will create, relative to the workspace (not inline cd). Parents must exist. Runtime reserves absent paths; existing files cannot be adopted. Write reserved files in place. Later exact rm is approval-free only while unchanged and unpublished.",
-            }
+            del properties["timeout"], properties["lifetime"]
             properties["command"]["description"] = (
                 "Command in the active shell's syntax. "
                 "Quote file paths with spaces using double quotes."
@@ -699,32 +651,12 @@ def _assert_schema_contract(tools, profile):
                     "was intentionally abandoned; pass content=''."
                 ),
             }
-        if tool.name == "bash":
-            lifetime = entry["schema"]["input_schema"]["properties"]["lifetime"]
-            assert lifetime["description"].startswith("Optional background-process lifetime. 'turn' (default) is automatically")
-            lifetime["description"] = _BASH_LIFETIME_PARAMETER
-        if tool.name == "execute_code":
-            properties = entry["schema"]["input_schema"]["properties"]
-            assert "python_path" not in properties
-            properties["python_path"] = {
-                "type": "string",
-                "description": (
-                    "Optional absolute path to a verified application-managed Python with ipykernel. "
-                    "Prefer omitting this to use the default managed environment. Do not use this "
-                    "parameter to switch to a system, project or third-party runtime. Retained for "
-                    "this kernel session; a path change requires a new session_id."
-                ),
-            }
+        if tool.name in _BACKGROUND_OUTPUT_SCHEMA_CHANGES["parameters"]:
+            entry["schema"]["input_schema"]["properties"].update(
+                _BACKGROUND_OUTPUT_SCHEMA_CHANGES["parameters"][tool.name]
+            )
         if tool.name in _COMPACT_EXECUTOR_DESCRIPTIONS:
             entry["schema"]["description"] = _COMPACT_EXECUTOR_DESCRIPTIONS[tool.name]
-        if tool.name == "execute_code":
-            anchor = "Use only application-managed Python."
-            assert entry["schema"]["description"].count(anchor) == 1
-            entry["schema"]["description"] = entry["schema"]["description"].replace(anchor, (
-                "Read selected originals before editing. Their writable handles are closed at the end of each execute_code call, including on errors. "
-                "Open, write and close an original in the same call; do not reuse its writable handles across cells. "
-                "Before another save, close all writers and read the completed content again, even in the same call.\n" + anchor
-            ))
         if tool.name == "request_user_decision":
             anchor = "yourself. Do not use it for missing facts; use request_user_input instead. "
             assert entry["schema"]["description"].count(anchor) == 1
@@ -765,11 +697,21 @@ def _assert_schema_contract(tools, profile):
                 target = target[key]
             assert target[field] == change["before"], (tool.name, change["path"])
             target[field] = change["after"]
-        if tool.name == "sub_agent":
-            scope = entry["schema"]["input_schema"]["properties"]["write_scope"]
-            scope["description"] = scope["description"].replace(
-                "edit_file, and append_file", "edit_file, apply_patch, and append_file",
+        if tool.name == "execute_code":
+            properties = entry["schema"]["input_schema"]["properties"]
+            del properties["session_id"]
+            assert properties["code"]["maxLength"] == 8000
+            properties["code"]["maxLength"] = 24000
+            properties["code"]["description"] = (
+                "Python code, up to 24000 characters. For longer scripts, "
+                "use write_file and run the saved script."
             )
+            properties["timeout"] = {
+                "type": "integer", "minimum": 1, "maximum": 600, "default": 300,
+                "description": "Execution timeout in seconds.",
+            }
+        if tool.name == "sub_agent":
+            entry["schema"] = _BACKGROUND_OUTPUT_SCHEMA_CHANGES["sub_agent"]
         assert list(tool.aliases) == entry["aliases"], tool.name
         assert _normalized_schema(tool.to_schema(), profile) == entry["schema"], tool.name
         schema = entry["schema"]
@@ -806,12 +748,12 @@ def _assert_schema_contract(tools, profile):
         pytest.param({"flags": {"enable_sub_agent": True}}, set(), id="subagent-no-llm"),
         pytest.param(
             {"flags": {"enable_sub_agent": True}, "llm_mode": "text"},
-            {"sub_agent"}, id="subagent-text-llm",
+            {"sub_agent"} | _JOB_CONTROLS, id="subagent-text-llm",
         ),
         pytest.param({"llm_mode": "text"}, set(), id="text-only-llm"),
         pytest.param({"llm_mode": "vision"}, {"inspect_images"}, id="vision-llm"),
         pytest.param({"llm_mode": "unknown"}, {"inspect_images"}, id="unknown-vision-support"),
-        pytest.param({"sandbox": True}, _SANDBOX, id="sandbox"),
+        pytest.param({"sandbox": True}, _SANDBOX | _JOB_CONTROLS, id="sandbox"),
         pytest.param({"image_endpoint": True}, {"generate_image"}, id="image-service"),
         pytest.param(
             {"defaults": True, "llm_mode": "text"},
@@ -842,7 +784,6 @@ async def test_setup_capability_matrix_preserves_exact_tools_and_schemas(
     expected_direct = (expected - _C5_DISCOVERABLE) | {"tool_search"}
     if "read_file" in expected:
         expected_direct.add("query_jsonl")
-    # Host-owned processes now receive the receipt on demand (on_demand_tool_exposure).
     assert agent.mcp_tool_exposure.prepare_tools(list(agent.tools.values())).offered_names == expected_direct
     # Agent must retain each actual setup object, including last-wins helpers.
     assembled_by_name = {tool.name: tool for tool in assembly.tools}
@@ -857,7 +798,7 @@ async def test_setup_capability_matrix_preserves_exact_tools_and_schemas(
 async def test_utility_agent_keeps_goal_tools_and_session_local_state(isolated_setup, deferred):
     agents = [
         Agent(
-            llm_client=_llm("text"), system_prompt="Utility.", tools=[],
+            llm_client=_llm("text"), system_prompt="Utility.", tools=[], tool_interface_version=1,
             workspace_dir=str(isolated_setup.profile / f"utility-{index}"),
             deferred_mcp_loading_enabled=deferred,
         )
@@ -904,15 +845,14 @@ async def test_setup_preserves_shared_resources_and_session_owners(isolated_setu
     assert tools["get_skill"].skill_loader is assembly.loader
     assert tools["list_skills"].skill_loader is assembly.loader
     assert set(assembly.loader.loaded_skills) == {"fixture-skill"}
-    assert tools["sub_agent"]._resolve_skill_loader() is assembly.loader
+    assert tools["sub_agent"]._resolve_child_tools()["get_skill"] is tools["get_skill"]
     assert tools["sandbox_status"]._bound_sandbox_tool is tools["execute_code"]
     assert tools["execute_code"].process_owner_id == "session-a"
-    for name in ("bash_output", "bash_kill"):
-        base = next(tool for tool in assembly.base_tools if tool.name == name)
-        assert base.process_owner_id is None
-        assert tools[name] is not base
+    for name in ("job_output", "job_list", "job_kill"):
+        assert all(tool.name != name for tool in assembly.base_tools)
         assert tools[name].process_owner_id == tools["bash"].process_owner_id == "session-a"
-        assert sum(tool.name == name for tool in assembly.tools) == 2
+        assert tools[name].job_registry is tools["bash"].job_registry is tools["execute_code"].job_registry
+        assert sum(tool.name == name for tool in assembly.tools) == 1
 
     other = await _assemble(
         isolated_setup, flags={"enable_bash": True, "enable_todo": True},
@@ -932,18 +872,19 @@ async def test_setup_agent_discovery_keeps_live_child_tools_and_session_activati
     )
     agent = _agent(assembly, deferred=True)
     other = Agent(
-        llm_client=assembly.llm, system_prompt="Second session.", tools=[],
+        llm_client=assembly.llm, system_prompt="Second session.", tools=[], tool_interface_version=1,
         workspace_dir=str(isolated_setup.profile / "other"),
     )
     child = agent.tools["sub_agent"]
     assert "fixture_lookup" not in agent.tools
     assert "fixture_lookup" not in child._resolve_child_tools()
     assert "tool_search" not in child._resolve_child_tools()
-    assert child._resolve_child_tools()["goal_read"] is agent.tools["goal_read"]
+    assert "goal_read" not in child._resolve_child_tools()
 
-    result = await agent.tools["tool_search"].execute(query="fixture_lookup", top_k=1)
+    result = await agent.tools["tool_search"].execute(queries=["fixture_lookup"], top_k=1)
     assert result.success
-    assert child._resolve_child_tools()["fixture_lookup"] is isolated_setup.remote
+    assert child._parent_tools()["fixture_lookup"] is isolated_setup.remote
+    assert "fixture_lookup" not in child._resolve_child_tools()
     assert "fixture_lookup" not in other._inherited_tools()
     assert "sub_agent" not in child._resolve_child_tools()
     assert "tool_search" not in child._resolve_child_tools()

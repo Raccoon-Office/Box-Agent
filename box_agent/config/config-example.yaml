@@ -115,22 +115,21 @@ retry:
 # ===== Agent Configuration =====
 # Runtime defaults live in AgentConfig; uncomment only deliberate overrides so
 # packaged runtime updates can revise defaults without rewriting user config.
+# New sessions use call_tool(name, arguments) with examples when available.
+# Existing sessions restore their protocol from the session log.
 # Main turns have no total step or tool-call limit. Goal has no time limit.
 max_parallel_tools: 8 # Hard cap on concurrent parallel_safe tool calls (sub_agent, generate_image) per step
 # parallel_tool_timeout_seconds: 1800 # Per-step wall-clock cap for one parallel_safe tool batch
 # provider_stale_seconds: 300 # Seconds without a new provider chunk before a stream is treated as stale.
 #                             # Raise for slow/deep-thinking models; env BOX_AGENT_PROVIDER_STALE_SECONDS overrides.
 # sub_agent_token_limit: null # Auto from the routed model; a positive value sets an explicit input cap
-# sub_agent_batch_synthesis_timeout_seconds: 600 # files batch synthesis call; 0 disables this extra cap
 workspace_dir: "./workspace" # Working directory
 system_prompt_path: "system_prompt.md" # System prompt file (same config directory)
 analysis_prompt_path: "analysis_prompt.md" # Extra prompt for data_analysis sessions
 
-# Suspected-truncation continuation: if a reply ends mid-sentence while the
-# provider reports a normal finish (or omits it), inject a one-shot
-# continuation so the answer finishes within the same message. Detection is
-# conservative (only fires on a clearly unfinished ending). Default on.
-retry_on_suspected_truncation: true # Auto-continue a reply cut off mid-sentence
+# Opt in to continuing an apparently unfinished reply after a normal stop.
+# Explicit output limits are handled independently.
+retry_on_suspected_truncation: false
 context_resource_dedup_enabled: true # Session-local read_file receipts and reconstructable resource shedding
 max_truncation_continuations: 1 # Max continuations per turn (loop guard)
 
@@ -143,17 +142,15 @@ max_truncation_continuations: 1 # Max continuations per turn (loop guard)
 #     max_delegated_tool_calls: 512 # 1..4096; aggregate child-tool budget
 #     wrapup_remaining_steps: 10 # 0..50, only for explicitly step-limited runs
 #   web_search:
-#     batch_size: 8 # 1..32; web searches allowed in one agent step
-#     concurrency: 2 # 1..batch_size; parallel searches in a search-only agent step
+#     concurrency: 5 # 1..32, simultaneous searches within a tool group
 #     total_calls: 80 # 0..512; ordinary per-turn web-search budget
 #     deep_research_total_calls: 150 # 0..512; deep-research per-turn web-search budget
+#   inspect_images:
+#     concurrency: 5 # 1..32, simultaneous image inspection calls
+#   read_video:
+#     concurrency: 5 # 1..32, simultaneous video reads including frame analysis
 #   search_files:
 #     consecutive_empty_limit: 8 # 1..50; stop repeated file searches after empty results
-#   sub_agent:
-#     general_max_steps: 80 # 1..256; declared sub-agent step cap
-#     legacy_max_steps: 60 # deprecated compatibility field; no separate legacy loop
-#     general_max_tool_calls: 48 # 1..256; declared sub-agent tool-call cap
-#     no_progress_steps: 8 # 1..50; stop after consecutive no-progress steps
 
 # ===== Memory Configuration =====
 enable_memory: true # Enable cross-session memory system
@@ -185,10 +182,9 @@ tools:
   # Basic tool switches
   enable_file_tools: true # File read/write/append/edit tools (ReadTool, WriteTool, AppendTool, EditTool)
   enable_bash: true # Bash command execution tool
-  bash_default_timeout_seconds: 300 # Foreground command timeout when omitted
-  bash_max_timeout_seconds: 1200 # Maximum foreground command timeout
+  bash_default_timeout_seconds: 300 # Seconds before a foreground command moves to the background
   enable_todo: true # Task tracking tool (TodoWriteTool, TodoReadTool)
-  # Offer report_execution_result and mcp_app_followup on trigger, device operations
+  # Offer mcp_app_followup on trigger, device operations
   # beyond device_list on search, and generate_image and sub_agent on demand in v2.
   # false = always offer these tools.
   on_demand_tool_exposure: true

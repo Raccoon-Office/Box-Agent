@@ -58,6 +58,8 @@ class _PermissionRequired(ValueError):
 class ImageInspectionTool(Tool):
     """Inspect local PNG, JPEG, and WebP images with an injected multimodal LLM."""
 
+    parallel_safe = True
+
     def __init__(
         self,
         llm: Any,
@@ -224,7 +226,7 @@ class ImageInspectionTool(Tool):
                 return self._error("IMAGE_INPUT_UNSUPPORTED", self._unsupported_error)
 
         try:
-            images = self._load_images(image_paths, overview=overview)
+            images = await asyncio.to_thread(self._load_images, image_paths, overview=overview)
         except _PermissionRequired as exc:
             return ToolResult(
                 success=False,
@@ -275,8 +277,8 @@ class ImageInspectionTool(Tool):
                 return ToolResult(success=False, error="Image inspection cancelled.")
             if last_timeout is not None:
                 try:
-                    candidate_images = self._load_images(
-                        image_paths, max_long_edge=_RETRY_LONG_EDGE_PX, overview=overview,
+                    candidate_images = await asyncio.to_thread(
+                        self._load_images, image_paths, max_long_edge=_RETRY_LONG_EDGE_PX, overview=overview,
                     )
                 except ValueError:
                     return self._provider_error(last_timeout)
@@ -324,11 +326,14 @@ class ImageInspectionTool(Tool):
                     last_timeout = exc
                     continue
                 if self._is_unsupported_image_input_error(str(exc)):
-                    self._unsupported_error = (
+                    message = (
                         "the configured model or provider does not support image input; "
                         "continue with available text and tools and report visual details as unverified"
                     )
-                    return self._error("IMAGE_INPUT_UNSUPPORTED", self._unsupported_error)
+                    # Another inspection may have switched proxies during the request.
+                    if self._proxy_binding == binding:
+                        self._unsupported_error = message
+                    return self._error("IMAGE_INPUT_UNSUPPORTED", message)
                 return self._provider_error(exc)
         if response is None:
             return self._provider_error(last_timeout or TimeoutError("image inspection timed out"))
@@ -710,6 +715,8 @@ class ImageInspectionTool(Tool):
 
 class ImageAttachmentSnapshotTool(ImageInspectionTool):
     """Host-only reader when the ordinary inspection tool is unavailable."""
+
+    parallel_safe = False
 
     @property
     def name(self) -> str:

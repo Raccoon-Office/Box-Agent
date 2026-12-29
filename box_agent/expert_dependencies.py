@@ -203,7 +203,10 @@ def _check_required_skill_dependencies(
                     "reason": f"Required Skill '{dependency.name}' is not enabled for this conversation.",
                     "dependencyName": dependency.name,
                 }
-            skill_loader.verify_skill_source(dependency)
+            # Expert sessions validate the current bytes at read time. Re-reading
+            # here would reject an updated method against an older catalog.
+            if not skill_loader.defer_external:
+                skill_loader.verify_skill_source(dependency)
     except SkillDependencyError as exc:
         failure = {
             "state": {"SKILL_NOT_FOUND": "missing", "SKILL_DISABLED": "disabled",
@@ -218,12 +221,73 @@ def _check_required_skill_dependencies(
     return None
 
 
+def bind_expert_skill_sources(
+    meta: Mapping[str, Any], context: ExpertSessionContext, loader: SkillLoader,
+) -> bool:
+    """Pin sources on the session clone and report whether required Skills need external discovery."""
+    builtin_names: set[str] = set()
+    package_names: set[str] = set()
+    required: set[str] = set()
+    unbound = set(context.skill_names())
+    for profile, raw, _ in _profiles(meta, context):
+        names = set(profile.default_skills).union(getattr(profile, "required_skills", ()))
+        declared = raw.get("skillBindings")
+        for binding in declared if isinstance(declared, list) else ():
+            if not isinstance(binding, dict):
+                continue
+            name = binding.get("slug")
+            if not isinstance(name, str) or (name not in names and name not in profile.optional_skills):
+                continue
+            source = binding.get("source")
+            if source:
+                unbound.discard(name)
+            if source == "TOOL":
+                names.discard(name)
+            elif source == "BUILTIN":
+                builtin_names.add(name)
+            elif source == "BUNDLED":
+                package_names.add(name)
+        required.update(names)
+
+    if builtin_names or package_names or unbound:
+        paths = context.skill_bindings_by_path
+
+        def matches_binding(skill: Skill) -> bool:
+            return (
+                (skill.name not in builtin_names or skill.source == "builtin")
+                and (skill.name not in package_names or (
+                    skill.source == "expert" and paths.get(skill.skill_path) == skill.name
+                ))
+            )
+
+        loader.restrict_expert_sources(matches_binding, unbound)
+
+    # Inspect only the published metadata. A disabled or broken local method
+    # is diagnosed by preflight, not repaired by scanning external directories.
+    seen: set[str] = set()
+    while required:
+        name = required.pop()
+        if name in seen:
+            continue
+        seen.add(name)
+        skill = loader.get_skill(name, include_disabled=True)
+        if skill is None:
+            if name not in builtin_names and name not in package_names:
+                return True
+        elif skill.source not in {"builtin", "expert"}:
+            return True
+        else:
+            required.update(skill.required_skills or ())
+    return False
+
+
 def validate_expert_dependencies(
     raw_meta: Mapping[str, Any], expert_context: ExpertSessionContext | None,
     skill_loader: SkillLoader | None, tools: Mapping[str, Any] | Iterable[Any],
     *, skill_access_filter: Callable[[Skill], bool] | None = None,
+    defer_skill_reads: bool = False,
 ) -> None:
-    """Reject unavailable client-selected dependencies before session commit.
+    """Check package bindings and known session restrictions before commit.
 
     Only default/required selections and their explicit bindings are checked;
     optionalSkills alone does not expand the required set. Tools are the actual
@@ -262,6 +326,8 @@ def validate_expert_dependencies(
                     failure = {"state": "unavailable", "reason": "The required tool is not enabled in this session."}
             elif source not in {None, "BUILTIN", "BUNDLED", "MARKET"}:
                 failure = {"state": "unavailable", "reason": "The selected dependency source is not supported."}
+            elif defer_skill_reads:
+                continue
             else:
                 selected = skill_loader.get_skill(name) if skill_loader is not None else None
                 if selected is None:

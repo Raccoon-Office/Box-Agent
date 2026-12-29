@@ -77,9 +77,11 @@ class _CheckpointInspectingLLM:
 
     async def generate_stream(self, **_kwargs):
         event_types = [event["type"] for event in _read_durable_events(self.path)]
-        self.saw_durable_request = event_types[:4] == [
+        self.saw_durable_request = event_types[:6] == [
+            "tools/contract",
             "user/message",
             "turn/start",
+            "user/message",  # runtime tool catalog
             "step/start",
             "request/header",
         ]
@@ -117,11 +119,19 @@ async def test_agent_persists_request_before_provider_and_restores_messages(tmp_
         cwd=tmp_path,
     )
     messages = restored.replay().messages
-    assert [(message.role, message.content) for message in messages] == [
+    assert messages[1].source == "runtime" and messages[1].name == "tool_descriptions"
+    assert json.loads(messages[1].content) == {"tool_catalog": {"local": ["goal_read", "goal_write"]}}
+    assert [(message.role, message.content) for message in messages if message.source != "runtime"] == [
         ("user", "persist me"),
         ("assistant", "durable answer"),
     ]
     assert messages[-1].thinking == "live reasoning"
+    resumed = Agent(llm_client=llm, system_prompt="system", tools=[], workspace_dir=str(tmp_path),
+                    deferred_mcp_loading_enabled=False, session_log=restored)
+    assert not resumed._pending_tool_restore_notice
+    from box_agent.tools.engine.preparation import prepare_tools
+    prepare_tools(resumed.tools.values(), tool_exposure=resumed.mcp_tool_exposure)
+    assert resumed.mcp_tool_exposure.pending_bootstrap_descriptions(visible_history=resumed.messages) == ()
     assert [event["type"] for event in restored.events][-2:] == [
         "step/end",
         "turn/end",
@@ -1212,7 +1222,9 @@ async def test_state_persistence_failure_aborts_before_next_provider_call(
 async def test_active_skill_restores_current_content_as_reference_after_upgrade(tmp_path, current_prompt):
     root = tmp_path / "sessions"
     log = SessionLog.create(root, session_id="skill-restore", cwd=tmp_path)
+    # A legacy log restores skill references through its transient request overlay.
     agent = Agent(
+        tool_interface_version=1,
         llm_client=_ToolCallingLLM(),
         system_prompt="system",
         tools=[],
@@ -1374,8 +1386,8 @@ async def test_agent_restore_uses_current_skill_and_reports_known_changes_withou
     assert restored.skill_runtime.state.sequence == before_sequence
     restored.add_user_message("continue review")
     await restored.run()
-    content = llm.requests[0][-1].content
-    reference = "\n".join(block["text"] for block in content if block["type"] == "text")
+    reference = "\n".join(str(message.content) for message in llm.requests[0]
+                          if message.role == "user" and message.source == "runtime")
     assert current.to_prompt() in reference
     assert current.to_prompt() not in llm.requests[0][0].content
     if change == "hash" or not legacy_record:
@@ -1406,7 +1418,10 @@ async def test_restored_loader_skill_can_be_rediscovered_in_first_real_request(t
 
     assert "EXACT-REVIEW-METHOD" not in llm.requests[0][0].content
     assert "review" in str(llm.requests[0])
-    assert restored.messages[-2].content == "Continue the earlier task"
+    assert restored.messages[-4].content == "Continue the earlier task"
+    assert restored.messages[-3].source == "runtime" and "tool_catalog" in json.loads(restored.messages[-3].content)
+    assert restored.messages[-2].source == "runtime"
+    assert "EXACT-REVIEW-METHOD" in restored.messages[-2].content
     log.close()
 
 
@@ -1448,7 +1463,8 @@ async def test_new_skill_reference_log_is_readable_by_pr1_projection(tmp_path):
     loader = _make_reference_loader(tmp_path)
     root = tmp_path / "sessions"
     log = SessionLog.create(root, session_id="new-skill-old-reader", cwd=tmp_path)
-    agent = Agent(llm_client=_ReferenceCapturingLLM(), system_prompt="system",
+    # The PR1 reader predates the stable tools/contract event.
+    agent = Agent(llm_client=_ReferenceCapturingLLM(), system_prompt="system", tool_interface_version=1,
                   tools=[GetSkillTool(loader)], workspace_dir=str(tmp_path), session_log=log)
     agent.skill_runtime.select(["review"])
     agent.add_user_message("Review this input")

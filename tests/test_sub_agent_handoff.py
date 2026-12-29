@@ -27,11 +27,11 @@ def invoke(call_id, name, **arguments):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "ending, structured, stable_tools",
-    [("wrapup", True, False), ("timeout", True, True), ("cancel", True, False), ("timeout", False, False)],
+    "ending, stable_tools",
+    [("wrapup", False), ("timeout", True), ("cancel", False), ("timeout", False)],
 )
-async def test_child_deadline_preserves_committed_work_and_only_resumes_pending_items(
-    tmp_path, monkeypatch, ending, structured, stable_tools,
+async def test_child_deadline_preserves_committed_work_without_replay(
+    tmp_path, monkeypatch, ending, stable_tools,
 ):
     now = 0.0
     stopped = False
@@ -39,12 +39,7 @@ async def test_child_deadline_preserves_committed_work_and_only_resumes_pending_
     sibling_finished = asyncio.Event()
     unblock = asyncio.Event()
     wrapping_up = asyncio.Event()
-    resumed_items = []
     child_attempt_closed = False
-    initial_items = [
-        {"id": "first", "task": "Produce the first file."},
-        {"id": "second", "task": "Produce the second file."},
-    ]
     monkeypatch.setattr(scheduler, "perf_counter", lambda: now)
     invoke_tool = scheduler.ToolEngine._invoke_with_optional_events
 
@@ -63,31 +58,11 @@ async def test_child_deadline_preserves_committed_work_and_only_resumes_pending_
             task = next(msg.content for msg in messages if msg.role == "user")
             if "Independent sibling" in task:
                 yield StreamEvent(type="text", delta="Sibling finished.")
-            elif "Previously checkpointed results" in task:
-                if not any(msg.tool_call_id == "resume-write" for msg in messages):
-                    section = task.split("## Assigned work items", 1)[1]
-                    items, _ = json.JSONDecoder().raw_decode(section[section.index("["):])
-                    resumed_items.extend(items)
-                    yield StreamEvent(type="finish", finish_reason="tool_use", tool_calls=[
-                        invoke(
-                            "resume-write", "write_file", path="output/second.txt", content="second completed",
-                        ),
-                    ])
-                    return
-                yield StreamEvent(type="text", delta="Completed only the second item.")
             else:
                 done = {msg.tool_call_id for msg in messages if msg.role == "tool"}
                 if "write-first" not in done:
                     yield StreamEvent(type="finish", finish_reason="tool_use", tool_calls=[
                         invoke("write-first", "write_file", path="output/first.txt", content="first retained"),
-                    ])
-                    return
-                if structured and "save-first" not in done:
-                    yield StreamEvent(type="finish", finish_reason="tool_use", tool_calls=[
-                        invoke(
-                            "save-first", "sub_agent_checkpoint", item_id="first",
-                            summary="First result is in output/first.txt.",
-                        ),
                     ])
                     return
                 blocked.set()
@@ -108,12 +83,8 @@ async def test_child_deadline_preserves_committed_work_and_only_resumes_pending_
             self.calls += 1
             if self.calls == 1:
                 yield StreamEvent(type="finish", finish_reason="tool_use", tool_calls=[
-                    invoke(
-                        "slow", "sub_agent", task="Produce two files.",
-                        required_tools=["write_file"], write_scope=["output"],
-                        **({"work_items": initial_items} if structured else {}),
-                    ),
-                    invoke("sibling", "sub_agent", task="Independent sibling", required_tools=[]),
+                    invoke("slow", "sub_agent", task="Produce two files in output/."),
+                    invoke("sibling", "sub_agent", task="Independent sibling"),
                 ])
                 return
             if self.calls == 2:
@@ -121,20 +92,6 @@ async def test_child_deadline_preserves_committed_work_and_only_resumes_pending_
                 result = next(msg.content for msg in messages if msg.tool_call_id == "slow")
                 payload = json.loads(result.removeprefix("Error: "))
                 assert any(file["path"] == "output/first.txt" for file in payload["artifacts"])
-                if structured:
-                    assert payload["remaining_item_ids"] == ["second"]
-                    assert [item["id"] for item in payload["completed_items"]] == ["first"]
-                    reference = payload["resume_from"]
-                    yield StreamEvent(type="finish", finish_reason="tool_use", tool_calls=[
-                        invoke(
-                            "widen-scope", "sub_agent", task="Continue pending items",
-                            resume_from=reference, write_scope=["other"],
-                        ),
-                        invoke("continue", "sub_agent", task="Continue pending items", resume_from=reference),
-                        invoke("duplicate", "sub_agent", task="Continue pending items", resume_from=reference),
-                    ])
-                    return
-                assert payload["remaining_item_ids"] == []
                 assert "resume_from" not in payload
             yield StreamEvent(type="text", delta="The work has been assembled.")
             yield StreamEvent(type="finish", finish_reason="stop")
@@ -198,17 +155,7 @@ async def test_child_deadline_preserves_committed_work_and_only_resumes_pending_
     if ending == "cancel":
         assert llm.calls == 1
         assert "cancelled" in results["slow"].error
-        assert not resumed_items
         assert not second_file.exists()
         return
     assert results["slow"].raw_output["code"] == f"SUB_AGENT_{ending.upper()}"
-    if not structured:
-        assert not resumed_items
-        assert not second_file.exists()
-        return
-    assert results["continue"].success
-    assert results["widen-scope"].raw_output["code"] == "INVALID_DELEGATION_SPEC"
-    assert results["duplicate"].raw_output["code"] == "SUB_AGENT_HANDOFF_UNAVAILABLE"
-    assert resumed_items == [initial_items[1]]
-    assert second_file.read_text() == "second completed"
-    assert (tmp_path / "output" / "first.txt").read_text() == "first retained"
+    assert not second_file.exists()

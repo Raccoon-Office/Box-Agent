@@ -71,8 +71,8 @@ def memory_http(monkeypatch):
             data = {"source_id": "source-1"}
         return httpx.Response(200, json={"ok": True, "data": data})
 
-    client = httpx.AsyncClient
-    monkeypatch.setattr(httpx, "AsyncClient", lambda **kwargs: client(transport=httpx.MockTransport(respond), **kwargs))
+    transport = httpx.MockTransport(respond)
+    monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", transport.handle_async_request)
     return server
 
 
@@ -1564,8 +1564,8 @@ async def test_memory_request_total_timeout_is_bounded_and_logged(tmp_path, monk
     async def respond(request):
         await asyncio.Event().wait()
 
-    client = httpx.AsyncClient
-    monkeypatch.setattr(httpx, "AsyncClient", lambda **kwargs: client(transport=httpx.MockTransport(respond), **kwargs))
+    transport = httpx.MockTransport(respond)
+    monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", transport.handle_async_request)
     settings = backend_settings(tmp_path)
     settings.memory_external.timeout_seconds = 0.01
     settings.memory_external.max_retries = 0

@@ -48,6 +48,7 @@ BUILTIN_SKILL_NAMES: frozenset[str] = frozenset(
         "recommend-connectors",
         "memory-guide",
         "code-engineering",
+        "visual-design",
         "pdf",
         "pptx",
         "ppt-fast",
@@ -65,7 +66,6 @@ BUILTIN_SKILL_NAMES: frozenset[str] = frozenset(
         "research-synthesis",
         "roadmap",
         "scheduled-task",
-        "xlsx",
     }
 )
 

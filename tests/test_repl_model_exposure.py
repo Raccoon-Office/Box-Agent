@@ -77,7 +77,7 @@ async def test_repl_preserves_browser_tools_and_hides_retired_cua_tools(tmp_path
     prepared = engine.prepare_tools()
     blocked = {gui[2].name, gui[3].name, "ensure_cua_ready"}
     assert not blocked & {d.name for d in prepared.definitions}
-    for query in [dict(tool_names=list(blocked) + ["old_browser_click"]), dict(query="click GUI"),
+    for query in [dict(tool_names=list(blocked) + ["old_browser_click"]), dict(queries=["click GUI"]),
                   dict(server_name="playwright"), dict(server_name="browser-gateway"),
                   dict(server_name="computer-use"), dict(server_name="desktop-custom")]:
         result = json.loads((await search.execute(**query)).content)

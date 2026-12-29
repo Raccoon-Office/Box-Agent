@@ -89,7 +89,7 @@ async def test_cancelled_kernel_call_keeps_execution_thread_until_it_exits(tmp_p
             assert release.wait(5)
             if worker_error:
                 raise ValueError("execution failed after the thread physically settled")
-            return "completed", [], None
+            return jupyter_tool.KernelResult(jupyter_tool.ExecutionStatus.COMPLETED, "completed", [])
         finally:
             finished.set()
 

@@ -13,13 +13,11 @@ import pytest
 
 from box_agent.desktop_memory import transport as module
 from box_agent.desktop_memory.transport import MemoryHostTransport, MemoryProxyError
+from tests.private_files import private_bootstrap
 
 
 @pytest.fixture
 def bootstrap(tmp_path):
-    private = tmp_path / "private"
-    private.mkdir(mode=0o700)
-    path = private / "bootstrap.json"
     data = {"protocol": 2, "base_url": "http://127.0.0.1:49123/memory/v2",
             "token": secrets.token_urlsafe(32), "control_token": secrets.token_urlsafe(32),
             "identity_epoch": str(uuid.uuid4()), "profile_id": str(uuid.uuid4())}
@@ -29,7 +27,7 @@ def bootstrap(tmp_path):
         path.write_text(json.dumps(data), encoding="utf-8")
         path.chmod(0o600)
 
-    write()
+    path = private_bootstrap(tmp_path, data)
     return path, data, write
 
 
@@ -41,7 +39,7 @@ def install_http(monkeypatch, handler):
         options.append(kwargs)
         return client(transport=httpx.MockTransport(handler), **kwargs)
 
-    monkeypatch.setattr(httpx, "AsyncClient", create)
+    monkeypatch.setattr(module, "async_http_client", create)
     return options
 
 
@@ -50,8 +48,8 @@ def envelope(data, **updates):
 
 
 async def test_no_bootstrap_io_or_network_at_construction_and_missing_file_is_retryable(bootstrap, monkeypatch):
-    path, data, write = bootstrap
-    path.unlink()
+    path, data, _ = bootstrap
+    saved = path.rename(path.with_suffix(".pending"))
     calls = []
     install_http(monkeypatch, lambda request: calls.append(request) or httpx.Response(200, json=envelope(data)))
     transport = MemoryHostTransport(path, data["identity_epoch"])
@@ -59,7 +57,7 @@ async def test_no_bootstrap_io_or_network_at_construction_and_missing_file_is_re
     with pytest.raises(MemoryProxyError, match="MEMORY_BOOTSTRAP_UNAVAILABLE"):
         await transport.request("context", {})
     assert calls == []
-    write()
+    saved.rename(path)
     assert await transport.request("context", {}) == {"items": []}
     assert len(calls) == 1
 
@@ -194,8 +192,11 @@ async def test_dispatched_write_timeout_has_unknown_outcome_and_no_retry(bootstr
     path, data, _ = bootstrap
     calls = []
     install_http(monkeypatch, lambda request: calls.append(request) or httpx.Response(200, stream=_DelayedBody()))
+    transport = MemoryHostTransport(path, data["identity_epoch"])
+    # This case times out after dispatch. Native file permission checks have a separate deadline test.
+    await transport._credentials()
     with pytest.raises(MemoryProxyError) as failure:
-        await MemoryHostTransport(path, data["identity_epoch"]).request("qa", {"user": "private"}, timeout=0.03)
+        await transport.request("qa", {"user": "private"}, timeout=0.03)
     assert failure.value.outcome == "unknown"
     assert failure.value.code == "MEMORY_PROXY_UNAVAILABLE"
     assert len(calls) == 1

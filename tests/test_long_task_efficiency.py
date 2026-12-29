@@ -53,12 +53,11 @@ def test_summary_reserves_headroom():
     assert "4096" not in _summary_request(1024)
 
 
-def test_recovery_reports_only_missing_method_and_exact_range(tmp_path):
-    runtime, _, _, gate = compacted(tmp_path)
-    issue = gate._issue()
-    record = next(item for item in runtime.read_facts if item.name == "analysis")
-    assert "analysis: offset=0, limit=" in issue.message
-    assert record.revision in issue.message and "slides:" not in issue.message
+def test_missing_method_keeps_a_locator_and_visible_method_is_reused(tmp_path):
+    _, references, history = compacted(tmp_path)
+    assert "### Skill: analysis" in str(history) and "Use get_skill" in str(history)
+    assert references.read("slides").raw_output["skill_reference"]["reused"]
+    assert "ANALYSIS_BODY" in references.read("analysis").content
 
 
 def test_argument_feedback_omits_actual_content():
@@ -139,7 +138,7 @@ def test_checks_require_both_plugin_and_returned_offer(tmp_path):
     assert deliver(tmp_path, "bash", body, step=2).model_content == body
 
 
-async def test_opted_read_batch_overlaps_and_preserves_order_and_denial(tmp_path, monkeypatch):
+async def test_read_batch_overlaps_with_or_without_plugin_and_preserves_order_and_denial(tmp_path, monkeypatch):
     import asyncio
     from box_agent.runtime import run_agent_loop
     from box_agent.schema import FunctionCall, StreamEvent, ToolCall
@@ -161,8 +160,7 @@ async def test_opted_read_batch_overlaps_and_preserves_order_and_denial(tmp_path
             if active == 2:
                 gate.set()
             try:
-                if enabled:
-                    await asyncio.wait_for(gate.wait(), 2)
+                await asyncio.wait_for(gate.wait(), 2)
                 return await original(self, **args)
             finally:
                 active -= 1
@@ -191,5 +189,5 @@ async def test_opted_read_batch_overlaps_and_preserves_order_and_denial(tmp_path
         replies = [r for r in history if r.role == "tool"]
         assert [r.tool_call_id for r in replies] == ["call-0", "call-1"]
         assert "exact contents" in replies[0].content and "private data" not in replies[1].content
-        assert "Error" in replies[1].content and peak == (2 if enabled else 1)
+        assert "Error" in replies[1].content and peak == 2
         assert history[-1].content == "done"

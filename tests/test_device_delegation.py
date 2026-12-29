@@ -951,9 +951,9 @@ async def test_acp_device_collaboration_registers_all_tools_before_discovery(
         assert expected.intersection(engine.prepare_tools().targets) == {"device_list"}
         deferred = expected - {"device_list"}
         search = await agent.tools["tool_search"].invoke({"tool_names": sorted(deferred)})
-        matches = json.loads(search.content)["activated"]
+        matches = json.loads(search.content)["tools"]
         assert {item["name"] for item in matches} == deferred
-        assert all(item["tool_ref"] and item["input_schema"] == agent.tools[item["name"]].parameters
+        assert all("tool_ref" not in item and item["input_schema"] == agent.tools[item["name"]].parameters
                    for item in matches)
     finally:
         await adapter.aclose()
@@ -962,6 +962,7 @@ async def test_acp_device_collaboration_registers_all_tools_before_discovery(
 @pytest.mark.asyncio
 @pytest.mark.parametrize("version, on_demand, granted", [
     (1, True, True), (2, True, True), (2, True, False), (1, False, True), (2, False, True),
+    (3, True, True), (3, True, False), (3, False, True),
 ])
 async def test_device_history_discovery_preserves_execution_grants(tmp_path, version, on_demand, granted):
     import json
@@ -1025,14 +1026,16 @@ async def test_device_history_discovery_preserves_execution_grants(tmp_path, ver
         assert "tool_search" in first_tools
         for name in device_names - {"device_list"}:
             assert name in first_tools["device_list"].description
-            assert not any(name in str(m.content) for m in first_messages if m.name == "tool_descriptions")
+            assert not any(json.loads(m.content).get("name") == name
+                           for m in first_messages if m.name == "tool_descriptions")
         assert [m.name for m in results] == ["tool_search", "session_read"]
-        found = json.loads(results[0].content)["activated"]
+        found = json.loads(results[0].content)["tools" if version == 3 else "activated"]
         assert [row["name"] for row in found] == ["session_read"]
-        if version == 2:
+        if version >= 2:
             assert all(tools.keys() == first_tools.keys() for _, tools in requests)
+            field = "name" if version == 3 else "tool_ref"
             assert any(call.function.name == "call_tool" and
-                       call.function.arguments["tool_ref"] == found[0]["tool_ref"]
+                       call.function.arguments[field] == found[0][field]
                        for m in history for call in m.tool_calls or ())
         else:
             assert device_names.intersection(requests[-1][1]) == {"device_list", "session_read"}

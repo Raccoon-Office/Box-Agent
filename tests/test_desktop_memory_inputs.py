@@ -89,10 +89,10 @@ async def test_acp_finishes_after_reading_core_memory_and_writing_a_todo(tmp_pat
                 call = FunctionCall(name="tool_search", arguments={"tool_names": ["memory_read", "todo_write"]})
             elif self.calls == 2:
                 search = next(m for m in messages if m.role == "tool" and m.tool_call_id == "step-1")
-                hit, = json.loads(search.content)["activated"]
+                hit, = json.loads(search.content)["tools"]
                 assert hit["name"] == "memory_read"
                 call = FunctionCall(name="call_tool", arguments={
-                    "tool_ref": hit["tool_ref"], "arguments_json": json.dumps({"path": "memory.md"}),
+                    "name": hit["name"], "arguments": {"path": "memory.md"},
                 })
             elif self.calls == 3:
                 call = FunctionCall(name="todo_write", arguments={
@@ -146,9 +146,9 @@ async def test_acp_search_appends_a_tool_result_and_preserves_system_prefix(tmp_
                     release.set()
                 call = FunctionCall(name="tool_search", arguments={"tool_names": ["memory_search"]})
             elif self.calls == 2:
-                hit, = json.loads(messages[-1].content)["activated"]
+                hit, = json.loads(messages[-1].content)["tools"]
                 call = FunctionCall(name="call_tool", arguments={
-                    "tool_ref": hit["tool_ref"], "arguments_json": json.dumps({"query": "previous decision"})})
+                    "name": hit["name"], "arguments": {"query": "previous decision"}})
             else:
                 assert messages[0].content == self.prefix and "ref-1" not in self.prefix
                 assert messages[-1].role == "tool" and messages[-1].tool_call_id == "step-2"

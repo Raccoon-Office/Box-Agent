@@ -131,7 +131,7 @@ def test_fast_name_keeps_the_original_tool_exposure_and_trusted_resource_path(lo
     fast = loader.get_skill("ppt-fast")
     assert fast.skill_path.parent.name == "pptx"  # Preserve exporter safety/path bindings.
     assert (fast.skill_path.parent / "scripts" / "html_to_editable_pptx.js").is_file()
-    assert SKILL_TOOL_HINTS["ppt-fast"] == {"append_file", "query_jsonl", "report_execution_result"}
+    assert SKILL_TOOL_HINTS["ppt-fast"] == {"append_file", "query_jsonl"}
 
 
 def test_design_pptx_and_html_have_distinct_destinations(loader):

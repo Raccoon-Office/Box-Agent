@@ -1,12 +1,15 @@
 # 检查与修正
 
-先看 review.json。帧号除以 fps 得到秒数。mode 为 preflight 时尚未编码。findings 列出状态异常区间，sampleFrames 和 frame-*.jpg 标明实绘复现的起点。stateFramesChecked 只统计状态检查。未能独立复现时，仍按正式渲染结果判断。
+用 make 时先核对命令输出的 subjectMotion 和全部成片拼图。possible freeze 是画面帧差小的片段。frame 到 through 是帧范围，poseChanges 是这段内主体位置或角度变化的帧数。结合起落、停稳和慢动作要求看图，位姿变化不保证画面可见，停顿符合要求就无需重做。
+
+需要查细节时看 review.json。帧号除以 fps 得到秒数。mode 为 preflight 时尚未编码。findings 列出状态异常区间，sampleFrames 和 frame-*.jpg 标明实绘复现的起点。stateFramesChecked 只统计状态检查。未能独立复现时，仍按正式渲染结果判断。
 
 预览和成片看全部 review-*.jpg。完整渲染还会保留异常区间首尾帧。漏掉短暂事件时，在 film.json 的 review 补上对应时刻及相邻帧。一次修正相关问题，保留上一版供对比。
 
 | 观察 | 优先检查与修复 |
 | --- | --- |
-| repair、out-of-frame、hidden | 核对意外切镜、相机方向、裁剪面、父组可见性。扩大留白或修改跟拍目标。主体按设计进出画时，仅在必须可见的时间段启用监测。 |
+| joint gap | 看 sample 中第 frame 帧的实际距离 gap 和两个连接点的世界坐标 worldA、worldB。先确认两点标记的是同一个关节，再核对父级变换、长度和旋转支点。不要放宽容差来消除报错。 |
+| repair、out-of-frame、hidden | sample 的 projection 为 non-finite 时，先检查点是否位于相机所在的平面或坐标无效。screen 是从左上角算起的水平和垂直位置占比，应在 margin 到 1−margin 之间，depth 应在 −1 到 1 之间。出画时用 world 和 cameraWorld 对照该帧监测点与相机的世界坐标。跟拍时先核对镜头是否仍朝着主体之前的位置，再调整目标或距离。核对意外切镜、裁剪面、父组可见性。主体按设计进出画时，仅在必须可见的时间段启用监测。 |
 | occluded | 比较射线命中的物体和主体距离。调整支架、焦点、相机侧移或主体线路。中心射线只能识别指定实体挡住一个点的情况，局部遮挡和透明物体要看图。 |
 | overlap 或自定义错误 | 读 check(t) 使用的物理量。检查单位、缩放、原点和局部坐标，修正速度、距离或骨骼轨迹。避免仅在整数帧不相交但子帧穿过。 |
 | flat frame | 看图确认是否有意淡入淡出。意外全黑时检查灯光、环境反射、材质、模型加载和相机。意外全白时检查曝光与辉光。 |

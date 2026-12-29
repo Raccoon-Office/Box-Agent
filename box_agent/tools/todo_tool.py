@@ -12,10 +12,12 @@ Design:
 from __future__ import annotations
 
 import json
+import re
 from datetime import datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable
 
+from ..context_resources import ResourceDescriptor
 from ..session_log import run_session_write
 from .base import Tool, ToolResult
 
@@ -26,6 +28,7 @@ if TYPE_CHECKING:
 _VALID_STATUSES = ("pending", "in_progress", "completed", "blocked", "cancelled")
 _VALID_PRIORITIES = ("high", "medium", "low")
 _MAX_TODO_MODEL_CONTEXT_CHARS = 12_000
+_MAX_TRACKED_OUTPUTS = 32
 
 
 def _todo_snapshot(items: list[dict]) -> dict[str, Any]:
@@ -44,12 +47,20 @@ def _todo_snapshot(items: list[dict]) -> dict[str, Any]:
 # ── Shared store ────────────────────────────────────────────
 
 
+def _todo_key(value: str, aliases: dict[str, str]) -> str:
+    value = value.strip()
+    if value.startswith("#") and value[1:].isdigit():
+        return value[1:]
+    return aliases.get(value, value)
+
+
 def _validate_todo_records(items: Any) -> None:
     """Validate todo record shapes without enforcing workflow state."""
     if not isinstance(items, list):
         raise ValueError("Todo data must be a list.")
 
     seen_ids: set[str] = set()
+    aliases: set[str] = set()
     for index, item in enumerate(items, start=1):
         if not isinstance(item, dict):
             raise ValueError(f"Todo #{index} must be an object.")
@@ -65,6 +76,13 @@ def _validate_todo_records(items: Any) -> None:
         if todo_id in seen_ids:
             raise ValueError(f"Duplicate todo id: {todo_id}.")
         seen_ids.add(todo_id)
+        if "alias" in item:
+            alias = item["alias"]
+            if not isinstance(alias, str) or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_-]{0,63}", alias):
+                raise ValueError(f"Todo #{todo_id} requires a short symbolic alias.")
+            if alias in aliases:
+                raise ValueError(f"Duplicate todo alias: {alias}.")
+            aliases.add(alias)
 
         task = item.get("task")
         if not isinstance(task, str) or not task.strip():
@@ -88,11 +106,10 @@ def _restored_items(items: list[dict]) -> dict[str, dict]:
     """Read historical snapshots without choosing a task or rewriting history."""
     _validate_todo_records(items)
     restored = {item["id"]: dict(item) for item in items}
-    # Older snapshots could have multiple active rows. Retain their original
-    # order and the first active row, leaving any additional ones pending.
-    active = [row for row in restored.values() if row["status"] == "in_progress"]
-    for row in active[1:]:
-        row["status"] = "pending"
+    # Preserve known labels from older logs as metadata only.
+    for row in restored.values():
+        if row.get("source") not in ("user", "required", "optional"):
+            row.pop("source", None)
     return restored
 
 
@@ -103,6 +120,7 @@ def _context_item(item: dict) -> dict[str, Any]:
         task = task[:497] + "..."
     return {
         "id": item.get("id"),
+        **({"alias": item["alias"]} if "alias" in item else {}),
         "task": task,
         "status": item.get("status"),
         "priority": item.get("priority", "medium"),
@@ -133,12 +151,12 @@ def _todo_snapshot_preview(snapshot: dict[str, Any]) -> dict[str, Any]:
     return preview
 
 
-class _MultipleInProgress(ValueError):
-    """The proposed batch would leave more than one active task."""
+class _TodoCreateFormatError(ValueError):
+    """The caller can correct the create request without looking up existing IDs."""
 
 
 class TodoStore:
-    """Store the model's task states, with at most one active task."""
+    """Store the model's task states."""
 
     def __init__(self, persist_path: Path | None = None):
         self._items: dict[str, dict] = {}
@@ -167,12 +185,6 @@ class TodoStore:
 
     def _commit(self, items: list[dict]) -> None:
         _validate_todo_records(items)
-        active = [f"#{row['id']}" for row in items if row["status"] == "in_progress"]
-        if len(active) > 1:
-            raise _MultipleInProgress(
-                f"Tasks {active[0]} and {active[1]} would both be in_progress."
-                if len(active) == 2 else f"Tasks {', '.join(active)} would be in_progress."
-            )
         # Publish the validated snapshot only after the persistence callback returns.
         self._save(items)
         if self._change_sink is not None:
@@ -194,27 +206,41 @@ class TodoStore:
 
     # -- public API --------------------------------------------------------
 
+    def _aliases(self) -> dict[str, str]:
+        return {row["alias"]: key for key, row in self._items.items() if "alias" in row}
+
     def apply_batch(self, action: str, todos: list[dict]) -> list[dict]:
         """Merge a model-directed batch on copies, then check the entire final state."""
         if action not in ("create", "update") or not isinstance(todos, list) or not todos:
             raise ValueError("Supply create or update and a non-empty todos array.")
         candidate = {key: dict(row) for key, row in self._items.items()}
         next_id = max(map(int, candidate), default=0) + 1
+        aliases = self._aliases()
         touched: set[str] = set()
         now = datetime.now().isoformat()
         for patch in todos:
             if not isinstance(patch, dict) or not all(isinstance(v, str) for v in patch.values()):
                 raise ValueError("Each todo must be an object with string fields.")
             if action == "create":
-                if "id" in patch or "task" not in patch or "status" not in patch:
-                    raise ValueError("Create requires task and status. Omit id.")
+                if "task" not in patch or "status" not in patch:
+                    raise _TodoCreateFormatError("Create requires task and status. Omit id.")
                 key = str(next_id)
                 next_id += 1
                 row = candidate[key] = {"id": key, "created_at": now}
+                # Keep canonical numeric IDs stable for hosts and session recovery.
+                # A supplied number must agree with the allocated ID.
+                if "id" in patch and patch["id"].strip() != key:
+                    alias = patch["id"].strip()
+                    if not alias or alias.startswith("#") or alias.isdigit():
+                        raise _TodoCreateFormatError("Omit id on create. Numeric IDs are assigned automatically.")
+                    row["alias"] = alias
             else:
-                key = patch.get("id", "").strip()
+                key = _todo_key(patch.get("id", ""), aliases)
                 if key not in candidate:
-                    raise ValueError("Update requires an existing id. Use todo_read for IDs.")
+                    raise ValueError(
+                        'Each update needs its own existing id. Copy the id from todo_read, '
+                        'e.g. {"id":"1","status":"completed"}.'
+                    )
                 if key in touched:
                     raise ValueError(f"Duplicate todo id: {key}.")
                 if not ({"task", "status", "reason"} & patch.keys()):
@@ -223,7 +249,7 @@ class TodoStore:
                 if row["status"] in ("completed", "cancelled") and any(
                     row.get(field) != patch[field].strip() for field in patch if field != "id"
                 ):
-                    raise ValueError(f"Todo #{key} is closed. Add a follow-up task if needed.")
+                    raise ValueError(f"Todo #{key} is closed. Add a follow-up only for an unmet request or defect.")
             touched.add(key)
             if "task" in patch:
                 row["task"] = patch["task"].strip()
@@ -250,7 +276,7 @@ class TodoStore:
         return self.list()
 
     def get(self, todo_id: str) -> dict | None:
-        item = self._items.get(todo_id)
+        item = self._items.get(_todo_key(todo_id, self._aliases()))
         return dict(item) if item is not None else None
 
     def list(self, status: str | None = None) -> list[dict]:
@@ -264,6 +290,7 @@ class TodoStore:
 
 class TodoWriteTool(Tool):
     """Append tasks or update existing tasks by ID in one validated batch."""
+
 
     def __init__(self, store: TodoStore):
         self._store = store
@@ -293,7 +320,7 @@ class TodoWriteTool(Tool):
             "Create and update a user-visible task list for multi-step work.\n\n"
             "Use 'create' to append tasks and 'update' to modify existing tasks by ID. "
             "Mark a task in_progress before starting it and completed once verified. "
-            "Keep at most one task in_progress. You can complete the current task and start the next in one update. "
+            "Tasks running concurrently can all be in_progress. Update related tasks together. "
             "Provide a reason for blocked or cancelled tasks. "
             "Only call this tool when the list changes."
         )
@@ -324,27 +351,39 @@ class TodoWriteTool(Tool):
             },
         }
 
+    def normalize_arguments(self, arguments: dict[str, Any]) -> dict[str, Any]:
+        # Accept previous planning metadata without letting it set requirements.
+        normalized = dict(arguments)
+        normalized.pop("criteria", None)
+        if isinstance(items := normalized.get("todos"), list):
+            normalized["todos"] = [
+                {k: v for k, v in item.items() if k != "source"} if isinstance(item, dict) else item
+                for item in items
+            ]
+        return normalized
+
     async def execute(self, action: str, todos: list[dict]) -> ToolResult:
         try:
             items = await run_session_write(self._session_log, self._store.apply_batch, action, todos)
-        except _MultipleInProgress as exc:
-            retry = "Update them together." if action == "update" else "Retry create with the other tasks pending."
-            message = f"{exc} Keep at most one. No changes applied. {retry}"
-            return ToolResult(success=False, error=f"MULTIPLE_IN_PROGRESS: {message}", model_context=message)
+        except _TodoCreateFormatError as exc:
+            return ToolResult(
+                success=False,
+                error=(
+                    f"{exc} No changes applied. Retry with your own tasks in this format: "
+                    '{"action":"create","todos":[{"task":"Check inputs","status":"pending"}]}'
+                ),
+            )
         except ValueError as exc:
             return ToolResult(success=False, error=f"{exc} No changes applied. Check todo_read.")
         snapshot = {**_todo_snapshot(items), "action": action}
         summary = snapshot["summary"]
-        if summary["in_progress"]:
-            hint = "Verify actual work before completing it and select the next task."
-        elif summary["pending"]:
-            hint = "No task is in_progress. Mark the next task in_progress when you start it."
-        elif summary["blocked"]:
-            hint = "Only blocked work remains. Review alternatives or report what is needed."
-        else:
-            hint = "No open tasks. Check actual deliverables against the user's request."
         preview = _todo_snapshot_preview(snapshot)
-        context = f"Todo {action} succeeded. {summary}\n{hint}\n"
+        context = f"Todo {action} succeeded. {summary}\n"
+        if action == "create" and sum(t["status"].strip() in ("pending", "in_progress") for t in todos) > 1:
+            context += (
+                "When the next action starts another todo, mark it in_progress before that action. "
+                "In the same update, mark only verified work completed. Keep parallel work open.\n"
+            )
         omitted_hint = "Use todo_read for omitted tasks."
         for item in preview["items"]:
             line = json.dumps(item, ensure_ascii=False) + "\n"
@@ -364,8 +403,115 @@ class TodoWriteTool(Tool):
         )
 
 
+class TodoReview:
+    """Advisory checks on this run's todos. Only the model can change their status."""
+
+    def __init__(self, writer: Tool | None):
+        self._store = writer._store if isinstance(writer, TodoWriteTool) else None
+        # Store commits replace the whole mapping. Retain the prior snapshot without
+        # copying every historical row at the start of each conversation turn.
+        self._initial = self._store._items if self._store else {}
+        self._final_sent = False
+        self._checked_plan = self._initial
+        self._written: dict[str, str] = {}
+        self._checked_step: int | None = None
+        self._checked_paths: set[str] = set()
+        self._progress_sent = False
+
+    def observe(self, name: str, result: ToolResult, step: int, *, workspace_dir: Path | None = None) -> None:
+        """Pair a real workspace change with a later inspection of the same bytes."""
+        if self._final_sent or self._store is None or self._store._items is self._initial:
+            return
+        raw = result.raw_output or {}
+        if name == "read_file":
+            page = ResourceDescriptor.from_raw_output(raw)
+            if not page or not page.has_content or page.start_line != 1 or page.end_line != page.total_lines:
+                return
+            path, version = page.resource_id, page.content_version
+        elif name == "validate_table":
+            # A completed scan can still contain invalid rows or be a dry run.
+            if raw.get("valid") is not True or raw.get("dry_run"):
+                return
+            path, version = raw.get("path"), raw.get("source_sha256")
+        elif name == "apply_patch":
+            # Patch receipts use paths relative to the tool's resolved workspace.
+            changes = raw.get("file_changes")
+            if workspace_dir is not None and raw.get("file_changes_version") == 2 and isinstance(changes, list):
+                for change in changes:
+                    match change:
+                        case {"path": str(relative), "after_sha256": str(digest)}:
+                            self._record_write(str(workspace_dir / relative), digest)
+            return
+        else:
+            match raw:
+                case {"type": "artifact", "path": str(path), "file_changes_version": 2,
+                      "file_changes": [{"after_sha256": str(version)}]}:
+                    self._record_write(path, version)
+                case {"type": "intermediate_asset", "path": str(path)}:
+                    self._record_write(path, None)
+            return
+
+        if not isinstance(path, str) or not version or self._written.get(path) != version:
+            return
+        # A handoff may start verification before the read. Check the plan as
+        # of the read, and discard the hint if a later call already updated it.
+        del self._written[path]
+        plan_changed = self._checked_plan is not self._store._items
+        if self._checked_step != step or plan_changed:
+            self._checked_paths.clear()
+            self._checked_step = step
+        if plan_changed:
+            self._checked_plan = self._store._items
+            self._progress_sent = False
+        self._checked_paths.add(path)
+
+    def _record_write(self, path: str, version: str | None) -> None:
+        self._checked_paths.discard(path)
+        self._written.pop(path, None)
+        if version:
+            if len(self._written) >= _MAX_TRACKED_OUTPUTS:
+                self._written.pop(next(iter(self._written)))
+            self._written[path] = version
+
+    def reminder(self, *, progress_step: int | None = None) -> str | None:
+        if self._final_sent or self._store is None or self._store._items is self._initial:
+            return None
+        if progress_step is not None and (
+            self._progress_sent or not self._checked_paths or self._checked_step != progress_step
+            or self._checked_plan is not self._store._items
+        ):
+            return None
+        opened = [
+            row for row in self._store._items.values()
+            if row["status"] in ("pending", "in_progress") and row != self._initial.get(row["id"])
+        ]
+        if not opened:
+            return None
+        if progress_step is not None and (len(opened) < 2 or not any(row["status"] == "pending" for row in opened)):
+            return None
+        listed = ", ".join("#" + row["id"] for row in opened[:12])
+        if len(opened) > 12 or len(listed) > 256:
+            listed = f"{len(opened)} items (use todo_read to check IDs)"
+        if progress_step is not None:
+            self._progress_sent = True
+            return (
+                f"You inspected a file changed this turn. Compare open todos {listed} with the user's "
+                "steps, the results and your next action. Use todo_write before moving on if a task "
+                "has been verified or another is starting. If still on the same task, continue without updating."
+            )
+        self._final_sent = True
+        return (
+            f"Execution result already received. Review open todos from this turn: {listed}. "
+            "The report alone is not proof. Use todo_write by ID only for changes verified against actual results. "
+            "Leave unfinished or uncertain work open and explain limitations. "
+            "Do not repeat delivery or resubmit the same report. Avoid repeating text already shown."
+        )
+
+
 class TodoReadTool(Tool):
     """Read the current todo list."""
+
+    parallel_safe = True
 
     def __init__(self, store: TodoStore):
         self._store = store

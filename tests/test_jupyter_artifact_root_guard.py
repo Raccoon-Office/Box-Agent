@@ -39,7 +39,6 @@ async def test_execute_code_blocks_parent_writes_and_allows_cwd_writes(
         workspace_dir=str(session_root),
         runtime_env={"BOX_AGENT_SANDBOX_PYTHON": sys.executable},
     )
-    assert "durable writes are confined to the session cwd" in tool.description
     session_id = "cwd-guard"
 
     try:
@@ -460,3 +459,21 @@ async def test_persistent_kernel_rechecks_original_between_writes_in_one_cell(tm
         if pending is not None and not pending.done():
             await pending
         await JupyterSandboxTool.shutdown_all()
+
+
+async def test_nested_file_creation_and_modification_survive_late_cell_failure(tmp_path):
+    tool = JupyterSandboxTool(workspace_dir=str(tmp_path), process_owner_id="nested-files")
+    try:
+        first = await tool.execute(
+            "from pathlib import Path\np = Path('reports/summary.csv')\np.parent.mkdir()\n"
+            "p.write_text('first')\nraise ValueError('check failed')", python_path=sys.executable,
+        )
+        assert not first.success and "check failed" in first.error
+        assert "reports/summary.csv" in first.content
+        second = await tool.execute("p.write_text('second version')\nprint('verified')")
+        assert second.success and "reports/summary.csv" in second.content
+        assert (tmp_path / "reports/summary.csv").read_text() == "second version"
+        third = await tool.execute("print('unrelated')")
+        assert third.success and third.content == "unrelated"
+    finally:
+        await tool.shutdown_owned_sessions()

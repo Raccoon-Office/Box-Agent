@@ -80,6 +80,7 @@ from box_agent.tools.browser_runtime_scope import set_browser_session_key
 from box_agent.tools.jupyter_tool import JupyterSandboxTool, SandboxStatusTool
 from box_agent.tools.mcp_loader import cleanup_mcp_connections
 from box_agent.tools.skill_preload import (
+    prepare_skill_invocation,
     resolve_explicit_skill_invocation,
 )
 from box_agent.tools.setup import (
@@ -410,9 +411,6 @@ def _config_summary(config: Config, config_path: Path, show_secrets: bool = Fals
             "max_parallel_tools": config.agent.max_parallel_tools,
             "parallel_tool_timeout_seconds": config.agent.parallel_tool_timeout_seconds,
             "provider_stale_seconds": config.agent.provider_stale_seconds,
-            "sub_agent_batch_synthesis_timeout_seconds": (
-                config.agent.sub_agent_batch_synthesis_timeout_seconds
-            ),
             "goal_autopilot_enabled": config.agent.goal_autopilot_enabled,
             "goal_autopilot_max_turns": config.agent.goal_autopilot_max_turns,
             "goal_autopilot_no_progress_turns": config.agent.goal_autopilot_no_progress_turns,
@@ -432,7 +430,6 @@ def _config_summary(config: Config, config_path: Path, show_secrets: bool = Fals
             "enable_todo": config.tools.enable_todo,
             "enable_sub_agent": config.tools.enable_sub_agent,
             "bash_default_timeout_seconds": config.tools.bash_default_timeout_seconds,
-            "bash_max_timeout_seconds": config.tools.bash_max_timeout_seconds,
             "allow_full_access": config.tools.allow_full_access,
             "enable_skills": config.tools.enable_skills,
             "skills_dir": config.tools.skills_dir,
@@ -475,7 +472,6 @@ def _print_config_summary(summary: dict[str, Any]) -> None:
     print(f"  max_parallel_tools: {agent['max_parallel_tools']}")
     print(f"  parallel_timeout  : {agent['parallel_tool_timeout_seconds']}s")
     print(f"  provider_stale    : {agent['provider_stale_seconds']}s")
-    print(f"  batch_synth_timeout: {agent['sub_agent_batch_synthesis_timeout_seconds']}s")
     print(f"  goal_autopilot    : {agent['goal_autopilot_enabled']} ({agent['goal_autopilot_max_turns']} turns, no-progress {agent['goal_autopilot_no_progress_turns']})")
     print(f"  context_resources : {agent['context_resource_dedup_enabled']}")
     print(f"  enable_memory     : {agent['enable_memory']}")
@@ -490,12 +486,11 @@ def _print_config_summary(summary: dict[str, Any]) -> None:
         f"{tool_limits['general']['max_delegated_tool_calls']} delegated, "
         f"web {tool_limits['web_search']['total_calls']}/"
         f"{tool_limits['web_search']['deep_research_total_calls']} "
-        f"(batch {tool_limits['web_search']['batch_size']}, "
-        f"concurrency {tool_limits['web_search']['concurrency']})"
+        f"(concurrency {tool_limits['web_search']['concurrency']})"
     )
     print(
-        "  sub-agent         : "
-        f"{tool_limits['sub_agent']['general_max_tool_calls']} calls"
+        f"  media concurrency : inspect_images {tool_limits['inspect_images']['concurrency']}, "
+        f"read_video {tool_limits['read_video']['concurrency']}"
     )
 
     tools = summary["tools"]
@@ -503,8 +498,7 @@ def _print_config_summary(summary: dict[str, Any]) -> None:
     print(f"  file_tools        : {tools['enable_file_tools']}")
     print(
         f"  bash              : {tools['enable_bash']} "
-        f"({tools['bash_default_timeout_seconds']}s default / "
-        f"{tools['bash_max_timeout_seconds']}s max)"
+        f"({tools['bash_default_timeout_seconds']}s before background)"
     )
     print(f"  todo              : {tools['enable_todo']}")
     print(f"  sub_agent         : {tools['enable_sub_agent']}")
@@ -1448,6 +1442,8 @@ def cmd_config(
         try:
             data = _load_config_yaml(config_path)
             yaml_parts = _normalize_config_path(key)
+            if yaml_parts == ["tool_limits", "web_search", "batch_size"]:
+                raise ValueError(f"{key} is retired. Web searches have no per-response cap.")
             if ".".join(yaml_parts) in {
                 "max_steps", "goal_autopilot_max_seconds", "agent.goal_autopilot_max_seconds",
                 "tool_limits.general.max_tool_calls", "tool_limits.general.final_summary_after_calls",
@@ -2458,9 +2454,7 @@ async def run_agent(
                 return agent_session.skill_selector.matched_skill_names
 
             async def _select_cli_skills(user_input: str) -> None:
-                if agent_session.skill_loader is not None:
-                    await agent_session.skill_loader.areload()
-                explicit = resolve_explicit_skill_invocation(agent_session.skill_loader, user_input)
+                explicit = await prepare_skill_invocation(agent_session.skill_loader, user_input)
                 agent_session.explicitly_allowed_skill_names.clear()
                 if explicit is not None:
                     agent_session.explicitly_allowed_skill_names.add(explicit.name)

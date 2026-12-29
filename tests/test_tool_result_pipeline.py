@@ -2281,3 +2281,115 @@ def test_single_search_draft_retains_evidence_boundary_during_batch_reduction(tm
     outcome = storage.enforce_fresh_budget(messages, tools={}, session_id="s")
     assert outcome.remaining_chars <= storage.aggregate_budget
     assert json.loads(messages[0].content)["refs"][0]["passage"] == fact
+
+
+async def test_python_next_request_receives_ordered_results_and_actionable_error(tmp_path):
+    from box_agent.tools.jupyter_tool import JupyterSandboxTool
+
+    workspace = tmp_path / "Amy's analysis"
+    tool = JupyterSandboxTool(workspace_dir=str(workspace), process_owner_id="model-python",
+                              runtime_env={"BOX_AGENT_SANDBOX_PYTHON": sys.executable})
+
+    async def run(code):
+        llm = _OneToolCallLLM(tool.name, {"code": code})
+        events = [event async for event in run_agent_loop(
+            llm=llm, tools={tool.name: tool}, messages=[Message(role="user", content="Compute")],
+            tool_result_storage=ToolResultStorage(tmp_path), max_steps=2, workspace_dir=str(workspace),
+        )]
+        event = next(event for event in events if isinstance(event, ToolCallResult))
+        reply, = llm.tool_replies
+        return event, reply
+
+    try:
+        event, text = await run("from IPython.display import display\nvalue = 41\nprint('before')\ndisplay('middle')\nvalue + 1")
+        assert event.success and text == "before\n'middle'\n42"
+        event, text = await run("print(value)\nraise ValueError('bad row')")
+        assert not event.success and text.startswith("41\n")
+        assert "ValueError: bad row" in text and "line 2" in text.lower()
+        assert "ipykernel" not in text
+        event, text = await run("value + 2")
+        assert event.success and text == "43"
+        event, text = await run("value = 7")
+        assert event.success and text == "(No output)"
+    finally:
+        await tool.shutdown_owned_sessions()
+
+
+async def test_python_previews_recoverable_logs_once_and_keeps_failure_reason(tmp_path):
+    from box_agent.tools.jupyter_tool import JupyterSandboxTool
+    from box_agent.tools.file.read_tool import ReadTool
+
+    tool = JupyterSandboxTool(workspace_dir=str(tmp_path), process_owner_id="python-log",
+                              runtime_env={"BOX_AGENT_SANDBOX_PYTHON": sys.executable})
+    try:
+        for n, fail in [(4000, False), (26000, False), (200000, True)]:
+            payload = "HEAD" + "x" * (n - 8) + "TAIL"
+            code = f"print('HEAD' + 'x' * {n - 8} + 'TAIL')" + ("\nraise KeyError('last error')" if fail else "")
+            llm = _OneToolCallLLM(tool.name, {"code": code})
+            events = [event async for event in run_agent_loop(
+                llm=llm, tools={tool.name: tool}, messages=[Message(role="user", content="Compute")],
+                tool_result_storage=ToolResultStorage(tmp_path), max_steps=2, workspace_dir=str(tmp_path),
+            )]
+            event = next(event for event in events if isinstance(event, ToolCallResult))
+            text, = llm.tool_replies
+            assert event.success == (not fail)
+            if n == 4000:
+                assert text == payload
+                continue
+            assert "HEAD" in text and "TAIL" in text and len(text) < 4000
+            assert text.count("Full output saved to:") == 1
+            path = Path(text.split("Full output saved to: ", 1)[1].splitlines()[0])
+            expected = payload
+            if fail:
+                assert "Traceback (most recent call last)" in event.error
+                diagnostic = "Error: KeyError: 'last error'\nLine 2: raise KeyError('last error')"
+                assert diagnostic in text and "Traceback (most recent call last)" not in text
+                expected += "\n\n" + diagnostic
+            assert path.parent.name == "tool-results" and path.name == f"{event.tool_call_id}.txt"
+            assert path.read_text().rstrip() == expected
+            page = await ReadTool(str(tmp_path)).execute(str(path), byte_offset=0)
+            assert page.success and "HEAD" in page.content
+            if fail:
+                assert text.count("KeyError: 'last error'") == 1
+    finally:
+        await tool.shutdown_owned_sessions()
+
+
+@pytest.mark.parametrize("failure", ["before", "after", "detect"])
+async def test_workspace_discovery_cannot_hide_execution_or_block_event_loop(tmp_path, monkeypatch, failure):
+    import threading
+    from box_agent.tools.engine import engine
+
+    class Code(_EchoTool):
+        name = "execute_code"
+
+    threads = []
+    observations = []
+
+    def snapshot(workspace):
+        threads.append(threading.get_ident())
+        phase = "before" if not observations else "after"
+        observations.append(phase)
+        if phase == failure:
+            raise PermissionError("unreadable directory")
+        return {}
+
+    def detect(*args):
+        threads.append(threading.get_ident())
+        if failure == "detect":
+            raise OSError("file disappeared")
+        return []
+
+    monkeypatch.setattr(engine, "_snapshot_workspace_signatures", snapshot)
+    monkeypatch.setattr(engine, "_detect_tool_artifacts", detect)
+    tool = Code(parallel_safe=False)
+    llm = _OneToolCallLLM(tool.name)
+    events = [event async for event in run_agent_loop(
+        llm=llm, tools={tool.name: tool}, messages=[Message(role="user", content="Compute")],
+        tool_result_storage=ToolResultStorage(tmp_path), max_steps=2, workspace_dir=str(tmp_path),
+        artifact_detection_enabled=True,
+    )]
+    assert any(isinstance(event, ToolCallResult) and event.success for event in events)
+    assert llm.tool_replies == ["echoed"]
+    assert observations == ["before", "after"]
+    assert threading.get_ident() not in threads

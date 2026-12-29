@@ -33,6 +33,7 @@ class InjectionKind(Enum):
     REQUEST_RECOVERY = "request_recovery"
     TEXT_CONTINUATION = "text_continuation"
     TASK_CONTINUATION = "task_continuation"
+    BACKGROUND_JOB = "background_job"
 
 
 def _self_contained(content: str) -> str:
@@ -43,6 +44,7 @@ def _self_contained(content: str) -> str:
 _PROMPT_FORMATTERS = {
     InjectionKind.USER_SUPPLEMENT: format_injected_message,
     InjectionKind.RUNTIME_STATE: format_runtime_context_update,
+    InjectionKind.BACKGROUND_JOB: _self_contained,
     InjectionKind.REQUEST_INSTRUCTION: format_runtime_context_update,
     InjectionKind.PLAN: format_runtime_context_update,
     InjectionKind.BUDGET: format_runtime_context_update,
@@ -75,22 +77,30 @@ class MessageInjection:
             raise ValueError("injection source does not match its type")
         object.__setattr__(self, "source", expected)
 
-    def model_content(self) -> str:
+    @property
+    def receipt_visible(self) -> bool:
+        return self.kind is InjectionKind.USER_SUPPLEMENT if self.user_visible is None else self.user_visible
+
+    def model_content(self, *, after_answer: bool = False) -> str:
         if self.input_facts is not None:
             return self.content
-        return _PROMPT_FORMATTERS[self.kind](
-            project_input_context(self.content, self.input_context or {}),
-        )
+        text = project_input_context(self.content, self.input_context or {})
+        if after_answer and self.kind is InjectionKind.USER_SUPPLEMENT:
+            return text
+        return _PROMPT_FORMATTERS[self.kind](text)
 
-    def apply(self, messages: list[Message]) -> InjectedMessageEvent:
+    def apply(self, messages: list[Message], *, after_answer: bool = False) -> InjectedMessageEvent:
         """Append the model message and return its matching host event."""
-        formatted = self.model_content()
-        from_user = self.kind is InjectionKind.USER_SUPPLEMENT
+        facts = deepcopy(self.input_facts)
+        local_reply = (facts or {}).get("policy", {}).get("local_reply")
+        after_answer = after_answer and self.kind is InjectionKind.USER_SUPPLEMENT and local_reply is None
+        if after_answer and facts is not None:
+            # Keep the ordinary user message on replay, without changing the original input.
+            facts.setdefault("policy", {})["after_answer"] = True
         messages.append(Message(
-            role="user", source=self.source, content=formatted, input_facts=deepcopy(self.input_facts),
-            name=self.message_name,
+            role="user", source=self.source, content=self.model_content(after_answer=after_answer),
+            input_facts=facts, name=self.message_name,
         ))
-        local_reply = (self.input_facts or {}).get("policy", {}).get("local_reply")
         if isinstance(local_reply, str):
             # Preserve the reply in history without closing the pending model/tool round.
             messages.append(Message(role="assistant", content=local_reply, runtime_kind="local_reply"))
@@ -99,8 +109,9 @@ class MessageInjection:
             # 透传已有语义，不改变注入的正文、来源或用户可见性。
             kind=self.kind.value,
             injection_id=self.injection_id,
-            user_visible=from_user if self.user_visible is None else self.user_visible,
+            user_visible=self.receipt_visible,
             local_reply=local_reply if isinstance(local_reply, str) else None,
+            after_answer=after_answer,
         )
 
 
@@ -193,8 +204,11 @@ class InjectionManager(asyncio.Queue[Any]):
         self.run_id = str(uuid4())
         self._statuses: dict[str, InjectionStatus] = {}
         self._inputs: dict[str, str] = {}
+        self._hidden_receipts: set[str] = set()
         self._committing: set[str] = set()
         self._run_finished = False
+        self._item_ready = asyncio.Event()
+        self._user_steer = asyncio.Event()
         self.prepare_input = None
         self.request_injections: Callable[[list[Message]], Iterable[MessageInjection]] | None = None
         self.model_response_receipts: Callable[[list[Message]], dict[str, dict[str, int]]] | None = None
@@ -226,9 +240,30 @@ class InjectionManager(asyncio.Queue[Any]):
             (injection.input_facts or {}).get("policy", {}).get("local_reply"), str,
         )
 
+    @property
+    def item_ready_event(self) -> asyncio.Event:
+        """Non-consuming readiness signal set whenever any item is queued."""
+        return self._item_ready
+
+    @property
+    def user_steer_event(self) -> asyncio.Event:
+        """Non-consuming signal set only when a USER_SUPPLEMENT item is queued."""
+        return self._user_steer
+
+    def _after_removal(self) -> None:
+        if self.empty():
+            self._item_ready.clear()
+        if self._user_steer.is_set() and not any(
+            (parsed := parse_queued_injection(queued)) is not None
+            and parsed.kind is InjectionKind.USER_SUPPLEMENT
+            for queued in self._queue
+        ):
+            self._user_steer.clear()
+
     def terminal_receipts(self):
         return [(identifier, status.value) for identifier, status in self._statuses.items()
-                if status in {InjectionStatus.CANCELLED, InjectionStatus.DISCARDED}]
+                if status in {InjectionStatus.CANCELLED, InjectionStatus.DISCARDED}
+                and identifier not in self._hidden_receipts]
 
     def receipt(self, injection_id: str, fingerprint: str) -> InjectionStatus | None:
         status = self.status(injection_id)
@@ -266,6 +301,11 @@ class InjectionManager(asyncio.Queue[Any]):
         if identifier is not None:
             self._statuses[identifier] = InjectionStatus.PENDING
             self._inputs[identifier] = fingerprint
+            if not injection.receipt_visible:
+                self._hidden_receipts.add(identifier)
+        self._item_ready.set()
+        if injection.kind is InjectionKind.USER_SUPPLEMENT:
+            self._user_steer.set()
         return True
 
     def put_nowait(self, item: Any) -> None:
@@ -276,6 +316,7 @@ class InjectionManager(asyncio.Queue[Any]):
         injection = parse_queued_injection(item)
         if injection is not None and injection.injection_id is not None:
             self._statuses[injection.injection_id] = InjectionStatus.TAKEN
+        self._after_removal()
         return item
 
     def cancel(self, injection_id: str) -> bool:
@@ -302,6 +343,7 @@ class InjectionManager(asyncio.Queue[Any]):
             self.task_done()
         if removed:
             self._statuses[injection_id] = InjectionStatus.CANCELLED
+        self._after_removal()
         return removed
 
     def discard_pending(self) -> list[Any]:
@@ -323,6 +365,7 @@ class InjectionManager(asyncio.Queue[Any]):
             if status is InjectionStatus.PENDING
         }
         self._inputs = {identifier: self._inputs[identifier] for identifier in self._statuses}
+        self._hidden_receipts.intersection_update(self._statuses)
         self.run_id = str(uuid4())
         self._run_finished = False
         return discarded
@@ -351,7 +394,8 @@ class InjectionManager(asyncio.Queue[Any]):
             self._statuses[injection.injection_id] = InjectionStatus.INJECTED
         return injection, event
 
-    async def aapply_next(self, messages, *, commit=None, cancelled=lambda: False, session_log=None):
+    async def aapply_next(self, messages, *, commit=None, cancelled=lambda: False, session_log=None,
+                          after_answer: bool = False):
         injection = parse_queued_injection(self.get_nowait())
         assert injection is not None
         temporary = []
@@ -369,7 +413,7 @@ class InjectionManager(asyncio.Queue[Any]):
             status = InjectionStatus.INJECTED
 
         try:
-            event = injection.apply(temporary)
+            event = injection.apply(temporary, after_answer=after_answer)
             if self.prepare_input is not None:
                 accept_input = await self.prepare_input(temporary[0], injection)
             # Reserve admission on the loop before yielding to the disk writer.

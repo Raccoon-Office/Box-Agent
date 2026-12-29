@@ -387,6 +387,13 @@ class UserSkillLoader:
                     pass
         return self._finish(validation, views, projected)
 
+    def loaded_references(self, names):
+        # Native snapshots alone cannot represent private advice or its withdrawal.
+        settings = self.settings()
+        if names and (settings.learn or settings.use_experience):
+            return None
+        return self.source.loaded_references(names)
+
     def validate_references(self, names):
         started = wall_clock_ns()
         native = self.source.validate_references(names)

@@ -190,10 +190,15 @@ _CONTEXT_TOKEN_PATTERNS = tuple(
         (rf"maximum context length is\s+(?P<limit>{_TOKEN_NUMBER})\s+tokens[.\s]+"
          rf"however,?\s+your messages resulted in\s+(?P<actual>{_TOKEN_NUMBER})\s+tokens", "window"),
         (rf"maximum context length is\s+(?P<limit>{_TOKEN_NUMBER})\s+tokens[.\s]+"
+         rf"however,?\s+your prompt contains\s+(?P<actual>{_TOKEN_NUMBER})\s+input tokens\b", "window"),
+        (rf"maximum context length is\s+(?P<limit>{_TOKEN_NUMBER})\s+tokens[.\s]+"
          rf"however,?\s+you requested\s+{_TOKEN_NUMBER}\s+tokens\s*\((?P<actual>{_TOKEN_NUMBER})\s+in the messages",
          "window"),
         (rf"maximum context length is\s+(?P<limit>{_TOKEN_NUMBER})\s+tokens[.\s]+"
          rf"however,?\s+you requested\s+(?P<actual>{_TOKEN_NUMBER})\s+tokens in the messages", "window"),
+        # Some compatible gateways state only the total window. The more
+        # specific forms above also supply the measured prompt size.
+        (rf"maximum context length is\s+(?P<limit>{_TOKEN_NUMBER})\s+tokens\b", "window"),
         (rf"input prompt token len\s+(?P<actual>{_TOKEN_NUMBER})\s*\+\s*max_new_tokens\s+{_TOKEN_NUMBER}"
          rf"\s*>\s*(?P<limit>{_TOKEN_NUMBER})", "window"),
         (rf"`inputs`\s+tokens\s*\+\s*`max_new_tokens`\s+must be\s*<=\s*(?P<limit>{_TOKEN_NUMBER})"
@@ -207,15 +212,20 @@ _CONTEXT_TOKEN_PATTERNS = tuple(
 )
 
 
-def _context_length_counts(haystack: str) -> tuple[int | None, int, str] | None:
+def _context_length_counts(haystack: str) -> dict[str, int]:
+    """A gateway can report an input-only cap and a total window together."""
+    counts: dict[str, int] = {}
     for pattern, kind in _CONTEXT_TOKEN_PATTERNS:
-        if match := pattern.search(haystack):
+        for match in pattern.finditer(haystack):
             limit = int(match["limit"].replace(",", ""))
-            if limit > 0:
-                raw_actual = match.groupdict().get("actual")
-                actual = int(raw_actual.replace(",", "")) if raw_actual else 0
-                return actual or None, limit, kind
-    return None
+            if limit <= 0:
+                continue
+            key = "inputLimitTokens" if kind == "input" else "contextWindowTokens"
+            counts[key] = min(counts.get(key, limit), limit)
+            raw_actual = match.groupdict().get("actual")
+            if raw_actual and (actual := int(raw_actual.replace(",", ""))):
+                counts.setdefault("actualInputTokens", actual)
+    return counts
 
 
 def _image_count_rejection(exc: BaseException) -> tuple[int | None, int] | None:
@@ -280,7 +290,7 @@ def classify_llm_error(exc: BaseException) -> FriendlyError:
             return FriendlyError(_IMAGE_COUNT_LIMIT_MESSAGE, "image_count_limit")
         if _safe_http_status_code(root) == 413:
             explicit_body_limit = any(token in haystack for token in _REQUEST_BODY_LIMIT_TOKENS)
-            explicit_context_limit = _context_length_counts(haystack) is not None or any(
+            explicit_context_limit = bool(_context_length_counts(haystack)) or any(
                 token in haystack for token in ("context_length_exceeded", "prompt is too long", "prompt too long")
             )
             if explicit_body_limit or not explicit_context_limit:
@@ -304,7 +314,7 @@ def classify_llm_error(exc: BaseException) -> FriendlyError:
             )
         for category, tokens, message in _RULES:
             if any(_matches_error_token(haystack, tok) for tok in tokens) or (
-                category == "context_length" and _context_length_counts(haystack) is not None
+                category == "context_length" and bool(_context_length_counts(haystack))
             ):
                 return FriendlyError(
                     message=message,
@@ -473,12 +483,7 @@ def structured_llm_error(
             details["actualImageCount"] = actual
         details["imageCountLimit"] = limit
     if friendly.category == "context_length":
-        counts = _context_length_counts(_build_haystack(root))
-        if counts is not None:
-            actual, limit, kind = counts
-            if actual is not None:
-                details["actualInputTokens"] = actual
-            details["inputLimitTokens" if kind == "input" else "contextWindowTokens"] = limit
+        details.update(_context_length_counts(_build_haystack(root)))
     return details
 
 

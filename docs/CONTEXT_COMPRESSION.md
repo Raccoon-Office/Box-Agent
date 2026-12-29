@@ -244,7 +244,7 @@ These successful results can skip the immediate size check.
 
 - A successful result that uses its `model_context` carries a budget exemption on the message.
 - `read_file`, `query_jsonl`, and `search_files` declare infinity and rely on line/character pagination, cursor/structured summarization, and result-count/character pagination respectively;
-- `bash` and `bash_output` also declare infinity because they already apply one 50,000-character 40% head + 60% tail truncation inside the tool.
+- `bash`, `job_output`, and `job_kill` also declare infinity because they already apply one 50,000-character 40% head + 60% tail truncation inside the tool.
 
 Successful pages from read-like tools are not externalized by the single-result check because persisting every normal page only to make the model read it again would create a loop. Infinity opts out of that immediate check, but a large parallel batch can still externalize its largest pages to satisfy the aggregate request budget. A tool can also request persistence of complete recoverable text through `ToolResult.persistence_content`.
 
@@ -415,10 +415,12 @@ threshold of 128,000 tokens. A 256,000-token window with a 64,000-token output
 limit gives a threshold of 188,800, and a 1,000,000-token window with a
 100,000-token output limit gives a threshold of 784,000.
 
-Before sending a main request with a known window, Box-Agent computes the
-available output from the projected input and 1,024 tokens of envelope headroom,
-with `output_reserve` as the floor. The request's output limit is the smaller of
-the applicable output allowance and that available capacity. OpenAI-compatible
+The output reserve sets the proactive compaction target. For a known window,
+Box-Agent subtracts the full projected input and leaves up to 1,024 tokens of
+headroom, capped at half the remaining space. The output limit is the smaller
+of the requested allowance and available space, even below the reserve.
+Before committing a lossy fallback during proactive compaction, Box-Agent
+checks whether the original request fits with reduced output. OpenAI-compatible
 and Anthropic adapters apply the override to the current request only. Anthropic
 recomputes its thinking budget below the effective output limit. With an unknown
 window the request uses the configured allowance. Auxiliary requests still have
@@ -426,9 +428,8 @@ their own output caps.
 
 Sub-agents use the same formula after their actual model has been selected.
 The default `sub_agent_token_limit` is `null` (automatic), with a positive
-explicit value acting only as an additional cap. Skill preflight, the child
-loop and fully prefetched batch requests all use that child's resolved budget;
-parallel siblings do not share a mutable derived limit.
+explicit value acting only as an additional cap. Concurrent children derive
+their own context budgets independently.
 
 ACP model bindings may override both values with the selected model's
 `contextWindow` and `maxTokens`. The Agent derives its input limit when the
@@ -561,7 +562,7 @@ input by the local estimate of that request and uses the resulting ratio directl
 Each local estimate used for a window, threshold, output allowance or rebuilt history is
 `ceil(local_tokens × route_ratio)`. Measured usage is already in provider tokens.
 The summary route supplies its own ratio. The 15,000-token recent window, the
-2,000/10,000-token user archive quotas, the 5,000/25,000-token Skill quotas and
+2,000/10,000-token user archive quotas and
 the 12,000-token fallback allowance use local counts. A provider's
 context-length rejection can also supply an actual input count for calibration.
 The ratio starts at `1.0` and is held in memory for the session.
@@ -637,16 +638,18 @@ Goal, Plan, and Todo contribute through their side-effect-free `compaction_state
 contract. The runtime shares the 12,000-character budget across the blocks in that
 order, leaving room for later blocks and passing along unused capacity.
 
-Compaction restores Skill text that the model actually received, newest delivery
-first. The live Skill's revision, source, and path must still match. The
-`[Invoked Skills]` message tells the model to treat these Skills as reference and
-avoid repeating one-time setup. Each section is capped at 5,000 tokens and the
-message at 25,000. A truncated body directs the model to `get_skill` for the rest.
-Stale Skills and Skills whose bodies do not fit retain name and path locators.
+Compaction prioritizes Skills selected, pending restoration, read or reused in
+this turn and their required dependencies, then considers other historical Skills.
+Within each group the most recent delivery comes first. Dependencies affect order
+only. Compaction retains delivered ranges intact when they fit the space left
+after headroom and calibrated history usage. When a body cannot fit or its
+revision, source or path differs from the loaded catalog, keep the name and path
+for optional `get_skill` reads if space permits. Compaction does not poll for updates.
+The `[Invoked Skills]` message reminds the model to avoid repeating one-time setup.
 The delivery ledger credits only visible ranges, in both append-only and ordinary
 contexts. A Skill already in an effective system suffix needs no duplicate
 attachment. Shared-prefix summaries preserve historical Skill tool results. Runtime-injected Skill bodies
-can become receipts. Ordinary request delivery retains its 100,000-character reference budget. [Skill Engine](design/skill-engine.md)
+can become receipts. Automatic injection retains its 100,000-character budget. [Skill Engine](design/skill-engine.md)
 
 ### Fitting the compacted request
 
@@ -655,8 +658,8 @@ rebuilt request. After each removal it rebuilds the projection, including Skill
 restoration, tool instructions, and the date, then re-estimates input tokens and
 stops as soon as the request fits the target.
 
-1. Drop the oldest complete assistant round. Move the cut forward and archive the task inputs that leave the recent window.
-2. Remove restored Skill bodies, oldest invocation first. Each locator retains its name, path and reread instructions.
+1. Remove the lowest-priority restored Skill bodies first. Keep names, paths and reread instructions where space permits.
+2. Drop the oldest complete assistant round. Move the cut forward and archive the task inputs that leave the recent window.
 3. Remove ordinary visible user entries, oldest first. The newest task input and the model’s complete summary remain protected.
 4. Remove Todo, Plan and Goal in that order.
 
@@ -687,7 +690,9 @@ Local recovery favors the previous summary or initial task and tries to retain t
 
 An omission adds one final runtime user message with `runtime_kind="compaction_notice"`. When the log and omitted seqs can both be located, it lists the ranges and the absolute `session.jsonl` path. Otherwise it just reports the omission. Only when earlier information is needed should the model query those ranges with `query_jsonl` or paginate with `read_file`. The fallback head and notice carry the union of earlier and newly omitted sequence ranges in `omitted_ranges`. Subsequent compactions read this field. With no omissions there is no final notice. Both summary and fallback write their head once. Older logs now replay workflow checkpoint and mid-turn update text at their original positions.
 
-A pre-output rejection of a main request permits two reactive compactions for that individual request. Any successful response renews the allowance, including a tool-call response without usage. Reported input can calibrate the route. The reported limit keeps its kind. A total window (input plus max_tokens, such as OpenAI `maximum context length`) tightens the input limit in provider tokens after the output reserve and also clamps max_tokens for the rest of the run. An input-only limit (such as `Range of input length should be [1, N]` or `maximum input length is N`) tightens only the input limit, without an output reserve, and never clamps max_tokens. Exhaustion returns `CONTEXT_INPUT_BUDGET_EXCEEDED` with `reactiveCompactionAttempts`. Partial output ends the request and is preserved.
+A main request rejected before output has two recovery attempts. If only the requested output exceeds the window, the first attempt can reduce it without rewriting history. Any successful response renews the allowance, including a tool-call response without usage. Reported input can calibrate the route.
+
+The session remembers explicit provider limits in memory per endpoint and model for later turns and same-route summaries. Smaller configured limits still apply. A total window caps input plus output. The proactive target reserves at most half the reported window for output. An input-only ceiling applies without reserving output or reducing `max_tokens`. Exhaustion returns `CONTEXT_INPUT_BUDGET_EXCEEDED` with `reactiveCompactionAttempts`. Partial output ends the request and is preserved.
 
 Rapid refills still count once per distinct step. Three consecutive refills within one to three steps skip the next remote summary and use local recovery. The summary retry budget lives only for one compaction. Events expose `summary_retries`, `head_truncated` and `summary_path`. The corresponding Session Log fields are `summaryRetries`, `headTruncated` and `summaryPath` (`shared`, `independent` or `deterministic`). The `degradation` object records `droppedRounds`, `droppedSkillBodies`, `droppedEarlierUsers` and `droppedRuntimeState`.
 

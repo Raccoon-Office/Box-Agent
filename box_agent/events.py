@@ -42,6 +42,8 @@ class StepEnd:
     step: int
     elapsed_seconds: float
     total_elapsed_seconds: float
+    # Only the loop can accept a terminal receipt and its accompanying reply.
+    accepted_receipt: bool = False
 
 
 # ── LLM output ──────────────────────────────────────────────────
@@ -361,6 +363,8 @@ class InjectedMessageEvent:
     kind: str | None = None
     status: str = "injected"
     local_reply: str | None = field(default=None, repr=False, compare=False)
+    # A new question follows a finished reply within the same running task.
+    after_answer: bool = False
 
 
 # ── Memory promotion proposal ───────────────────────────────────

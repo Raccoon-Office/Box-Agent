@@ -93,10 +93,10 @@ async def test_repeated_cancel_bounds_process_cleanup_and_retains_original_run(t
         await control.wait_cleanup(0.5)
 
 
-async def test_repeated_cancel_of_bash_kill_keeps_termination_owned(monkeypatch):
+async def test_repeated_cancel_of_job_kill_keeps_termination_owned(monkeypatch):
+    from box_agent.tools.jobs import BackgroundJobRegistry, JobKillTool
+
     monkeypatch.setattr(bash_tool, "_PROCESS_CLEANUP_TIMEOUT", 0.02, raising=False)
-    monkeypatch.setattr(bash_tool.BackgroundShellManager, "_shells", {})
-    monkeypatch.setattr(bash_tool.BackgroundShellManager, "_monitor_tasks", {})
     entered, release = asyncio.Event(), asyncio.Event()
     process = SimpleNamespace(returncode=None)
 
@@ -107,18 +107,27 @@ async def test_repeated_cancel_of_bash_kill_keeps_termination_owned(monkeypatch)
         target.returncode = -9
 
     monkeypatch.setattr(bash_tool.BashTool, "_kill_process_tree", stop_tree)
-    shell = bash_tool.BackgroundShell("owned", "command", process, 0, owner_id="owner")
-    bash_tool.BackgroundShellManager.add(shell)
+    registry = BackgroundJobRegistry(owner_id="owner")
+    job = bash_tool.attach_process_job(
+        registry,
+        process=process,
+        command="command",
+        owner_id="owner",
+        job_id="owned",
+        start_monitor=False,
+    )
     control = RunControl()
     with bind_tool_cancellation(lambda: False, control):
-        task = asyncio.create_task(bash_tool.BashKillTool("owner").execute("owned"))
+        task = asyncio.create_task(
+            JobKillTool(job_registry=registry, process_owner_id="owner").execute("owned")
+        )
     try:
         await asyncio.wait_for(entered.wait(), 0.5)
         task.cancel()
         await asyncio.sleep(0)
         task.cancel()
         done, _ = await asyncio.wait({task}, timeout=0.2)
-        assert done, "bash_kill did not bound its cleanup wait"
+        assert done, "job_kill did not bound its cleanup wait"
         with pytest.raises(asyncio.CancelledError):
             await task
         assert control.has_pending_cleanup, "bash tree termination was abandoned"
@@ -127,13 +136,13 @@ async def test_repeated_cancel_of_bash_kill_keeps_termination_owned(monkeypatch)
         assert await control.wait_cleanup(0.5)
         assert control.cleanup_confirmed
         assert process.returncode == -9
-        assert "owned" not in bash_tool.BackgroundShellManager._shells
+        assert not job._is_alive_fn()
     finally:
         release.set()
         task.cancel()
         await asyncio.gather(task, return_exceptions=True)
         await control.wait_cleanup(0.5)
-        shell._output.close()
+        job.output.close()
 
 
 async def test_child_kernel_cleanup_failure_does_not_skip_browser_cleanup(tmp_path, monkeypatch):
@@ -153,7 +162,7 @@ async def test_child_kernel_cleanup_failure_does_not_skip_browser_cleanup(tmp_pa
     control = RunControl()
     with bind_tool_cancellation(lambda: False, control):
         with pytest.raises(RuntimeError, match="kernel close failed"):
-            await child.execute(task="Run Python", required_tools=["execute_code"])
+            await child.execute(task="Run Python")
     close_browser.assert_awaited_once()
     assert control.cleanup_failed
 
@@ -179,7 +188,7 @@ async def test_child_cleanup_cancellation_still_closes_browser_and_retains_kerne
     child._run_general_loop = run
     control = RunControl()
     with bind_tool_cancellation(lambda: False, control):
-        task = asyncio.create_task(child.execute(task="Run Python", required_tools=["execute_code"]))
+        task = asyncio.create_task(child.execute(task="Run Python"))
     try:
         await asyncio.wait_for(entered.wait(), 0.5)
         task.cancel()
@@ -229,23 +238,30 @@ async def test_failed_retained_cleanup_never_confirms_the_original_run(failure):
 
 
 async def test_bash_cleanup_retry_clears_only_the_original_runs_failure(monkeypatch):
-    monkeypatch.setattr(bash_tool.BackgroundShellManager, "_shells", {})
-    monkeypatch.setattr(bash_tool.BackgroundShellManager, "_monitor_tasks", {})
+    from box_agent.tools.jobs import BackgroundJobRegistry
+
     stop = AsyncMock(side_effect=[OSError("tree could not stop"), None])
     monkeypatch.setattr(bash_tool.BashTool, "_kill_process_tree", stop)
     process = SimpleNamespace(returncode=-9)
-    shell = bash_tool.BackgroundShell("retry", "command", process, 0, owner_id="owner")
-    bash_tool.BackgroundShellManager.add(shell)
+    registry = BackgroundJobRegistry(owner_id="owner")
+    job = bash_tool.attach_process_job(
+        registry,
+        process=process,
+        command="command",
+        owner_id="owner",
+        job_id="retry",
+        start_monitor=False,
+    )
     original, replacement = RunControl(), RunControl()
     try:
         with bind_tool_cancellation(lambda: False, original):
             with pytest.raises(OSError, match="tree could not stop"):
-                await bash_tool.BackgroundShellManager.terminate("retry", "owner")
+                await job._cancel_fn(None, False)
         assert original.cleanup_failed
         with bind_tool_cancellation(lambda: False, replacement):
-            await bash_tool.BackgroundShellManager.terminate("retry", "owner")
+            await job._cancel_fn(None, False)
         assert original.cleanup_confirmed
         assert replacement.cleanup_confirmed
         assert stop.await_count == 2
     finally:
-        shell._output.close()
+        job.output.close()

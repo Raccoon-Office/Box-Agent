@@ -316,7 +316,7 @@ async def run_agent_loop(
     max_parallel_tools: int = 8,
     parallel_tool_timeout_seconds: float | None = 900.0,
     provider_stale_seconds: float | None = None,
-    truncation_continuation_enabled: bool = True,
+    truncation_continuation_enabled: bool = False,
     max_truncation_continuations: int = 3,
     max_truncated_tool_call_retries: int = 3,
     truncated_tool_call_boost_cap: int = 32768,

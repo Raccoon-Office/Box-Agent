@@ -1,0 +1,15 @@
+{
+  "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
+  "name": "sample-bar-chart",
+  "version": "1.0.0",
+  "description": "将一组非负数画成条形图，可在右侧面板切换数值和占比。",
+  "extensions": {
+    "com.raccoon": {
+      "displayName": "随手画图",
+      "slots": [
+        {"type": "composer_toggle", "skill": "sample-bar-chart", "title": "画条形图"},
+        {"type": "aux_pane", "tool": "show_bar_chart", "title": "条形图"}
+      ]
+    }
+  }
+}

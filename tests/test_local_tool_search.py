@@ -57,7 +57,7 @@ async def test_local_exact_alias_is_discoverable_without_waiting_for_mcp():
     search, exposure, activated = setup_search([tool], catalog)
     assert exposure.prepare_tools([tool]).offered_names == frozenset()
     result = await asyncio.wait_for(search.execute(
-        tool_names=["legacy_lookup"], query="unrelated", top_k=1,
+        tool_names=["legacy_lookup"], queries=["unrelated"], top_k=1,
     ), 0.1)
     payload = json.loads(result.content)
     assert result.success
@@ -79,13 +79,13 @@ async def test_local_and_mcp_keywords_share_top_k_and_keep_separate_counts():
     catalog = MCPToolCatalog()
     catalog.replace_server("cloud", [remote])
     search, exposure, _ = setup_search([local], catalog)
-    result = await search.execute(query="append_file", top_k=1)
+    result = await search.execute(queries=["append_file"], top_k=1)
     payload = json.loads(result.content)
     assert [hit["name"] for hit in payload["activated"]] == ["append_file"]
     assert payload["catalog_tool_count"] == 1
     assert payload["matched_count"] == payload["activated_count"] == 0
     assert payload["local_matched_count"] == payload["local_activated_count"] == 1
-    result = await search.execute(query="append", top_k=2)
+    result = await search.execute(queries=["append"], top_k=2)
     payload = json.loads(result.content)
     assert {hit["name"] for hit in payload["activated"]} == {"append_file", "append_remote"}
     assert payload["matched_count"] == payload["activated_count"] == 1
@@ -98,7 +98,7 @@ async def test_explicit_server_search_excludes_local_hits_and_exact_mode_never_f
     catalog = MCPToolCatalog()
     catalog.replace_server("cloud", [FakeMCPTool("append_remote", "cloud", "Append text")])
     search, _, activated = setup_search([local], catalog)
-    result = await search.execute(query="append", server_name="cloud", top_k=10)
+    result = await search.execute(queries=["append"], server_name="cloud", top_k=10)
     assert [hit["name"] for hit in json.loads(result.content)["activated"]] == ["append_remote"]
     result = await search.execute(tool_names=["appen"], queries=["append"])
     assert json.loads(result.content)["activated"] == []
@@ -112,7 +112,7 @@ async def test_local_exact_requests_ignore_top_k_and_activation_survives_other_q
     search, exposure, _ = setup_search(tools)
     result = await search.execute(tool_names=[tool.name for tool in tools], top_k=1)
     assert json.loads(result.content)["local_activated_count"] == 3
-    await search.execute(query="missing")
+    await search.execute(queries=["missing"])
     assert exposure.prepare_tools(tools).tools == tools
     second_search, second_exposure, _ = setup_search(tools)
     assert second_exposure.prepare_tools(tools).tools == []
@@ -154,12 +154,12 @@ async def test_local_removal_or_replacement_revokes_previous_activation_but_keep
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(("search_args", "expected"), [
-    ({"query": "lookup", "top_k": 10}, {"local_lookup", "legal_lookup"}),
+    ({"queries": ["lookup"], "top_k": 10}, {"local_lookup", "legal_lookup"}),
     ({"tool_names": ["lookup", "legal_lookup", "hidden_lookup"]}, {"local_lookup", "legal_lookup"}),
     ({"connector": "law"}, {"legal_lookup"}),
-    ({"connector": "law", "query": "lookup"}, {"legal_lookup"}),
+    ({"connector": "law", "queries": ["lookup"]}, {"legal_lookup"}),
     ({"connector": "law", "tool_names": ["local_lookup", "legal_lookup"]}, {"legal_lookup"}),
-    ({"connector": "hidden", "query": "lookup"}, set()),
+    ({"connector": "hidden", "queries": ["lookup"]}, set()),
 ])
 async def test_connector_scope_remains_enforced_with_local_discovery(search_args, expected):
     local = LocalTool("local_lookup", "Local utility", aliases=("lookup",))

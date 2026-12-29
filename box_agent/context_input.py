@@ -29,6 +29,7 @@ from .skill_context import (
 )
 from .tools.base import ToolResult
 from .tools.engine.contracts import PreparedTools
+from .tool_interface import without_native_descriptions
 
 _log = logging.getLogger(__name__)
 
@@ -377,7 +378,7 @@ class DefaultContextEngine:
 
     def compact_history(
         self, original: list[Message], compacted: list[Message], *, token_limit: int | None = None,
-        max_skill_bodies: int | None = None, defer_skill_budget: bool = False,
+        max_skill_bodies: int | None = None, skill_budget: Callable[[list[Message]], int] | None = None,
     ) -> list[Message]:
         """Apply resource retention only after the existing compaction decision."""
         from .memory import is_memory_history_message
@@ -389,13 +390,13 @@ class DefaultContextEngine:
 
             def budget(messages: list[Message]) -> int:
                 return skill_reference_budget_chars(
-                    messages, definitions, limit, llm=self.llm, calibration=self.token_calibration,
+                    messages, definitions, limit, llm=self.llm, calibration=self.token_calibration, explicit_read=True,
                 ) // 4
 
-            kwargs = {} if defer_skill_budget else {"budget_tokens": budget}
             compacted = self.references.compact_history(
                 original, compacted, count_text_tokens=context_text_counter(self.llm),
-                max_skill_bodies=max_skill_bodies, **kwargs,
+                max_skill_bodies=max_skill_bodies, budget_tokens=skill_budget or budget,
+                keep_locators_on_zero=skill_budget is None,
             )
         latest_date = _latest_current_date(original)
         retained_date = _latest_current_date(compacted)
@@ -410,7 +411,7 @@ class DefaultContextEngine:
 
     async def acompact_history(
         self, original: list[Message], compacted: list[Message], *, token_limit: int | None = None,
-        max_skill_bodies: int | None = None, defer_skill_budget: bool = False,
+        max_skill_bodies: int | None = None, skill_budget: Callable[[list[Message]], int] | None = None,
     ) -> list[Message]:
         """Keep source reads bounded and off the event loop on the compaction path."""
         runtime = self.references.runtime if self.references is not None else None
@@ -427,8 +428,8 @@ class DefaultContextEngine:
                 kwargs["token_limit"] = token_limit
             if "max_skill_bodies" in parameters:
                 kwargs["max_skill_bodies"] = max_skill_bodies
-            if "defer_skill_budget" in parameters:
-                kwargs["defer_skill_budget"] = defer_skill_budget
+            if "skill_budget" in parameters:
+                kwargs["skill_budget"] = skill_budget
             return self.compact_history(original, compacted, **kwargs)
 
     def compaction_source(self, messages: list[Message]) -> list[Message]:
@@ -454,8 +455,7 @@ class DefaultContextEngine:
             if not isinstance(target, GetSkillTool) or self.prepared_tools.validate_call(name) is not None:
                 continue
             validation = getattr(self.references.runtime, "_reference_validation", None) if self.references else None
-            if all(target.check_access(skill_name, catalog=validation.catalog if validation else None,
-                                       refresh=validation is None) is None for skill_name in names):
+            if all(target.check_access(skill_name, catalog=validation.catalog if validation else None) is None for skill_name in names):
                 return True
         return False
 
@@ -483,7 +483,7 @@ class DefaultContextEngine:
         available = skill_reference_budget_chars(
             context_messages, definitions,
             self._token_limit - self._transient_reserve_tokens, self._output_tokens, llm=self.llm,
-            calibration=self.token_calibration,
+            calibration=self.token_calibration, explicit_read=True,
         )
         return self.references.read(name, **arguments, budget_chars=max(
             0, available - self._request_reference_tokens * 4,
@@ -601,6 +601,7 @@ class DefaultContextEngine:
         memory = self._memory_history
         memory_updates = memory.updates(messages) if memory is not None and memory.system_day is None else ()
         history = [*messages, *history_updates] if history_updates else messages
+        history = without_native_descriptions(history, prepared_tools)
         input_records = [m.input_facts for m in messages
                          if m.input_facts and requires_input_contract(m.input_facts)
                          and "local_reply" not in m.input_facts.get("policy", {})]
@@ -655,7 +656,7 @@ class DefaultContextEngine:
                              and message.role == "user" and message.name == update.name), None)
             if accepted is not None:
                 history_updates += (accepted,)
-            history = [*messages, *history_updates]
+                history = [*history, accepted]
         references: tuple[dict[str, Any], ...] = ()
         materialized_skill_messages: tuple[Message, ...] = ()
         self._request_reference_tokens = 0

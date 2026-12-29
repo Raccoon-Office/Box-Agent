@@ -12,10 +12,11 @@ from ..base import Tool, ToolResult
 from ..delegated_budget import BudgetCharge
 
 if TYPE_CHECKING:
+    from ...config import ToolLimitsConfig
     from ...context_resources import ContextResourceLedger
     from ...run_control import RunControl
     from ...correction import CorrectionNotice
-    from ...events import ToolCallResult
+    from ...events import ArtifactEvent, ToolCallResult
     from ...kernel.ports import HookBusPort, HookDispatchPort
     from ...kernel.hook_types import HookContext
     from ...logger import AgentLogger
@@ -28,14 +29,26 @@ class ToolExecutionOptions:
     max_tool_calls: int | None
     max_delegated_tool_calls: int | None
     search_files_empty_result_limit: int
-    web_search_batch_size: int
-    web_search_concurrency: int
+    tool_concurrency_limits: dict[str, int]
     max_parallel_tools: int
     batch_timeout_seconds: float | None
     activity_interval_seconds: float
     event_poll_interval_seconds: float
     cancel_grace_seconds: float
     artifact_detection_enabled: bool = True
+    tool_limits: ToolLimitsConfig | None = None
+    max_steps: int | None = None
+    no_progress_limit: int | None = None
+
+    @property
+    def web_search_batch_size(self) -> int:
+        """Legacy engine hint only. Keep the old default and fit all search slots."""
+        return max(8, self.web_search_concurrency)
+
+    @property
+    def web_search_concurrency(self) -> int:
+        """Compatibility for existing ToolEnginePort implementations."""
+        return self.tool_concurrency_limits["web_search"]
 
 
 @dataclass(frozen=True, slots=True)
@@ -68,6 +81,11 @@ class ToolRunContext:
     completion_gates: dict[str, Any] = field(default_factory=dict)
     managed_browser_click_requested: bool = False
     run_control: RunControl | None = None
+    job_registry: Any = None
+    nested: bool = False
+    inject_queue: Any = None
+    step_getter: Callable[[], int | None] | None = None
+    background_artifacts: list[ArtifactEvent] = field(default_factory=list)
 
 
 @dataclass(frozen=True, slots=True)
@@ -129,3 +147,4 @@ class ToolStepSummary:
     correction_notices: list[CorrectionNotice] = field(default_factory=list)
     repair_guidance: str | None = None
     search_guidance: str | None = None
+    reported_outcome: str | None = None

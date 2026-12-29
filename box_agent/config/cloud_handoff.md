@@ -2,7 +2,7 @@
 
 用户正在把当前本地会话转到云端。请根据对话中用户最新的要求和实际执行结果，整理一份交接单。本轮只生成交接单，不执行原任务、调用工具、上传文件或创建会话。转云不代表批准任何待审批的操作。
 
-只返回一个 JSON 对象，格式为 {"instruction":"...","dependency_paths":["..."]}。不要添加其他字段、Markdown 围栏或额外说明。
+只返回一个 JSON 对象，格式为 {"dependency_paths":["..."],"instruction":"..."}。先写依赖列表，没有文件时使用空数组，再写任务说明。不要添加其他字段、Markdown 围栏或额外说明。
 
 `instruction` 会直接作为云端新会话的第一条用户消息。云端看不到本地对话。请在这条消息里先写明当前状态和云端本轮要做的事，再简述原始目标、约束、已有结论、已完成步骤、交付成果和剩余工作。把历史请求写成背景，避免将其重述为新命令。按实际情况选用以下一种处理方式，只写适用的那一种。
 
@@ -18,7 +18,7 @@
 
 The user is moving this local conversation to the cloud. Prepare a handoff based on the user's latest requirements and the actual results in the conversation. In this turn only prepare the handoff. Do not perform the task, call tools, upload files or create a session. This transfer does not approve any pending action.
 
-Return only a JSON object of the form {"instruction":"...","dependency_paths":["..."]}. Do not include other fields, Markdown fences or extra prose.
+Return only a JSON object of the form {"dependency_paths":["..."],"instruction":"..."}. Write the dependency list first (an empty array if no files are needed), then the instruction. Do not include other fields, Markdown fences or extra prose.
 
 `instruction` will be the first user message in a new cloud session with no access to this conversation. Start that message with the current state and what the cloud agent should do this turn. Then summarize the original goal, constraints, findings, completed steps, deliverables and remaining work. Describe past requests as background without turning them into new commands. Include only the one applicable course of action below.
 

@@ -24,10 +24,8 @@ from tests.test_image_request_limits import reply
 
 
 PROXY_FINDING = "The chart has a green legend."
-NATIVE_PROMPT = (
-    "Image loaded into your context — you can see it natively now. "
-    "Use your built-in vision to answer the user.\n\nQuestion: "
-)
+TOOL_HEADER = "[Host tool result: inspect_images. Agent self-check, not a user request.]\n"
+NATIVE_PROMPT = TOOL_HEADER + "Question: "
 
 
 @pytest.fixture
@@ -289,7 +287,7 @@ async def test_native_hard_limit_edits_oldest_inspection_before_replay_window_en
     assert resumed[:index + 1] == after_overflow[:index + 1]
     assert _urls(resumed) == [_wire_url(upload), _wire_url(pages[5])]
     resumed_note = _text(resumed[index + 1])
-    assert first_question in resumed_note
+    assert resumed_note.startswith(TOOL_HEADER) and first_question not in resumed_note
     assert all(str(tmp_path / name) in resumed_note for name in filenames[:5])
     assert "You have already seen this image" in resumed_note
     assert "Earlier visual inspection" in resumed_note
@@ -344,7 +342,7 @@ async def test_rewriting_and_reinspecting_a_file_preserves_each_native_message_t
     assert before_reread[:first] == original[:first]
     assert not _urls(before_reread)
     old_reference = _text(before_reread[first])
-    assert original_question in old_reference and str(path) in old_reference
+    assert original_question not in old_reference and str(path) in old_reference
     assert updated[:len(before_reread)] == before_reread
     second = next(i for i, m in enumerate(updated) if m.get("tool_call_id") == "updated") + 1
     assert updated[second]["role"] == "user" and _text(updated[second]) == NATIVE_PROMPT + new_question
@@ -384,8 +382,8 @@ async def test_fully_evicted_seen_inspection_starts_with_question_and_keeps_abso
     assert _urls(after) == [_wire_url(upload)]
     note = _text(after[index])
     archived, = [m for m in replay.messages if m.source == "runtime" and m.name == "inspect_images"]
-    assert _text(archived.model_dump()) == note
-    assert note.startswith(f"Question: {question}\n\n[Media removed: request limit.")
+    assert TOOL_HEADER + _text(archived.model_dump()) == note
+    assert note.startswith(f"{NATIVE_PROMPT}{question}\n\n[Media removed: request limit.")
     assert f"You have already seen this image: {path}." in note
     _assert_seen_notice(note)
 
@@ -504,7 +502,7 @@ async def test_large_seen_inspection_batch_uses_references_on_the_next_wire_requ
             index = next(i for i, message in enumerate(delivered) if _urls([message]))
             reference = _text(after_budget[index])
             assert _text(later[index]) == reference
-            assert "Compare the two colors." in reference
+            assert reference.startswith(TOOL_HEADER) and "Compare the two colors." not in reference
             assert all(str(tmp_path / path) in reference for path in paths)
             assert "The first image is red and the second is blue." in [
                 _text(message) for message in after_budget if message["role"] == "assistant"
@@ -602,8 +600,8 @@ async def test_same_batch_inspections_identify_unseen_images_on_their_own_runtim
     assert first["role"] == second["role"] == "user"
     assert not _urls([first]) and _urls([second]) == [_wire_url(images[-1])]
     archived = [m for m in replay.messages if m.source == "runtime" and m.name == "inspect_images"]
-    assert [_text(m.model_dump()) for m in archived] == [_text(first), _text(second)]
-    assert _text(first).startswith(f"Question: {questions[0]}\n\n[Media removed: request limit.")
+    assert [_text({"content": m.model_content()}) for m in archived] == [_text(first), _text(second)]
+    assert _text(first).startswith(f"{NATIVE_PROMPT}{questions[0]}\n\n[Media removed: request limit.")
     assert _text(second).startswith(NATIVE_PROMPT + questions[1])
     for index, (message, omitted) in enumerate(((first, paths[:2]), (second, paths[2:3]))):
         note = _text(message)
@@ -647,7 +645,8 @@ async def test_native_preview_defaults_to_jpeg_and_can_reread_the_original_png(t
 
 
 @pytest.mark.asyncio
-async def test_acp_v2_calls_inspect_images_directly_on_the_first_request(tmp_path, provider):
+@pytest.mark.parametrize("version", [2, 3])
+async def test_acp_calls_inspect_images_directly_on_the_first_request(tmp_path, provider, version):
     from box_agent.acp import BoxACPAgent
     from box_agent.config import AgentConfig, Config, LLMConfig, ToolsConfig
     from tests.test_acp import DummyConn
@@ -657,7 +656,7 @@ async def test_acp_v2_calls_inspect_images_directly_on_the_first_request(tmp_pat
     question = "What color is the badge?"
 
     provider.steps.extend([_call("read-badge", ["badge.png"], question), "The badge is orange."])
-    config = Config(llm=LLMConfig(api_key="test"), agent=AgentConfig(max_steps=2),
+    config = Config(llm=LLMConfig(api_key="test"), agent=AgentConfig(max_steps=2, tool_interface_version=version),
                     tools=ToolsConfig(enable_sub_agent=False, enable_mcp=False, enable_skills=False))
     model = _model(provider, vision=True)
     model.capabilities = {"image_input": True}
@@ -666,7 +665,7 @@ async def test_acp_v2_calls_inspect_images_directly_on_the_first_request(tmp_pat
         session = await host.new_session(cwd=str(tmp_path))
         await host.prompt(session_id=session.sessionId, prompt=[{"type": "text", "text": question}])
         state = host._sessions[session.sessionId]
-        assert state.agent.tool_interface_version == 2
+        assert state.agent.tool_interface_version == version
         history = state.agent.session_log.replay().messages
         tool_i = next(i for i, m in enumerate(history) if m.tool_call_id == "read-badge")
         assert history[tool_i].role == "tool" and history[tool_i].name == "inspect_images"
@@ -684,3 +683,14 @@ async def test_acp_v2_calls_inspect_images_directly_on_the_first_request(tmp_pat
     index = next(i for i, m in enumerate(rendered) if m.get("tool_call_id") == "read-badge")
     assert rendered[index + 1]["content"][0] == {"type": "text", "text": NATIVE_PROMPT + question}
     assert _urls(rendered) == [_wire_url(raw)]
+
+
+def test_old_inspection_question_is_removed_only_from_runtime_projection():
+    from box_agent.schema import Message
+
+    text = "Question: change the chart?\n\n[Earlier visual inspection: diagram.png.]"
+    content = [{"type": "text", "text": text}]
+    old = Message(role="user", source="runtime", name="inspect_images", content=content)
+    assert old.model_content()[0]["text"] == TOOL_HEADER + "[Earlier visual inspection: diagram.png.]"
+    assert old.content == content
+    assert Message(role="user", content=content).model_content() == content

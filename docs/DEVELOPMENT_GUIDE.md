@@ -232,6 +232,44 @@ another agent's argument format. Equivalent tools already named `read_file`,
 `write_file`, `search_files`, `execute_code`, or `memory_search` need no
 additional alias.
 
+#### execute_code
+
+Model calls supply `code` (up to 8,000 characters) and optionally `timeout`
+(an integer from 1 to 600 seconds, now defaulting to 300 instead of 60).
+Omit `session_id` and `python_path` in new calls. The session reuses its
+kernel and interpreter. Existing Python callers can still pass both options.
+To inspect an interpreter, use the Python `load` action of `local_environment`.
+
+When installation is permitted, use `install_python_packages(packages=["python-slugify"])`
+for missing dependencies. It accepts distribution names without a package
+allowlist and rejects pip flags, paths and URLs. Retry the import and resume
+at the failed step. The tool never replays code or modifies a custom interpreter.
+
+With host Python, packages go into the profile's `runtime-packages` directory.
+Bash shares this directory when configured with the same interpreter path.
+The kernel prefers host packages, while Bash follows `PYTHONPATH` order.
+Check the imported file when two versions of a package are present.
+
+Python groups repeated font diagnostics and omits embedded image data, PIL
+addresses and duplicate file references. It preserves data rows, numerical
+warnings, partial results and errors. After result hooks, `ToolResultStorage`
+applies the single-call limit once and the pipeline records the reply in
+`ToolResult.model_context`. Up to 4,000 characters pass through intact. For a
+longer result the store saves the complete cleaned text and returns a path,
+the number of omitted characters, and up to 800 leading and 1,200 trailing
+characters, preferring whole lines. The batch budget can shorten this preview
+while retaining the same path.
+
+Use `read_file` with `byte_offset=0`, following `next_byte_offset` to
+recover the complete cleaned text. Deduplication alone does not save a file.
+Kernel streams over 32 KiB spill separately to the workspace to bound memory.
+Cleaning reads that complete capture. Displayed images retain their own file
+references. The tool keeps the captured diagnostic in `ToolResult.error`.
+For standard IPython tracebacks, the model receives the exception, failing
+statement and user frames. Syntax pointers, chained exceptions and unfamiliar
+formats retain their original detail. The shared budget and saved text cover
+the cleaned diagnostic and preceding output together.
+
 #### Example
 
 ```python

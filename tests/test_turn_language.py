@@ -46,7 +46,7 @@ async def test_acp_prompt_places_hint_beside_the_user_request(tmp_path, text, hi
 
     from box_agent.acp import BoxACPAgent
     from box_agent.config import AgentConfig, Config, LLMConfig, ToolsConfig
-    from tests.test_acp import _EMPTY_CONNECTOR_CONTEXT, CaptureMessagesLLM, DummyConn
+    from tests.test_acp import CaptureMessagesLLM, DummyConn
 
     config = Config(llm=LLMConfig(api_key="test-key"),
                     agent=AgentConfig(max_steps=1, workspace_dir=str(tmp_path)), tools=ToolsConfig())
@@ -59,7 +59,7 @@ async def test_acp_prompt_places_hint_beside_the_user_request(tmp_path, text, hi
 
     [user_message] = [content for role, content in llm.calls[0] if role == "user" and text in content]
     assert user_message.startswith(f"[Host UI language: {display}.")
-    assert user_message.endswith(_EMPTY_CONNECTOR_CONTEXT)
+    assert "<connector-status>" not in user_message
     assert ("[Deliverable language: English." in user_message) is hinted
     if hinted:
         assert user_message.index(text) < user_message.index("[Deliverable language")

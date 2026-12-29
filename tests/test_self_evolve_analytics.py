@@ -14,6 +14,7 @@ from box_agent.plugins.self_evolve import create_runtime
 from box_agent.plugins.self_evolve.runtime import ExperienceRuntime
 from box_agent.session_log import SessionLog
 from box_agent.tools.skill_tool import GetSkillTool
+from tests.self_evolve_test_support import PROGRESS_TIMEOUT, STALL_TIMEOUT
 from tests.test_self_evolve_background import chat
 from tests.test_self_evolve_local_queue import QueueModel, close_two_skills, two_skill_runtime
 from tests.test_self_evolve_qa_switches import open_session
@@ -32,7 +33,7 @@ async def test_acp_blocked_collector_does_not_hold_learning_next_prompt_or_shutd
     def stall(self, event):
         seen.append(event)
         entered.set()
-        release.wait(10)
+        release.wait(STALL_TIMEOUT)
         finished.set()
         raise TimeoutError
 
@@ -44,14 +45,15 @@ async def test_acp_blocked_collector_does_not_hold_learning_next_prompt_or_shutd
         rt = state.plugin_session.activation.registry.require(ExperienceRuntime)
         result = await adapter.prompt(first.session_id, [{"type": "text", "text": "private prompt"}])
         assert result.stop_reason == "end_turn"
-        assert await asyncio.to_thread(entered.wait, 3)
-        await asyncio.wait_for(rt.drain(), 2)
+        assert await asyncio.to_thread(entered.wait, PROGRESS_TIMEOUT)
+        await asyncio.wait_for(rt.drain(), PROGRESS_TIMEOUT)
         assert rt.store.jobs()[0]["state"] == "completed"
         assert rt.records.load("demo")["observations"]
         peer = await adapter.new_session(cwd=str(tmp_path), mcp_servers=[], sessionMode="general")
-        reply = await asyncio.wait_for(adapter.prompt(peer.session_id, [{"type": "text", "text": "peer"}]), 3)
+        reply = await asyncio.wait_for(adapter.prompt(peer.session_id, [{"type": "text", "text": "peer"}]),
+                                       PROGRESS_TIMEOUT)
         assert reply.stop_reason == "end_turn"
-        await asyncio.wait_for(adapter.aclose(), 3)
+        await asyncio.wait_for(adapter.aclose(), PROGRESS_TIMEOUT)
         assert not finished.is_set()
         event, = seen
         assert event.name == "skill_experience_learned" and event.session_id == first.session_id

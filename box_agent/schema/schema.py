@@ -6,6 +6,9 @@ from typing import Any, ClassVar, Literal
 
 from pydantic import BaseModel, Field, PrivateAttr
 
+from ..input_images import inspection_content
+from .deferred_tools import deferred_tools_reminder
+
 
 class LLMProvider(str, Enum):
     """LLM provider types."""
@@ -234,6 +237,8 @@ class Message(BaseModel):
                 block for block in self.content
                 if block.get("type") != "text" or block.get("text") != ""
             ]
+            if self.source == "runtime" and self.name == "inspect_images":
+                return inspection_content(blocks)
             return blocks or self.content
 
         # The date record already has a durable name in the Session Log.
@@ -246,6 +251,8 @@ class Message(BaseModel):
                 except json.JSONDecodeError:
                     descriptor = None
                 if isinstance(descriptor, dict):
+                    if isinstance(descriptor.get("tool_catalog"), dict):
+                        return deferred_tools_reminder(descriptor)
                     descriptor.update(source=self.source, runtime_kind=runtime_kind)
                     return json.dumps(descriptor, ensure_ascii=False)
             return f"[Host runtime reference source=runtime kind={runtime_kind}]\n{self.content}"

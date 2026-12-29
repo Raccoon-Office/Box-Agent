@@ -49,13 +49,15 @@ async def test_session_assembly_uses_shared_skill_update_for_expert(tmp_path, st
 
 
 @pytest.mark.parametrize('status', ['ready', 'connected'])
-def test_stable_mcp_update_instructs_routed_call(status):
+@pytest.mark.parametrize('version', [2, 3])
+def test_stable_mcp_update_instructs_routed_call(status, version):
     agent = BoxACPAgent.__new__(BoxACPAgent)
     session = SimpleNamespace(utility_session=False, turn_active=True, mcp_runtime_updates_requested=True,
-                              agent=SimpleNamespace(stable_prefix=True), inject_queue=asyncio.Queue())
+                              agent=SimpleNamespace(stable_prefix=True, tool_interface_version=version), inject_queue=asyncio.Queue())
     agent._sessions = {'session': session}
     assert agent._inject_mcp_runtime_update(name='demo', state=status, tool_count=2, always_load_count=1) == 1
     update = session.inject_queue.get_nowait()
     assert update['source'] == 'runtime'
-    assert 'tool_ref' in update['content'] and 'call_tool' in update['content']
+    assert ('tool_ref' in update['content']) == (version == 2)
+    assert 'call_tool' in update['content']
     assert 'real name' not in update['content']

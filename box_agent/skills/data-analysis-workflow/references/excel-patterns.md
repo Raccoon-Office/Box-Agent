@@ -75,7 +75,7 @@ def load_with_detected_header(file_path, sheet_name=0, required_cols=(), header_
 
 ## 3. Data Cleaning & Outlier Detection
 
-For period reports, separate headers, subtotals and notes first. Use the `inspect_dates.py` path returned by `get_skill(skill_name="xlsx")`. Use its JSON row IDs directly, or call the same parser on an indexed frame as below. Pass `excel_epoch=wb.epoch` for Excel serial dates. Only supply `year` when the source establishes it. Check flagged dates against the original before excluding rows.
+For period reports, separate headers, subtotals and notes first. Use `scripts/inspect_dates.py` under this Skill root. Use its JSON row IDs directly, or call the same parser on an indexed frame as below. Pass `excel_epoch=wb.epoch` for Excel serial dates. Only supply `year` when the source establishes it. Check flagged dates against the original before excluding rows.
 
 ```python
 import runpy
@@ -168,5 +168,5 @@ For multi-file directories, iterate all `.xlsx`/`.xls`/`.csv` files, tag `_sourc
       detail_df.to_excel(writer, sheet_name="明细", index=False)
       summary_df.to_excel(writer, sheet_name="汇总", index=False)
   ```
-- Reopen with `openpyxl.load_workbook("analysis_output.xlsx", read_only=True, data_only=True)` in a `try/finally` block to verify sheet names and row counts.
-- For XLSX, follow the `xlsx` skill's `validate_xlsx.py` check. Compare independently computed source totals to the final detail ranges. Reconcile each category including any “other” group. For rankings, check the winning label and value together, including ties.
+- Use the saved workbook check for sheet names and row counts. A missing cached value alone cannot establish a wrong formula.
+- For XLSX, use the shared `verify_excel` procedure in the Skill entry. Compare independently computed source totals to the final detail ranges. Reconcile each category including any “other” group. For rankings, check the winning label and value together, including ties.

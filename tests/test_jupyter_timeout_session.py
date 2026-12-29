@@ -14,11 +14,13 @@ import queue
 import asyncio
 import threading
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
 from box_agent.tools.jupyter_tool import (
-    KERNEL_EXEC_TIMEOUT,
+    ExecutionStatus,
+    KernelResult,
     JupyterKernelSession,
     JupyterSandboxTool,
     SandboxStatusTool,
@@ -48,10 +50,10 @@ def test_continuous_kernel_output_cannot_extend_execution_deadline(tmp_path, mon
     session = (session_class("s", tmp_path, object()) if session_class is JupyterKernelSession
                else session_class("s", tmp_path))
     session._kc = ChattyClient()
-    stdout, _, error = session.execute("while True: print('still running')", timeout=1)
-    assert error == KERNEL_EXEC_TIMEOUT
+    result = session.execute("while True: print('still running')", timeout=1)
+    assert result.status is ExecutionStatus.TIMED_OUT
     assert session._kc.reads < 8
-    assert stdout
+    assert result.output
 
 
 @pytest.mark.parametrize("session_class", [JupyterKernelSession, InProcessKernelSession])
@@ -72,9 +74,9 @@ def test_previous_requests_idle_cannot_finish_current_execution(tmp_path, sessio
     session = (session_class("s", tmp_path, object()) if session_class is JupyterKernelSession
                else session_class("s", tmp_path))
     session._kc = MixedClient()
-    stdout, _, error = session.execute("print('actual result')", timeout=1)
-    assert error is None
-    assert stdout == "actual result"
+    result = session.execute("print('actual result')", timeout=1)
+    assert result.status is ExecutionStatus.COMPLETED
+    assert result.output == "actual result"
 
 
 @pytest.mark.asyncio
@@ -82,7 +84,7 @@ def test_previous_requests_idle_cannot_finish_current_execution(tmp_path, sessio
 async def test_environment_preparation_returns_diagnostic_before_call_hangs(tmp_path, monkeypatch, preparation):
     closed = asyncio.Event()
     class WaitingEnvironment:
-        async def ensure_ready(self, on_progress=None):
+        async def ensure_ready(self, on_progress=None, *, provision=True):
             try:
                 await asyncio.Event().wait()
             finally:
@@ -128,7 +130,7 @@ async def test_cancelled_execution_stops_busy_kernel_before_reuse(tmp_path, read
         def execute(self, *args):
             started.set()
             stopped.wait(1)
-            return "", [], None
+            return KernelResult(ExecutionStatus.COMPLETED, "", [])
         async def stop(self):
             stopped.set()
     tool = JupyterSandboxTool(workspace_dir=str(tmp_path))
@@ -146,7 +148,7 @@ async def test_cancelled_execution_stops_busy_kernel_before_reuse(tmp_path, read
         stopped.set()
 
 
-# ── Low-level: the real session.execute must return the timeout sentinel ─────
+# ── Low-level: the real session.execute must return the timeout status ─────
 
 
 class _BusyKernelClient:
@@ -313,7 +315,7 @@ def ready_sandbox(monkeypatch):
     """Keep timeout tests independent of real sandbox bootstrap state."""
 
     class _ReadySandbox:
-        async def ensure_ready(self, on_progress=None) -> None:
+        async def ensure_ready(self, on_progress=None, *, provision=True) -> None:
             return None
 
     sandbox = _ReadySandbox()
@@ -324,17 +326,16 @@ def ready_sandbox(monkeypatch):
     )
 
 
-def test_low_level_execute_returns_timeout_sentinel_when_kernel_stays_busy(tmp_path):
-    """The actual JupyterKernelSession.execute() must surface a hard-timeout
-    sentinel (not silently succeed) when the idle status never arrives."""
+def test_low_level_execute_returns_timeout_status_when_kernel_stays_busy(tmp_path):
+    """Without idle, report the timeout independently of any Python error."""
     session = _bare_session(tmp_path)
     session._kc = _BusyKernelClient()
 
-    stdout, images, error = session.execute("time.sleep(100)", timeout=1)
+    result = session.execute("time.sleep(100)", timeout=1)
 
-    assert error == KERNEL_EXEC_TIMEOUT
-    assert stdout == ""
-    assert images == []
+    assert result.status is ExecutionStatus.TIMED_OUT
+    assert result.output == ""
+    assert result.images == []
 
 
 @pytest.mark.asyncio
@@ -377,18 +378,21 @@ def test_low_level_execute_happy_path_still_succeeds(tmp_path):
     session = _bare_session(tmp_path)
     session._kc = _IdleKernelClient()
 
-    stdout, images, error = session.execute("print('hi')", timeout=5)
+    result = session.execute("print('hi')", timeout=5)
 
-    assert error is None
-    assert "hi" in stdout
+    assert result.status is ExecutionStatus.COMPLETED
+    assert "hi" in result.output
 
 
 @pytest.mark.asyncio
-async def test_outer_execute_discards_session_on_timeout_sentinel(
+@pytest.mark.parametrize("arguments, seconds", [({}, 300), ({"timeout": 1}, 1), ({"timeout": 600}, 600)])
+async def test_outer_execute_discards_session_on_timeout_status(
     tmp_path,
     ready_sandbox,
+    arguments,
+    seconds,
 ):
-    """When a session's execute() returns the timeout sentinel (real low-level
+    """When a session's execute() returns the timeout status (real low-level
     behavior), the tool must discard the session and report a timeout."""
     tool = JupyterSandboxTool(workspace_dir=str(tmp_path / "workspace"))
     ws = tmp_path / "workspace"
@@ -403,19 +407,22 @@ async def test_outer_execute_discards_session_on_timeout_sentinel(
             return True
 
         def execute(self, code, timeout=60):
-            return ("", [], KERNEL_EXEC_TIMEOUT)
+            self.timeout = timeout
+            return KernelResult(ExecutionStatus.TIMED_OUT, "", [], "deadline expired")
 
         async def stop(self):
             self.stopped = True
 
     session = _SentinelSession(ws)
-    tool._sessions["s1"] = session
+    tool._sessions[tool._session_key("s1")] = session
 
-    result = await tool.execute(code="while True: pass", session_id="s1", timeout=1)
+    tool._session_id = "s1"
+    result = await tool.invoke({"code": "while True: pass", **arguments})
 
     assert not result.success
-    assert "timed out" in (result.error or "").lower()
-    assert "s1" not in tool._sessions
+    assert session.timeout == seconds
+    assert f"timed out ({seconds}s)" in (result.error or "").lower()
+    assert tool._session_key("s1") not in tool._sessions
     assert session.stopped is True
 
 
@@ -451,7 +458,7 @@ async def test_execute_timeout_discards_session(tmp_path, ready_sandbox):
     ws.mkdir(parents=True, exist_ok=True)
 
     session = _TimingOutSession(ws)
-    tool._sessions["s1"] = session
+    tool._sessions[tool._session_key("s1")] = session
 
     result = await tool.execute(code="while True: pass", session_id="s1", timeout=1)
 
@@ -460,7 +467,7 @@ async def test_execute_timeout_discards_session(tmp_path, ready_sandbox):
     assert "timed out" in (result.error or "").lower()
 
     # The busy session must be removed (not reusable) and stopped.
-    assert "s1" not in tool._sessions, "timed-out session was left in the pool for reuse"
+    assert tool._session_key("s1") not in tool._sessions, "timed-out session was left in the pool for reuse"
     assert session.stopped is True, "timed-out session kernel was not stopped"
 
 
@@ -477,9 +484,9 @@ async def test_execute_after_timeout_rebuilds_fresh_session(
     ws.mkdir(parents=True, exist_ok=True)
 
     bad = _TimingOutSession(ws)
-    tool._sessions["s1"] = bad
+    tool._sessions[tool._session_key("s1")] = bad
     await tool.execute(code="while True: pass", session_id="s1", timeout=1)
-    assert "s1" not in tool._sessions
+    assert tool._session_key("s1") not in tool._sessions
 
     # Next call for the same logical session id: stub session creation so we can
     # assert a fresh session is created and used (no reuse of `bad`).
@@ -494,7 +501,7 @@ async def test_execute_after_timeout_rebuilds_fresh_session(
             return True
 
         def execute(self, code, timeout=60):
-            return ("ok-output", [], None)
+            return KernelResult(ExecutionStatus.COMPLETED, "ok-output", [])
 
         async def start(self):
             pass
@@ -513,3 +520,105 @@ async def test_execute_after_timeout_rebuilds_fresh_session(
     assert "ok-output" in result.content
     assert created.get("session") is not None
     assert created["session"] is not bad
+
+
+def test_closed_channel_preserves_partial_output_and_is_not_a_timeout(tmp_path):
+    class DisconnectedClient(_IdleKernelClient):
+        def get_iopub_msg(self, timeout=None):
+            msg = super().get_iopub_msg(timeout)
+            if msg["msg_type"] == "status":
+                raise ConnectionError("channel closed")
+            return msg
+
+    session = _bare_session(tmp_path)
+    session._kc = DisconnectedClient()
+    result = session.execute("print('hi')")
+    assert result.output == "hi\n"
+    assert result.status is jupyter_tool.ExecutionStatus.UNKNOWN
+    assert "channel closed" in result.error
+
+
+@pytest.mark.parametrize("fail_user_code", [False, True])
+async def test_cleanup_timeout_preserves_cell_outcome_and_retires_kernel(tmp_path, ready_sandbox, fail_user_code):
+    class Client(_IdleKernelClient):
+        calls = 0
+
+        def execute(self, code, silent=False):
+            self.calls += 1
+            msg_id = super().execute(code, silent)
+            if self.calls == 2 and fail_user_code:
+                self._pending.insert(1, {"msg_type": "error", "content": {"ename": "ValueError", "evalue": "bad row"}})
+            if self.calls == 3:
+                self._pending.clear()
+            return msg_id
+
+        def stop_channels(self):
+            pass
+
+    tool = JupyterSandboxTool(workspace_dir=str(tmp_path), process_owner_id="guard-test")
+    session = _bare_session(tmp_path)
+    session._kc = Client()
+    session._km = SimpleNamespace(is_alive=lambda: True, shutdown_kernel=lambda **_: None)
+    tool._sessions[tool._session_key("one")] = session
+    result = await tool.invoke({"code": "print('hi')", "session_id": "one"})
+    assert result.success == (not fail_user_code)
+    assert "hi" in result.content
+    assert "cleanup" in result.content.lower()
+    if fail_user_code:
+        assert "ValueError: bad row" in result.error
+    assert not tool.has_live_kernel
+
+
+@pytest.mark.asyncio
+async def test_real_kernel_recovery_does_not_replay_partial_writes(tmp_path):
+    import sys
+
+    tool = JupyterSandboxTool(workspace_dir=str(tmp_path), runtime_env={"BOX_AGENT_SANDBOX_PYTHON": sys.executable})
+    try:
+        no_stdin = await tool.execute("value = 12\ninput('unavailable')", timeout=2)
+        assert not no_stdin.success and "StdinNotImplementedError" in no_stdin.error
+        assert (await tool.execute("value")).content == "12"
+        result = await tool.execute(
+            "import time\nwith open('runs.txt', 'a') as f: f.write('x')\n"
+            "print('written', flush=True)\ntime.sleep(20)", timeout=1,
+        )
+        assert not result.success and "timed out" in result.error
+        assert "written" in result.content and not tool.has_live_kernel
+        assert "In-memory state unavailable" in result.content
+        assert result.raw_output["execution_status"] == "timed_out"
+        assert (await tool.execute("'value' in globals()")).content == "False"
+        assert (tmp_path / "runs.txt").read_text() == "x"
+    finally:
+        await tool.shutdown_owned_sessions()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("phase", ["dead", "guard", "cell"])
+async def test_dead_session_setup_error_and_lost_reply_never_trigger_replay(
+    tmp_path, ready_sandbox, phase,
+):
+    tool = JupyterSandboxTool(workspace_dir=str(tmp_path))
+    code = "print('recorded')"
+    calls = []
+
+    def execute(source, timeout, **kwargs):
+        calls.append(source)
+        if phase == "guard":
+            return KernelResult(ExecutionStatus.FAILED, "", [], "guard unavailable")
+        if source == code:
+            return KernelResult(ExecutionStatus.UNKNOWN, "recorded", [], "channel closed")
+        return KernelResult(ExecutionStatus.COMPLETED, "", [])
+
+    session = _bare_session(tmp_path)
+    session._km = SimpleNamespace(is_alive=lambda: phase != "dead", shutdown_kernel=lambda **kwargs: None)
+    session.execute = execute
+    tool._sessions[tool._session_key("data")] = session
+    result = await tool.execute(code, session_id="data")
+    assert not result.success and not tool.has_live_kernel
+    if phase == "cell":
+        assert result.raw_output["execution_status"] == "unknown"
+        assert "recorded" in result.content and "channel closed" in result.error
+        assert len(calls) == 2 and calls[-1] == code
+    else:
+        assert result.raw_output["execution_status"] == "not_started"
+        assert code not in calls and len(calls) == (phase == "guard")

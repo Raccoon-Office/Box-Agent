@@ -33,6 +33,7 @@ export async function setup(film, width, height, outWidth=width, outHeight=heigh
   const monitors = [];
   const ray = new THREE.Raycaster();
   const origin = new THREE.Vector3();
+  const projected = new THREE.Vector3();
   const watch = (name, object, margin=0.02, active=()=>true, blockers=[], minimum) => {
     const points=Array.isArray(object) ? object : [object];
     const required=minimum ?? points.length;
@@ -44,9 +45,11 @@ export async function setup(film, width, height, outWidth=width, outHeight=heigh
   const joints = [];
   function watchJoint(name, a, b, tolerance, active=()=>true) {
     if(typeof name!=='string' || !name.trim() || !Number.isFinite(tolerance) || tolerance<0 ||
-       typeof active!=='function' || !(a instanceof THREE.Object3D) || !(b instanceof THREE.Object3D) ||
+       typeof active!=='function')
+      throw Error('Invalid joint registration: expected a name, two anchors, a nonnegative tolerance and optional active(t)');
+    if(!(a instanceof THREE.Object3D) || !(b instanceof THREE.Object3D) ||
        !a.parent || !b.parent || a.parent===b.parent || a.parent===scene || b.parent===scene)
-      throw Error('Invalid joint registration');
+      throw Error('Invalid joint registration: '+name+' requires two Object3D anchors attached to different parts below the scene root');
     const anchor = point => {
       const local=point.matrixAutoUpdate ? point.position.clone() : new THREE.Vector3().setFromMatrixPosition(point.matrix);
       if(!local.toArray().every(Number.isFinite)) throw Error('Invalid joint offset: '+name);
@@ -84,7 +87,7 @@ export async function setup(film, width, height, outWidth=width, outHeight=heigh
     return true;
   }
   function obstruction(name,object,margin,blockers) {
-    if(!visible(object)) return 'hidden: '+name;
+    if(!visible(object)) return {reason:'hidden: '+name};
     object.getWorldPosition(vector);
     if(blockers.length) {
       ray.far=origin.distanceTo(vector)-.001;
@@ -93,17 +96,19 @@ export async function setup(film, width, height, outWidth=width, outHeight=heigh
         const material=Array.isArray(h.object.material) ? h.object.material[h.face?.materialIndex] : h.object.material;
         return visible(h.object) && material?.visible!==false && !(material?.transparent && material.opacity===0);
       });
-      if(hit) return 'occluded: '+name+' by '+(hit.object.name||hit.object.type);
+      if(hit) return {reason:'occluded: '+name+' by '+(hit.object.name||hit.object.type)};
     }
-    vector.project(camera);
-    const {x,y,z}=vector;
-    if(![x,y,z].every(Number.isFinite) || Math.abs(z)>1 || Math.max(Math.abs(x),Math.abs(y))>1-2*margin)
-      return 'out-of-frame: '+name;
+    const {x,y,z}=projected.copy(vector).project(camera);
+    if(![x,y,z].every(Number.isFinite))
+      return {reason:'out-of-frame: '+name, sample:{projection:'non-finite'}};
+    if(Math.abs(z)>1 || Math.max(Math.abs(x),Math.abs(y))>1-2*margin)
+      return {reason:'out-of-frame: '+name, sample:{screen:[(x+1)/2,(1-y)/2], depth:z, margin,
+        world:vector.toArray(), cameraWorld:origin.toArray()}};
   }
   function audit(t) {
     scene.updateMatrixWorld(true);
     camera.updateMatrixWorld(true);
-    const issues = [], notes = [];
+    const issues = [], notes = [], samples = Object.create(null);
     if (![...camera.matrixWorld.elements,...camera.projectionMatrix.elements].every(Number.isFinite))
       throw Error('Invalid camera at '+t);
     camera.getWorldPosition(origin);
@@ -111,19 +116,32 @@ export async function setup(film, width, height, outWidth=width, outHeight=heigh
       if(!active(t)) continue;
       const blocked=points.map(p=>obstruction(name,p,margin,blockers)).filter(Boolean);
       const count=points.length-blocked.length;
-      if(count<required) issues.push(blocked[0]+(points.length>1 ? ' ('+count+'/'+points.length+' visible)' : ''));
+      if(count<required) {
+        const reason=blocked[0].reason+(points.length>1 ? ' ('+count+'/'+points.length+' visible)' : '');
+        issues.push(reason);
+        if(blocked[0].sample) samples[reason]=blocked[0].sample;
+      }
       else if(count<points.length) notes.push('partial visibility: '+name+' ('+count+'/'+points.length+')');
     }
     for(const {name,a,b,tolerance,active} of joints) {
       const enabled=active(t);
       if(typeof enabled!=='boolean') throw Error('Invalid joint interval: '+name);
       if(!enabled) continue;
-      if(!sampleAnchor(a) || !sampleAnchor(b)) issues.push('invalid joint anchor: '+name);
-      else if(a.world.distanceTo(b.world)>tolerance) issues.push('joint gap > '+tolerance+': '+name);
+      if(!sampleAnchor(a) || !sampleAnchor(b)) {
+        issues.push('invalid joint anchor: '+name);
+        continue;
+      }
+      const gap=a.world.distanceTo(b.world);
+      if(gap>tolerance) {
+        const reason='joint gap > '+tolerance+': '+name;
+        issues.push(reason);
+        samples[reason]={gap:Number.isFinite(gap)?gap:null,worldA:a.world.toArray(),worldB:b.world.toArray()};
+      }
     }
     const extra = api.check?.(t) ?? [];
     if (!Array.isArray(extra) || extra.some(x=>typeof x!=='string')) throw Error('check(t) must return string[]');
-    return {issues:issues.concat(extra),notes};
+    if (typeof api.motionWarnings==='function') notes.push(...api.motionWarnings());
+    return {issues:issues.concat(extra),notes,samples};
   }
   // Scan main-frame state in batches. A custom render() can still change it.
   window.checkStates = (start,end) => {
@@ -162,10 +180,13 @@ export async function setup(film, width, height, outWidth=width, outHeight=heigh
       api.seek(t,t);
       camera.updateProjectionMatrix();
     }
-    const {issues,notes} = audit(t);
+    const auditResult = audit(t);
+    if (typeof api.measureMotion==='function') auditResult.subjectMotion=api.measureMotion(index);
     const data=(samples===1 && !resize ? canvas : output).toDataURL(encoding,.965);
     if(!data.startsWith('data:image/')) throw Error('Empty capture at '+index);
-    return {data:data.split(',')[1],issues,notes};
+    return {data:data.split(',')[1],...auditResult};
   };
-  return {gpu,revision:THREE.REVISION};
+  const info={gpu,revision:THREE.REVISION};
+  if (Array.isArray(api.subjectSizes)) info.subjectSizes=api.subjectSizes;
+  return info;
 }

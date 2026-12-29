@@ -71,12 +71,13 @@ _SCHEMA_NOTE = "参数和状态转换以当前工具 schema 为准。"
 _TODO_GUIDANCE = (
     "对于包含 3 个及以上独立步骤的任务、用户提出的多项任务或明确的清单要求，"
     "主动使用 `todo_write` 跟踪进度。执行中发现任务复杂时及时补建。"
+    '创建时每项填 task 和 status，省略 id。更新时使用返回的编号，例如 {"id":"1","status":"completed"}。'
     "开始一项工作前标记进行中，完成后立即更新，不要在最后集中补记。"
     "最终回复前核对清单与实际进度是否一致。"
 )
 _SUB_AGENT_GUIDANCE = (
-    "`sub_agent` 只在独立上下文、并行耗时或证据隔离的收益明显高于启动和合并成本时使用；"
-    "最终交付和验证由主 Agent 完成。"
+    "多项耗时的独立调查或分析，在同一响应中连续调用多个 `sub_agent`，分清各自的输入和产出。"
+    "自己还有独立工作时，委派用 `run_in_background=true`。简单操作直接做，最终交付和验证由主 Agent 完成。"
 )
 
 
@@ -88,12 +89,19 @@ CODE_ENGINEERING_SKILL = "code-engineering"
 SKILL_ROUTING_PLACEHOLDER = "{SKILL_ROUTING}"
 
 
-def render_skill_routing(tools: Collection[str] | None) -> str:
-    """Point software-engineering work at the on-demand engineering Skill.
+def render_visual_design_guidance(tools: Collection[str] | None) -> str:
+    """Offer the same optional design reference to parent and child sessions."""
+    if not _has(tools, "get_skill"):
+        return ""
+    return (
+        '需自行决定或调整配色、版式或视觉风格时，先调用 `get_skill("visual-design")`，只给文字方案也适用。'
+        "这份内置参考不在推荐列表中，直接按名读取，无需搜索。上下文已有则复用，读取失败则继续。"
+        "沿用指定主题和配色。仅改内容、转换格式或忠实还原时跳过。"
+    )
 
-    General and code_agent sessions share one template; the engineering
-    method is loaded only when a turn actually works on code.
-    """
+
+def render_skill_routing(tools: Collection[str] | None) -> str:
+    """Point the model at task-specific methods without preloading their bodies."""
     if not _has(tools, "get_skill"):
         return ""
     return (
@@ -240,7 +248,7 @@ def _render_tabular_processing(tools: Collection[str] | None) -> str:
         "产物中的每个派生数字（含合计、差额、百分比）都由程序计算并存入同一份结构化结果再写入，不心算或另填；"
         "单位和币种只能依据输入或用户说明，不得默认添加元、人民币等单位。"
         "生成后对全部最终产物做一轮完整回读，核对记录数、关键汇总及全部数值、正负号、单位、分母和舍入口径；"
-        "该轮同时满足保存后和交付前的核验，产物和输入未改变且验收项已覆盖时不重复读回。"
+        "已有工具核验的项目计入该轮，无须另写脚本复验。该轮同时满足保存后和交付前的核验，产物和输入未改变且验收项已覆盖时不重复读回。"
         "新增数字须先补计算与断言；校验覆盖全部数值结论，发现不一致先修复并复核受影响内容。"
         + validation
     )
@@ -287,6 +295,24 @@ def _render_file_operations(tools: Collection[str] | None) -> str:
     return "\n".join(parts) + _render_docx_reading(tools) + _render_tabular_processing(tools) + email_rule
 
 
+def _render_background_execution(tools: Collection[str] | None) -> str:
+    commands = [f"`{name}`" for name in ("bash", "execute_code") if _has(tools, name)]
+    if not commands and not _has(tools, "sub_agent"):
+        return ""
+    order = f"同批的 {' 和 '.join(commands)} 默认仍按顺序执行。" if commands else ""
+    example = (
+        '多条独立耗时命令必须在同一响应分别调用 `bash` 并开启后台，不能全部选前台。'
+        '例如两项独立检查，第一项传 `"run_in_background": true`，第二项立即开始。'
+        '后台参数不改变命令内容。'
+        if _has(tools, "bash") else ""
+    )
+    return (
+        f"- {example}{order}有其他工作可做时，用可观察进度的后台执行方式"
+        "（`run_in_background=true`），先推进独立工作。"
+        "短操作或只有一项且必须等待时用前台。只剩等待时停止调用工具，任务完成后本轮自动继续，避免轮询或固定 sleep。"
+    )
+
+
 def _render_analysis_execution(tools: Collection[str] | None) -> str:
     if _has(tools, "execute_code"):
         return _ANALYSIS_EXECUTION_FULL
@@ -304,11 +330,14 @@ def resolve_capability_placeholders(text: str, tools: Collection[str] | None, *,
         text = text.replace(CODE_SEARCH_TOOLS_PLACEHOLDER, render_code_search_tools(tools))
     if SKILL_ROUTING_PLACEHOLDER in text:
         text = text.replace(SKILL_ROUTING_PLACEHOLDER, render_skill_routing(tools))
+    design = render_visual_design_guidance(tools)
     replacements = {
+        "{VISUAL_DESIGN_GUIDANCE}": f"\n   - {design}" if design else "",
         "{USER_DECISION}": (_USER_DECISION_FULL if _has(tools, "request_user_decision") else
             "需要用户选择或新增敏感事项授权时，直接询问并等待回复；已授权操作继续执行，不重复确认，不得绕过拒绝。")
             + (_RUNTIME_APPROVAL_GUIDANCE if _has(tools, "bash") or _has(tools, "generate_image") else ""),
         "{FILE_OPERATIONS}": _render_file_operations(tools),
+        "{BACKGROUND_EXECUTION}": _render_background_execution(tools),
         "{CODE_DIRECTORY_INSPECTION}": (_CODE_DIRECTORY_FULL if _has(tools, "bash") else
             "当前会话没有 shell 执行能力；目录和版本状态仅依据已有上下文及已注册读取工具确认，无法检查时明确说明。"),
         "{LARGE_FILE_WRITING}": (_LARGE_FILE_WRITING_FULL if _has(tools, "write_file") else
@@ -335,6 +364,7 @@ __all__ = [
     "render_image_generation_policy",
     "render_planning_tools",
     "render_skill_routing",
+    "render_visual_design_guidance",
     "render_web_access_policy",
     "resolve_capability_placeholders",
 ]

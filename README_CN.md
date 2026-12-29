@@ -56,11 +56,8 @@ box-agent --task "分析 sales.csv — 按收入展示前 10 名产品的柱状�
 
 ### 子 Agent 并行
 
-通过扁平任务契约把隔离工作委派给子 Agent，可选声明工具、Skills、文件、写入范围
-以及步骤/工具调用硬预算。省略工具时只解析可信本地只读工具；显式能力仍经过
-fail-closed 运行时策略。把多个已知本地文本路径放入 `files`，且最终只解析出
-`read_file` 时，会自动使用有完整性校验
-的批量快速路径。父 Agent 始终负责冲突处理、最终交付物和验证。
+调用 `sub_agent` 时用 `task` 说明目标、输入文件和输出路径，可选 `run_in_background`。
+子 Agent 继承主 Agent 的权限和执行上限。并行任务应分配不同的输出路径，由主 Agent 合并和验证。
 
 ```
 用户: "分别分析 data1.csv、data2.csv 和 data3.csv，然后给出综合总结"
@@ -78,13 +75,16 @@ fail-closed 运行时策略。把多个已知本地文本路径放入 `files`，
                     └─────────────────────────┘
 ```
 
-子级策略由运行时派生：进程工具、外部副作用和未知 MCP fail closed，路径写入必须
-提供精确范围。完整 schema、限制和宿主诊断见
+同一轮的子 Agent 默认共享 512 次工具执行额度。完整参数、限制和宿主诊断见
 [子 Agent 委派契约](docs/SUB_AGENT_DELEGATION_CN.md)。
 
 ### 沙箱代码执行
 
-Python 运行在隔离的 Jupyter 内核中，预装数据科学包（`pandas`、`numpy`、`matplotlib`、`scikit-learn`、`openpyxl`、`xlrd`）。生成的文件（图表、CSV、PDF）会被自动检测并以结构化 Artifact 呈现。
+`execute_code` 在独立的 Jupyter 子进程里运行 Python。同一会话可以复用变量和导入的包。打印内容、展示结果和最后一个表达式按顺序返回。代码报错时，工具保留此前的输出，并从标准 Jupyter 堆栈中提取异常原因、出错行和用户函数调用链，一并计入结果预算。
+
+结果超过 4,000 字符时，默认向模型展示预览和整理后全文的文件路径，可按路径分页读取。流式输出超过 32 KiB 时，内核采集端还会将原始流暂存到文件。保存失败会明确提示哪些内容无法恢复。
+
+工具使用已准备好的运行环境，缺包时不会自动安装或重跑代码。中断后请先核对文件变更。若内核已退出，需要重新构建内存中的变量。独立运行的准备方式见[开发指南](docs/DEVELOPMENT_GUIDE_CN.md#execute_code)。
 
 ### 多 LLM 提供商
 
@@ -256,13 +256,12 @@ model: "claude-sonnet-4-20250514"
 provider: "anthropic" # "anthropic" 或 "openai"
 max_parallel_tools: 8
 # parallel_tool_timeout_seconds: 1800 # 单步并行工具批次超时，单位为秒
-sub_agent_batch_synthesis_timeout_seconds: 300 # 设为 0 可关闭额外综合超时
 goal_autopilot_enabled: true
 goal_autopilot_max_turns: 3
 goal_autopilot_no_progress_turns: 2
 ```
 
-主 Agent 不限制每轮的总步数和工具调用总数。单个工具的使用限制、单次请求超时和子 Agent 的执行限制仍然有效。
+主 Agent 不限制每轮的总步数和工具调用总数。单个工具的使用限制、单次请求超时和共享委派额度仍然有效。
 
 ```bash
 box-agent config                    # 查看当前配置摘要

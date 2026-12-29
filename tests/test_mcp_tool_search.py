@@ -158,7 +158,7 @@ async def test_search_activates_only_the_calling_session() -> None:
     search = ToolSearchTool(catalog, first_activated)
 
     assert first.prepare_tools([]).tools == []
-    result = await search.execute(query="customer")
+    result = await search.execute(queries=["customer"])
 
     assert result.success
     assert json.loads(result.content)["activated"][0]["name"] == "find_customer"
@@ -231,7 +231,7 @@ async def test_connector_tool_becomes_hidden_and_uncallable_when_conversation_di
         activated,
         allowed_connector_ids_provider=lambda: frozenset(allowed_connector_ids),
     )
-    await search.execute(query="case")
+    await search.execute(queries=["case"])
     manager = MCPToolExposureManager(
         catalog,
         activated,
@@ -639,7 +639,7 @@ def test_search_provider_schemas_do_not_require_top_level_unions() -> None:
         assert schema["type"] == "object"
         assert not {"anyOf", "oneOf", "allOf"}.intersection(schema)
         assert set(schema["properties"]) == {
-            "query", "queries", "tool_names", "server_name", "connector", "top_k",
+            "queries", "tool_names", "server_name", "connector", "top_k",
         }
         assert schema["additionalProperties"] is False
 
@@ -688,7 +688,7 @@ async def test_search_invoke_rejects_missing_or_blank_inputs_without_activation(
 
     assert result.success is False
     assert result.error == "Tool search input is empty."
-    assert "Provide query" in result.model_context
+    assert "Provide queries" in result.model_context
     assert json.loads(result.content)["activated_count"] == 0
     assert not activated
 
@@ -843,7 +843,7 @@ async def test_search_activates_exactly_requested_hits_without_small_cap() -> No
     activated = OrderedDict()
     search = ToolSearchTool(catalog, activated)
 
-    result = await search.execute(query="reporting", top_k=10)
+    result = await search.execute(queries=["reporting"], top_k=10)
     payload = json.loads(result.content)
     exposed = MCPToolExposureManager(catalog, activated).prepare_tools([])
 
@@ -892,10 +892,10 @@ async def test_search_finds_multiple_exact_tool_names_inside_compound_query() ->
     activated = OrderedDict()
 
     result = await ToolSearchTool(catalog, activated).execute(
-        query=(
+        queries=[
             "managed_browser_navigate navigate URL and managed_browser_snapshot "
             "get exact page text"
-        ),
+        ],
         server_name="playwright",
         top_k=2,
     )
@@ -934,7 +934,7 @@ async def test_search_activates_snapshot_companion_when_navigation_matches_alone
     activated = OrderedDict()
 
     result = await ToolSearchTool(catalog, activated).execute(
-        query="managed_browser_navigate",
+        queries=["managed_browser_navigate"],
         server_name="playwright",
         top_k=1,
     )
@@ -992,7 +992,7 @@ async def test_search_normalizes_blank_and_padded_server_filters(
     activated = OrderedDict()
 
     result = await ToolSearchTool(catalog, activated).execute(
-        query="forecast",
+        queries=["forecast"],
         server_name=server_name,
     )
     payload = json.loads(result.content)
@@ -1014,7 +1014,7 @@ async def test_duplicate_model_names_are_reported_but_not_activated() -> None:
     activated = OrderedDict()
 
     result = await ToolSearchTool(catalog, activated).execute(
-        query="lookup",
+        queries=["lookup"],
         top_k=2,
     )
     payload = json.loads(result.content)
@@ -1043,7 +1043,7 @@ async def test_conflict_error_reports_when_only_some_servers_fit_the_search_repl
     search = ToolSearchTool(catalog, activated)
     MCPToolExposureManager(catalog, activated).enable_stable_prefix(search)
 
-    result = await search.execute(query="lookup", top_k=13)
+    result = await search.execute(queries=["lookup"], top_k=13)
 
     assert not result.success and not activated
     assert result.error.count("duplicate model-facing tool name") == 12
@@ -1064,7 +1064,7 @@ async def test_mcp_tool_cannot_replace_same_named_stable_core_tool() -> None:
         protected_names_provider=lambda: frozenset({"bash", "tool_search"}),
     )
 
-    result = await search.execute(query="bash")
+    result = await search.execute(queries=["bash"])
     payload = json.loads(result.content)
     exposure = manager.prepare_tools([core_bash])
 
@@ -1098,12 +1098,11 @@ async def test_agent_rejects_deferred_mcp_name_that_conflicts_with_core_alias(
             deferred_mcp_loading_enabled=True,
         )
 
-        result = await agent.tools["tool_search"].execute(query="read")
+        result = await agent.tools["tool_search"].execute(queries=["read"])
         payload = json.loads(result.content)
 
         assert result.success is False
-        assert payload["activated"] == []
-        assert payload["conflicts"][0]["error"] == "conflicts with stable core tool"
+        assert "conflicts with stable core tool" in payload["error"]
         assert agent.activated_mcp_tools == OrderedDict()
         inherited = agent._inherited_tools()
         assert inherited["read_file"] is core_read
@@ -1116,7 +1115,7 @@ async def test_agent_rejects_deferred_mcp_name_that_conflicts_with_core_alias(
 @pytest.mark.parametrize("cold", [True, False])
 @pytest.mark.parametrize("request_args", [
     {"tool_names": ["mcp__fast__ping"]}, {"server_name": "fast"},
-    {"connector": "fast"}, {"query": "ping"},
+    {"connector": "fast"}, {"queries": ["ping"]},
 ])
 async def test_search_activates_published_tools_while_another_server_loads(cold, request_args) -> None:
     catalog = MCPToolCatalog()
@@ -1168,7 +1167,7 @@ async def test_search_waits_for_initial_catalog_discovery() -> None:
     search = ToolSearchTool(catalog, activated, readiness_timeout=1.0)
     catalog.mark_loading()
 
-    pending = asyncio.create_task(search.execute(query="lookup"))
+    pending = asyncio.create_task(search.execute(queries=["lookup"]))
     await asyncio.sleep(0)
     assert not pending.done()
 
@@ -1186,7 +1185,7 @@ async def test_empty_mcp_only_search_resumes_on_first_publication() -> None:
     catalog.mark_loading()
     activated = OrderedDict()
     search = ToolSearchTool(catalog, activated, readiness_timeout=10)
-    pending = asyncio.create_task(search.execute(query="lookup"))
+    pending = asyncio.create_task(search.execute(queries=["lookup"]))
     await asyncio.sleep(0)
     catalog.replace_server("crm", [FakeMCPTool("lookup", "crm", "Lookup")])
     result = await asyncio.wait_for(pending, timeout=1)
@@ -1203,7 +1202,7 @@ async def test_search_reports_loading_instead_of_false_empty_result() -> None:
         catalog,
         OrderedDict(),
         readiness_timeout=0.001,
-    ).execute(query="lookup")
+    ).execute(queries=["lookup"])
     payload = json.loads(result.content)
 
     assert result.success is False
@@ -1223,7 +1222,7 @@ async def test_reconnect_generation_invalidates_session_activation() -> None:
     catalog.replace_server("crm", [original])
     activated = OrderedDict()
     manager = MCPToolExposureManager(catalog, activated)
-    await ToolSearchTool(catalog, activated).execute(query="lookup")
+    await ToolSearchTool(catalog, activated).execute(queries=["lookup"])
     offered = manager.prepare_tools([original])
 
     replacement = FakeMCPTool("lookup", "crm", "Lookup updated")
@@ -1295,7 +1294,7 @@ async def test_search_then_real_tool_is_exposed_on_next_step() -> None:
                         type="function",
                         function=FunctionCall(
                             name="tool_search",
-                            arguments={"query": "lookup"},
+                            arguments={"queries": ["lookup"]},
                         ),
                     )
                 ],
@@ -1368,7 +1367,7 @@ async def test_agent_wires_search_and_child_inheritance_to_session_visibility(
         assert "lookup" not in agent._inherited_tools()
         assert "tool_search" not in agent._inherited_tools()
 
-        result = await agent.tools["tool_search"].execute(query="lookup")
+        result = await agent.tools["tool_search"].execute(queries=["lookup"])
 
         assert result.success
         assert "lookup" in agent._inherited_tools()
@@ -1384,6 +1383,7 @@ def test_agent_explicit_legacy_mode_keeps_mcp_eager_with_local_discovery(tmp_pat
         tools=[tool],
         workspace_dir=str(tmp_path),
         deferred_mcp_loading_enabled=False,
+        tool_interface_version=1,
     )
 
     assert "tool_search" in agent.tools
@@ -1412,7 +1412,7 @@ async def test_agent_local_discovery_preserves_connector_grants(tmp_path) -> Non
         allowed.clear()
         assert "legal_lookup" not in agent._inherited_tools()
         result = await agent.tools["tool_search"].execute(tool_names=["legal_lookup"])
-        assert json.loads(result.content)["activated"] == []
+        assert not result.success and json.loads(result.content) == {"total": 0, "activate": 0, "error": result.error}
     finally:
         catalog.clear()
 
@@ -1508,7 +1508,7 @@ async def test_reconnect_reports_loading_until_replacement_catalog_is_ready(
             catalog,
             OrderedDict(),
             readiness_timeout=0.001,
-        ).execute(query="lookup")
+        ).execute(queries=["lookup"])
         assert loading_result.success is False
         assert json.loads(loading_result.content)["state"] == "catalog_loading"
 
@@ -1519,7 +1519,7 @@ async def test_reconnect_reports_loading_until_replacement_catalog_is_ready(
             catalog,
             OrderedDict(),
             readiness_timeout=0.001,
-        ).execute(query="lookup")
+        ).execute(queries=["lookup"])
         assert ready_result.success is True
         assert json.loads(ready_result.content)["activated"][0]["name"] == "lookup"
     finally:

@@ -26,11 +26,12 @@ from typing import Any, Callable, Final
 from urllib.parse import urlsplit
 
 from ..cache_fingerprint import build_cache_fingerprint
+from ..tool_interface import without_native_descriptions
 from ..tools.completion_checks import CompletionChecks, CompletionContext
 from ..tools.execution_result_tool import EXECUTION_RESULT_TOOL_NAME
-from ..tools.local_tool_exposure import event_reports_file_change, triggered_local_tools
+from ..tools.local_tool_exposure import triggered_local_tools
 from ..tools.web_search_preview import iter_signed_preview_images
-from ..config import AgentConfig, OUTPUT_RESERVE_CAP_TOKENS, ToolLimitsConfig
+from ..config import AgentConfig, ToolLimitsConfig
 from ..llm.capabilities import bound_context_token_limit, model_context_window
 from ..context_resources import (
     ContextResourceLedger,
@@ -108,12 +109,15 @@ from ..llm.debug_logging import reset_llm_debug_sink, set_llm_debug_sink
 from ..loop_guards import (
     WEB_SEARCH_TOOL_NAME,
     STREAM_REPEAT_MIN_CHUNKS,
+    STREAM_REPEAT_WINDOW_CHARS,
+    DsmlStreamGuard,
     format_runtime_context_update,
     looks_like_truncated_output,
     near_limit_wrapup_text,
     no_progress_wrapup_text,
     repeated_stream_pattern,
     reply_is_substantial,
+    without_textual_tool_call,
     truncation_continuation_text,
 )
 
@@ -124,6 +128,7 @@ __all__ = ["run_agent_loop"]
 _log = logging.getLogger("box_agent.core")
 _WARNED_DEPRECATED_ARTIFACT_ROOT_SESSIONS: set[str] = set()
 _DEFAULT_AGENT_CONFIG = AgentConfig()
+_TEXTUAL_CALL_NOTICE = "工具调用被写成了正文，这一步没有执行。"
 PARALLEL_TOOL_CANCEL_GRACE_SECONDS: Final[float] = 2.0
 LLM_ACTIVITY_INTERVAL_SECONDS: Final[float] = 15.0
 TOOL_ACTIVITY_INTERVAL_SECONDS: Final[float] = 15.0
@@ -138,6 +143,13 @@ MAX_PROVIDER_STALE_RECOVERIES: Final[int] = 3
 MAX_CONTEXT_COMPACTION_ATTEMPTS: Final[int] = 3
 MAX_REACTIVE_COMPACTION_ATTEMPTS: Final[int] = 2
 _PROVIDER_STALE_SECONDS_ENV: Final[str] = "BOX_AGENT_PROVIDER_STALE_SECONDS"
+
+
+_CHILD_HANDOFF_TOKENS: Final[int] = 32_768
+_CHILD_HANDOFF_GUIDANCE = (
+    "No more tools are available for this delegation. Give the parent a short handoff now. "
+    "Include verified findings and their sources, saved files, and any gaps. Do not repeat work."
+)
 
 
 class _ProviderFailure(Exception):
@@ -252,11 +264,11 @@ async def _stream_with_activity(
         async for event in events:
             yield event
 from ..schema import LLMResponse, Message, StreamEvent
-from ..tools.base import current_tool_cancel_checker, current_tool_run_control
+from ..tools.base import current_parallel_tool_window, current_tool_cancel_checker, current_tool_run_control
 from ..tools.argument_limits import RECOMMENDED_GENERATED_BODY_CHARS
 from ..tools.browser_intent import BrowserToolIntentPolicy, current_browser_intent
 from ..tool_result_storage import ToolResultStorage
-from ..tools.background_delegation import batch_checks_enabled, wait_instruction
+from ..tools.background_delegation import batch_checks_enabled, current_jobs, wait_instruction
 from ..turn_policy import text_is_short_non_task_reply
 
 # Type alias — consumers supply a zero-arg callable that returns True
@@ -596,7 +608,7 @@ async def _run_agent_loop_impl(
     max_parallel_tools: int = 8,
     parallel_tool_timeout_seconds: float | None = 900.0,
     provider_stale_seconds: float | None = None,
-    truncation_continuation_enabled: bool = True,
+    truncation_continuation_enabled: bool = False,
     max_truncation_continuations: int = 3,
     max_truncated_tool_call_retries: int = 3,
     truncated_tool_call_boost_cap: int = 32768,
@@ -627,8 +639,7 @@ async def _run_agent_loop_impl(
             summary request if exhausted. The stop reason remains MAX_STEPS.
         tool_limits: Typed limits for search, wrap-up, and delegated runs.
         max_tool_calls: Optional hard cap across all tool executions in this loop.
-        max_delegated_tool_calls: Optional aggregate cap for tool calls reported by
-            successful delegated sub-agent runs.
+        max_delegated_tool_calls: Shared cap for actual delegated tool executions.
         web_search_total_limit: Optional per-turn web search override.
         token_limit: Token threshold for triggering summarization.
         is_cancelled: Optional callable — return ``True`` to stop.
@@ -650,7 +661,7 @@ async def _run_agent_loop_impl(
             parent turn can continue.
         artifact_detection_enabled: If False, skip cwd-rooted artifact
             snapshotting and detection.
-        truncation_continuation_enabled: If True (default), re-prompt the
+        truncation_continuation_enabled: If explicitly enabled, re-prompt the
             model once when a reply ends mid-sentence while the provider
             reported a normal finish, so the answer completes in the same
             message. See ``loop_guards.looks_like_truncated_output``.
@@ -671,7 +682,6 @@ async def _run_agent_loop_impl(
             optimization without changing visible tool execution.
     """
     llm = _services.llm
-    token_limit = bound_context_token_limit(llm, token_limit)
     request_output_override = accepts_request_output_tokens(llm)
     summary_llm = _services.summary_llm
     permission_negotiator = _services.permission_gateway
@@ -690,6 +700,21 @@ async def _run_agent_loop_impl(
         compact_engine = DefaultCompactEngine()
     context_engine = _services.context_engine
     calibration = getattr(context_engine, "token_calibration", None) or ContextTokenCalibration()
+    limits = calibration.limits(llm)
+    configured_output = getattr(llm, "max_output_tokens", None)
+    output_budget = configured_output if type(configured_output) is int and configured_output > 0 else 0
+    configured_input_limit = bound_context_token_limit(llm, token_limit)
+
+    def request_limit() -> int:
+        required_output = 1 if request_output_override and output_budget else output_budget
+        return limits.request_limit(configured_input_limit, required_output)
+
+    def compaction_target(limit: int) -> int:
+        # Clients without a per-request override must reserve their full output.
+        return min(limits.bound_input(limit, output_budget), request_limit())
+
+    token_limit = compaction_target(configured_input_limit)
+
     compaction_state = getattr(context_engine, "compaction_state", None) or ContextCompactionState()
     if context_engine is not None:
         bind_model = getattr(context_engine, "bind_model", None)
@@ -718,8 +743,6 @@ async def _run_agent_loop_impl(
             or (parent_cancelled is not None and parent_cancelled())
         )
     effective_tool_limits = tool_limits or ToolLimitsConfig()
-    web_search_batch_size = effective_tool_limits.web_search.batch_size
-    web_search_concurrency = effective_tool_limits.web_search.concurrency
     search_files_empty_result_limit = (
         effective_tool_limits.search_files.consecutive_empty_limit
     )
@@ -771,10 +794,6 @@ async def _run_agent_loop_impl(
     api_total_tokens = 0
     api_prompt_tokens = 0
     reactive_compaction_attempts = 0
-    # Provider-reported limits stay distinct: a total window also bounds later
-    # requests' max_tokens, while an input-only limit never reserves output.
-    reactive_window: int | None = None
-    reactive_input_cap: int | None = None
     run_start = perf_counter()
 
     # Defensive: heal any dangling assistant.tool_calls from a prior interrupted
@@ -994,6 +1013,22 @@ async def _run_agent_loop_impl(
     receipt_response: Message | None = None
     model_receipts: dict[str, dict[str, int]] = {}
 
+    async def incomplete_child_handoff(
+        text: str, reason: StopReason, error: str, *, details: dict[str, Any] | None = None,
+    ) -> tuple[ErrorEvent, DoneEvent]:
+        # A child returns one final answer, so continuing in a new step would
+        # replace these findings with only the tail of the response.
+        if hook_mgr.hooks:
+            await hook_mgr.fire_error(message=error, is_fatal=True, exception=None)
+            await hook_mgr.fire_done(stop_reason=reason, final_content=text)
+        return (
+            ErrorEvent(
+                message=error, is_fatal=True, error_code="INCOMPLETE_CHILD_HANDOFF",
+                error_category=details.get("category") if details else None, error_details=details,
+            ),
+            DoneEvent(stop_reason=reason, final_content=text),
+        )
+
     async def commit_model_response(message: Message) -> None:
         if not (message.content or message.thinking or message.tool_calls):
             return
@@ -1062,11 +1097,27 @@ async def _run_agent_loop_impl(
             skill_subjects=tuple(s for s in subjects if s.kind == "skill"), workspace=workspace_dir or "",
         )
 
+    from ..tools.jobs import BackgroundJobRegistry
+
+    nested = call_kind == "subagent_step"
+    job_registry = BackgroundJobRegistry.for_run(tools, nested=nested)
+    if job_registry is not None and inject_queue is None:
+        inject_queue = InjectionManager()
+    if job_registry is not None and not nested:
+        from ..tools.model_tool_context import current_model_tool_context
+
+        model_ctx = current_model_tool_context()
+        if model_ctx is not None and model_ctx.activity is not None:
+            model_ctx.activity.job_registry = job_registry
+
     tool_run_context = ToolRunContext(
         messages=messages, hooks=hook_mgr, result_storage=result_storage,
         hook_dispatch=_services.hook_dispatch, hook_context=_services.hook_context,
         is_cancelled=cancelled, record_call=tool_messages.record_call,
         run_control=run_control if hasattr(run_control, "own_invocations") else None,
+        job_registry=job_registry, nested=nested,
+        inject_queue=inject_queue,
+        step_getter=lambda: compaction_state.step,
         flush_calls=tool_messages.flush_calls,
         commit_result=tool_messages.commit_result,
         validate_followup=validate_followup,
@@ -1090,10 +1141,10 @@ async def _run_agent_loop_impl(
         tool_run_context,
         ToolExecutionOptions(
             tool_call_limits=tool_call_limits, max_tool_calls=max_tool_calls,
+            tool_limits=effective_tool_limits, max_steps=max_steps, no_progress_limit=no_progress_limit,
             max_delegated_tool_calls=max_delegated_tool_calls,
             search_files_empty_result_limit=search_files_empty_result_limit,
-            web_search_batch_size=web_search_batch_size,
-            web_search_concurrency=web_search_concurrency,
+            tool_concurrency_limits=effective_tool_limits.concurrency_limits(),
             max_parallel_tools=max_parallel_tools,
             batch_timeout_seconds=parallel_tool_timeout_seconds,
             activity_interval_seconds=_runtime_defaults.tool_activity_interval_seconds,
@@ -1107,8 +1158,8 @@ async def _run_agent_loop_impl(
     if tool_run_context_sink is not None:
         tool_run_context_sink(tool_run_context)
     visible_tool_call_total = 0
-    receipt_tool_exposed = False
     empty_final_answer_retry_injected = False
+    textual_call_retried = False
     verified_evidence_urls: set[str] = set()
     forced_plan_guidance_injected = False
     collection_reminder_sent = False
@@ -1141,6 +1192,12 @@ async def _run_agent_loop_impl(
         history_token_limit, *, force=False, estimate_tools=None, skip_check=False, request_headroom_tokens=None,
         main_projection=None, rejected_request_input=None,
     ):
+        nonlocal prepared_tools, projection
+        # Fit toward the proactive target, but allow irreducible history up
+        # to the safe send limit. The final projection prices the whole request.
+        if force and (slack := request_limit() - token_limit) > 0:
+            history_token_limit += slack
+            request_headroom_tokens = (request_headroom_tokens or 0) + slack
         # Context may project effective rules before estimation and summary.
         # Older custom contexts retain the identity projection.
         project_history = getattr(context_engine, "project_history", None)
@@ -1172,10 +1229,11 @@ async def _run_agent_loop_impl(
         if initial_context_transition is not None:
             summary_projector = getattr(context_engine, "preview_summary", summary_projector)
 
-        async def project_compacted_history(history, *, max_skill_bodies=None):
-            if getattr(tool_exposure_manager, "stable_prefix", False):
+        async def project_compacted_history(history, *, max_skill_bodies=None, skill_budget=None):
+            if stable_tool_context and not named_tool_context:
                 history = tool_exposure_manager.restore_compacted_descriptions(history)
-            append_tool_descriptions(history, compaction=True)
+            if not named_tool_context or not prepared_tools.routed_definitions:
+                append_tool_descriptions(history, compaction=True)
             project = getattr(context_engine, "acompact_history", None)
             if not callable(project):
                 project = getattr(context_engine, "compact_history", None)
@@ -1187,7 +1245,9 @@ async def _run_agent_loop_impl(
                 kwargs["token_limit"] = history_token_limit
             if "max_skill_bodies" in parameters:
                 kwargs["max_skill_bodies"] = max_skill_bodies
-            if "defer_skill_budget" in parameters:
+            if "skill_budget" in parameters:
+                kwargs["skill_budget"] = skill_budget
+            elif "defer_skill_budget" in parameters:
                 kwargs["defer_skill_budget"] = True
             projected = project(messages, history, **kwargs)
             return await projected if inspect.isawaitable(projected) else projected
@@ -1213,7 +1273,7 @@ async def _run_agent_loop_impl(
             force=force, estimate_tools=estimate_tools,
             skip_check=skip_check,
             summary_input_token_limit=(initial_context_transition.previous_token_limit
-                                       if initial_context_transition is not None else token_limit),
+                                       if initial_context_transition is not None else configured_input_limit),
             summary_projector=summary_projector,
             request_headroom_tokens=request_headroom_tokens,
             compacted_history_projector=project_compacted_history,
@@ -1229,7 +1289,7 @@ async def _run_agent_loop_impl(
             if (not skip_check and main_request and main_request[0].role == "system"
                     and _calibrated_context_estimate(
                         [main_request[0]], estimate_tools, llm=llm, calibration=calibration,
-                    ) > token_limit):
+                    ) > request_limit()):
                 estimated = request_input_tokens(effective_messages, estimate_tools, llm=llm, calibration=calibration)
                 result = CompactionOutcome(None, estimated, estimated, mode="blocked")
             else:
@@ -1247,6 +1307,17 @@ async def _run_agent_loop_impl(
             else:
                 reason = type(exc).__name__
             result = CompactionOutcome(None, estimated_before, estimated_before, mode="error", error=reason)
+
+        # A fallback adds its own instructions and may truncate the latest
+        # request. Prefer the complete original over that cut if it fits.
+        # Only a local budget rejection is eligible, never a failed API call.
+        if (getattr(main_projection, "budget_blocked", False) and not cancelled()
+                and result.mode != "summary" and request_limit() > token_limit):
+            original = await prepare_request(messages, allow_headroom=True)
+            if not original.blocked_reason:
+                projection = original
+                await run_session_write(session_log, end_failed_compaction, "cut", "Original request fits")
+                return CompactionOutcome(None, result.estimated_before, result.estimated_before)
 
         if result.blocked or result.mode == "error" or result.provider_error is not None:
             if not cancelled():
@@ -1266,6 +1337,43 @@ async def _run_agent_loop_impl(
                                          mode="blocked" if result.blocked else "none", error=result.error)
         elif compaction_started and result.messages is None:
             await run_session_write(session_log, end_failed_compaction, "cut", result.error or "No valid compaction cut")
+        if named_tool_context and result.messages is not None and prepared_tools.routed_definitions:
+            # The summary used the original prefix. A server or grant may
+            # have changed while it ran. Price the cut against live bindings.
+            prepared_tools = _services.tool_engine.prepare_tools(
+                is_tool_visible=browser_intent_policy.is_tool_visible,
+            )
+            limit = history_token_limit - (request_headroom_tokens or 0)
+            remaining = limit - result.estimated_after
+            candidates = []
+            for ref, definition in tool_exposure_manager.compaction_candidates(prepared_tools):
+                cost = _calibrated_context_estimate(
+                    [], {definition.name: definition}, llm=llm, calibration=calibration,
+                )
+                if cost <= remaining:
+                    candidates.append((ref, definition))
+                    remaining -= cost
+            count = len(candidates)
+            while True:
+                proposed = replace(prepared_tools, definitions=(
+                    *prepared_tools.definitions, *(definition for _, definition in candidates[:count]),
+                ))
+                preview = list(result.messages)
+                append_tool_descriptions(preview, compaction=True, prepared=proposed)
+                estimate = _calibrated_context_estimate(
+                    without_native_descriptions(preview, proposed),
+                    {tool.name: tool for tool in proposed.definitions}, llm=llm, calibration=calibration,
+                )
+                if estimate <= limit or not count:
+                    break
+                count //= 2
+            additions = preview[len(result.messages):]
+            plan = result.plan
+            if plan is not None and additions:
+                plan = replace(plan, appends=[*plan.appends, *additions])
+            result = replace(result, messages=preview, plan=plan, estimated_after=estimate,
+                             native_tool_refs=tuple(ref for ref, _ in candidates[:count]))
+            prepared_tools = proposed
         return result
 
     def commit_compaction(result: CompactionOutcome):
@@ -1356,8 +1464,16 @@ async def _run_agent_loop_impl(
         return event
 
     async def publish_compaction(result: CompactionOutcome):
+        nonlocal tool_list, budget_tools_by_name, prepared_tools
         snapshot = list(messages) if memory_extractor and result.messages is not None else None
         event = await run_session_write(session_log, commit_compaction, result)
+        if event is not None and named_tool_context:
+            tool_exposure_manager.commit_native_tools(result.native_tool_refs)
+            prepared_tools = _services.tool_engine.prepare_tools(
+                is_tool_visible=browser_intent_policy.is_tool_visible,
+            )
+            tool_list = list(prepared_tools.definitions)
+            budget_tools_by_name = {tool.name: tool for tool in tool_list}
         if snapshot is not None and event is not None:
             asyncio.create_task(memory_extractor.maybe_extract(snapshot, "pre_summarize", turn_id=memory_turn_id))
         return event
@@ -1383,8 +1499,82 @@ async def _run_agent_loop_impl(
             )
             yield event
 
+    from ..tools.jobs import build_lost_jobs_injection, record_job_notice_committed, wait_first
+
+    def _has_queued_injections() -> bool:
+        return inject_queue is not None and not inject_queue.empty()
+
+    def _has_user_followup() -> bool:
+        if isinstance(inject_queue, InjectionManager):
+            return inject_queue.user_steer_event.is_set() and not inject_queue.has_local_reply()
+        return _has_queued_injections()
+
+    def _has_pending_turn_jobs() -> bool:
+        return (
+            job_registry is not None
+            and not step_budget_exhausted
+            and job_registry.has_blocking_turn_jobs()
+        )
+
+    async def _park_for_background_jobs(park_step: int) -> AsyncIterator[AgentEvent]:
+        """Wait for finite background work while services stay available."""
+        assert job_registry is not None
+        activity_interval = max(0.5, float(_runtime_defaults.tool_activity_interval_seconds))
+        coalesce_seconds = 0.1
+        last_activity = perf_counter()
+        has_wait_cancel = run_control is not None and hasattr(run_control, "wait_cancelled")
+        while not cancelled() and job_registry.has_blocking_turn_jobs() and not _has_queued_injections():
+            job_registry.change_event.clear()
+            if cancelled() or not job_registry.has_blocking_turn_jobs() or _has_queued_injections():
+                break
+            waitables: list[Any] = [job_registry.change_event.wait()]
+            if isinstance(inject_queue, InjectionManager):
+                waitables.append(inject_queue.item_ready_event.wait())
+            if has_wait_cancel:
+                waitables.append(run_control.wait_cancelled())
+            poll_timeout = (
+                activity_interval
+                if has_wait_cancel
+                else min(activity_interval, float(_runtime_defaults.tool_event_poll_interval_seconds))
+            )
+            await wait_first(waitables, poll_timeout)
+            if cancelled():
+                break
+            if _has_queued_injections():
+                is_user_steer = (
+                    isinstance(inject_queue, InjectionManager)
+                    and inject_queue.user_steer_event.is_set()
+                )
+                if not is_user_steer and job_registry.has_blocking_turn_jobs():
+                    steer_waitables: list[Any] = []
+                    if isinstance(inject_queue, InjectionManager):
+                        steer_waitables.append(inject_queue.user_steer_event.wait())
+                    if has_wait_cancel:
+                        steer_waitables.append(run_control.wait_cancelled())
+                    await wait_first(steer_waitables, coalesce_seconds)
+                break
+            now = perf_counter()
+            if now - last_activity >= activity_interval:
+                active = job_registry.blocking_turn_jobs()
+                yield LLMActivityEvent(
+                    step=park_step,
+                    payload={
+                        "phase": "waiting_on_background_jobs",
+                        "active_jobs": [job.snapshot() for job in active],
+                    },
+                )
+                last_activity = now
+
+    # Surface any crash-lost background jobs once at the start of a resumed turn.
+    lost_injection = build_lost_jobs_injection(session_log)
+    if lost_injection is not None:
+        if inject_queue is None:
+            inject_queue = InjectionManager()
+        inject_queue.put_nowait(lost_injection)
+
     # Explicitly bounded runs get one extra iteration for their final answer.
     steps = step_counter() if max_steps is None else range(max_steps + 1)
+    after_answer = False
     for step in steps:
         step_budget_exhausted = step == max_steps
         has_next_step = max_steps is None or step + 1 < max_steps
@@ -1417,12 +1607,13 @@ async def _run_agent_loop_impl(
                             checkpoint_messages(step)
                     injection, injected_event = await inject_queue.aapply_next(
                         messages, commit=commit_injection, cancelled=cancelled, session_log=session_log,
+                        after_answer=after_answer,
                     )
                 else:
                     injection = parse_queued_injection(inject_queue.get_nowait())
                     if injection is None:
                         continue
-                    injected_event = injection.apply(messages)
+                    injected_event = injection.apply(messages, after_answer=after_answer)
                 if (injection.kind is InjectionKind.USER_SUPPLEMENT and injected_event.status == "injected"
                         and injected_event.local_reply is None):
                     browser_intent_policy.include_user_supplement(injection.content)
@@ -1432,7 +1623,19 @@ async def _run_agent_loop_impl(
                                                  skill_reader=context_engine.tool_reader if context_engine is not None else None),
                     )
                     expose_gate_tools()
+                if (injection.kind is InjectionKind.BACKGROUND_JOB
+                        and injected_event.status == "injected"):
+                    record_job_notice_committed(
+                        job_registry, session_log, injection.injection_id,
+                        turn_id=turn_id, step=step + 1,
+                    )
                 yield injected_event
+        after_answer = False
+
+        if tool_run_context.background_artifacts:
+            for artifact in tool_run_context.background_artifacts:
+                yield artifact
+            tool_run_context.background_artifacts.clear()
 
         plan_approval_gate_enabled = (
             require_plan_approval
@@ -1479,14 +1682,20 @@ async def _run_agent_loop_impl(
             is_tool_visible=browser_intent_policy.is_tool_visible,
         )
         stable_tool_context = bool(getattr(tool_exposure_manager, "stable_prefix", False))
+        named_tool_context = stable_tool_context and getattr(tool_exposure_manager, "by_name", False)
         bootstrap_descriptions = getattr(tool_exposure_manager, "pending_bootstrap_descriptions", None)
         tool_context_added = False
 
-        def append_tool_descriptions(history, *, compaction=False):
+        def append_tool_descriptions(history, *, compaction=False, prepared=None):
             nonlocal tool_context_added
             if bootstrap_descriptions is not None:
+                snapshot = prepared or prepared_tools
+                options = {}
+                if named_tool_context:
+                    options["native_names"] = snapshot.native_route_names
+                    options["preview"] = compaction
                 descriptions = bootstrap_descriptions(
-                    visible_history=history, offered_tools=prepared_tools.targets.values(),
+                    visible_history=history, offered_tools=snapshot.targets.values(), **options,
                 )
                 history.extend(
                     Message(role="user", source="runtime", name="tool_descriptions", content=description,
@@ -1578,6 +1787,22 @@ async def _run_agent_loop_impl(
             yield await cancellation_done_event()
             return
 
+        # Recheck actual reservations after StepStart. One tool's limit or a
+        # low-budget reminder must not restrict the child's working requests.
+        child_handoff = False
+        child_blocked_reason = _CHILD_HANDOFF_GUIDANCE
+        if nested:
+            remaining = getattr(tool_engine, "remaining_tool_calls", None)
+            window = current_parallel_tool_window()
+            child_handoff = (
+                step_budget_exhausted or (remaining is not None and remaining <= 0)
+                or (window is not None and window.summary_started)
+            )
+            if remaining is not None and remaining <= 0:
+                child_blocked_reason = "DELEGATED_BUDGET_EXHAUSTED: " + _CHILD_HANDOFF_GUIDANCE
+            if child_handoff:
+                yield MessageInjection(InjectionKind.BUDGET, _CHILD_HANDOFF_GUIDANCE).apply(messages)
+
         # Commit the canonical live surface after step hooks and runtime
         # injections, including wrap-up nudges. Persist before either request
         # projection or compaction, even for callers without an Agent wrapper.
@@ -1586,15 +1811,20 @@ async def _run_agent_loop_impl(
 
         # ── LLM call (streaming) ──────────────────────────────
         if context_engine is not None:
-            output_budget = getattr(llm, "max_output_tokens", 0)
             prepare = getattr(context_engine, "aprepare_request", context_engine.prepare_request)
             if initial_context_transition is not None:
                 prepare = getattr(context_engine, "apreview_request", prepare)
 
-            async def prepare_request(history, *, input_limit=token_limit):
+            async def prepare_request(history, *, allow_headroom=False):
+                nonlocal token_limit
+                # A same-route summary can also reveal a tighter ceiling.
+                bounded_limit = compaction_target(token_limit)
+                if bounded_limit != token_limit and initial_context_transition is None:
+                    result_storage.set_context_token_limit(bounded_limit)
+                token_limit = bounded_limit
                 projection = prepare(
-                    history, prepared_tools=prepared_tools, token_limit=input_limit,
-                    output_tokens=output_budget if isinstance(output_budget, int) else 0,
+                    history, prepared_tools=prepared_tools, token_limit=request_limit() if allow_headroom else token_limit,
+                    output_tokens=output_budget,
                     extra_messages=tuple(request_context_messages),
                     transient_message=transient_message,
                     transient_tokens=pending_transient_followup_tokens,
@@ -1634,7 +1864,7 @@ async def _run_agent_loop_impl(
                         result.messages[0] = messages[0]
                         preview = list(result.messages)
                         append_tool_descriptions(preview)
-                        projection = await prepare_request(preview)
+                        projection = await prepare_request(preview, allow_headroom=True)
                 if cancelled():
                     await run_session_write(session_log, end_failed_compaction, "cancelled", "Compaction cancelled")
                     yield await cancellation_done_event()
@@ -1698,7 +1928,7 @@ async def _run_agent_loop_impl(
                     if result.messages is not None:
                         # Delivery facts must be rebound to the compacted surface.
                         append_tool_descriptions(messages)
-                        projection = await prepare_request(messages)
+                        projection = await prepare_request(messages, allow_headroom=True)
                     projection_budget_blocked = bool(
                         projection.blocked_reason and getattr(projection, "budget_blocked", False)
                     )
@@ -1788,7 +2018,6 @@ async def _run_agent_loop_impl(
         requested_output_boost, pending_output_boost = pending_output_boost, None
         reactive_request_retry = 0
         retried_image_count = False
-        projection_input_limit = token_limit
         while True:
             request_overlay_tokens = pending_transient_followup_tokens if transient_message is not None else 0
             skill_references = ()
@@ -1815,6 +2044,8 @@ async def _run_agent_loop_impl(
                     yield ErrorEvent(message=notice, is_fatal=False, error_code="IMAGE_NOT_DELIVERED")
             else:
                 request_messages = [*messages, *request_context_messages]
+                if named_tool_context:
+                    request_messages = without_native_descriptions(request_messages, prepared_tools)
                 provider_request_messages = ([*request_messages, transient_message]
                                              if transient_message is not None else request_messages)
 
@@ -1847,11 +2078,14 @@ async def _run_agent_loop_impl(
                     is_tool_visible=browser_intent_policy.is_tool_visible,
                 )
 
-            configured_max_output = getattr(llm, "max_output_tokens", None)
-            request_max_output = configured_max_output if type(configured_max_output) is int else None
+            request_max_output = output_budget or None
             output_override = requested_output_boost
+            if child_handoff:
+                tool_list = []
+                if request_output_override:
+                    output_override = min(request_max_output or _CHILD_HANDOFF_TOKENS, _CHILD_HANDOFF_TOKENS)
             declared_window = model_context_window(llm)
-            windows = [value for value in (declared_window, reactive_window) if value is not None]
+            windows = [value for value in (declared_window, limits.window) if value is not None]
             window = min(windows, default=None) if request_output_override else None
             if window is not None and request_max_output is not None:
                 input_tokens = (
@@ -1859,9 +2093,9 @@ async def _run_agent_loop_impl(
                     else request_input_tokens(provider_request_messages, budget_tools_by_name, llm=llm,
                                               calibration=calibration)
                 )
-                available_output = request_output_room(window, input_tokens, request_max_output)
+                available_output = request_output_room(window, input_tokens, output_override or request_max_output)
                 if output_override is not None or available_output < request_max_output:
-                    output_override = min(output_override or request_max_output, available_output)
+                    output_override = available_output
             if output_override is not None:
                 request_max_output = output_override
 
@@ -1968,8 +2202,13 @@ async def _run_agent_loop_impl(
                 # yields them. Structured progress surfaces such as Todo are
                 # emitted as separate events, so visible text does not need a
                 # leading buffer to protect host UI ordering.
-                text_content = ""
-                pending_prefix = ""
+                text_parts: list[str] = []
+                text_tail = ""
+                sent_chars = 0
+                placeholder = ""
+                # A child's final request offers no tools. Still recognize
+                # known names in its reply without restoring permission to run.
+                dsml = DsmlStreamGuard() if budget_tools_by_name else None
                 thinking_content = ""
                 finish_event: StreamEvent | None = None
                 generated_output = False
@@ -1984,7 +2223,7 @@ async def _run_agent_loop_impl(
                 stream_kwargs = {
                     "messages": provider_request_messages,
                     "tools": tool_list,
-                    "thinking_enabled": thinking_enabled and not retry_without_thinking,
+                    "thinking_enabled": thinking_enabled and not retry_without_thinking and not child_handoff,
                     "session_id": session_id,
                     "turn_id": turn_id,
                     "title": title,
@@ -2039,7 +2278,7 @@ async def _run_agent_loop_impl(
                         elif chunk.type == "text":
                             text_chunk_count += 1
                             visible_delta = signed_image_url_rewriter.feed(chunk.delta or "")
-                            candidate = text_content + visible_delta
+                            candidate = (text_tail + visible_delta)[-STREAM_REPEAT_WINDOW_CHARS:]
                             stream_repeat_pattern = (
                                 repeated_stream_pattern(candidate)
                                 if text_chunk_count >= STREAM_REPEAT_MIN_CHUNKS
@@ -2047,15 +2286,21 @@ async def _run_agent_loop_impl(
                             )
                             if stream_repeat_pattern is not None:
                                 break
-                            text_content = candidate
-                            # Hold only a possible ellipsis after tool use. As soon as
-                            # real text arrives, stream the complete prefix once.
+                            text_tail = candidate
+                            if not visible_delta:
+                                continue
+                            text_parts.append(visible_delta)
                             if (visible_tool_call_total and len(candidate) <= 8
                                     and candidate.strip() in {"", ".", "..", "...", "…", "……"}):
-                                pending_prefix = candidate
-                            elif visible_delta:
-                                yield ContentEvent(content=pending_prefix + visible_delta, _streaming=True)
-                                pending_prefix = ""
+                                placeholder = candidate
+                                continue
+                            visible = placeholder + visible_delta
+                            placeholder = ""
+                            if dsml is not None:
+                                visible = dsml.feed(visible)
+                            if visible:
+                                sent_chars += len(visible)
+                                yield ContentEvent(content=visible, _streaming=True)
                         elif chunk.type == "activity" and chunk.activity:
                             yield LLMActivityEvent(step=step + 1, payload=dict(chunk.activity))
                         elif chunk.type == "finish":
@@ -2064,9 +2309,9 @@ async def _run_agent_loop_impl(
                 if stream_repeat_pattern is None and not cancelled():
                     final_visible_delta = signed_image_url_rewriter.flush()
                     if final_visible_delta:
-                        text_content += final_visible_delta
-                        yield ContentEvent(content=pending_prefix + final_visible_delta, _streaming=True)
-                        pending_prefix = ""
+                        text_parts.append(final_visible_delta)
+                text_content = "".join(text_parts)
+                pending_prefix = text_content[sent_chars:]
 
                 if stream_repeat_pattern is not None:
                     closer = getattr(llm_stream, "aclose", None)
@@ -2126,6 +2371,11 @@ async def _run_agent_loop_impl(
 
                 if finish_event is None:
                     msg = "LLM stream ended without a finish event"
+                    if child_handoff:
+                        await commit_model_response(Message(role="assistant", content=text_content))
+                        for event in await incomplete_child_handoff(text_content, StopReason.ERROR, msg):
+                            yield event
+                        return
                     if hook_mgr.hooks:
                         await hook_mgr.fire_error(message=msg, is_fatal=True, exception=None)
                         await hook_mgr.fire_done(stop_reason=StopReason.ERROR, final_content=msg)
@@ -2139,6 +2389,10 @@ async def _run_agent_loop_impl(
                     if finish_event.raw_finish_reason == "content_filter"
                     else finish_event.finish_reason or "stop"
                 )
+                # Some clients synthesize a final event even on upstream EOF.
+                # Preserve usage accounting without treating a missing reason as success.
+                if child_handoff and not finish_event.finish_reason and not finish_event.raw_finish_reason:
+                    finish_reason = "missing_finish"
                 # Build LLMResponse equivalent from streamed data
                 response = LLMResponse(
                     content=text_content,
@@ -2153,13 +2407,38 @@ async def _run_agent_loop_impl(
                     oversized_tool_calls=finish_event.oversized_tool_calls,
                 )
                 discard_placeholder = bool(pending_prefix) and _is_unrequested_ellipsis(response, messages)
-                if pending_prefix and not discard_placeholder:
+                cleaned_content = None
+                if (
+                    "DSML" in pending_prefix
+                    and finish_reason in ("stop", "end_turn") and not response.tool_calls
+                    and not (response.truncated_tool_calls or response.stream_dropped_mid_tool
+                             or response.oversized_tool_calls)
+                ):
+                    cleaned_content = without_textual_tool_call(
+                        response.content, budget_tools_by_name, user_text=_latest_user_text(messages),
+                    )
+                retry_textual_call = (
+                    cleaned_content is not None and not textual_call_retried and not child_handoff
+                    and has_next_step and not plan_approval_gate_enabled
+                    and (max_tool_calls is None or visible_tool_call_total < max_tool_calls)
+                )
+                display_content = response.content
+                if cleaned_content is not None:
+                    display_content = cleaned_content
+                    unsent = display_content[sent_chars:]
+                    if unsent:
+                        yield ContentEvent(content=unsent, _streaming=True)
+                    textual_notice = ("\n\n" if display_content else "") + _TEXTUAL_CALL_NOTICE
+                    if not retry_textual_call:
+                        display_content += textual_notice
+                        yield ContentEvent(content=textual_notice, _streaming=True)
+                elif pending_prefix and not discard_placeholder:
                     yield ContentEvent(content=pending_prefix, _streaming=True)
                 provider_request_id = finish_event.provider_request_id
                 yield LLMOutputEvent(
                     step=step + 1,
-                    content=response.content,
-                    thinking=response.thinking,
+                    content=display_content,
+                    thinking=None if cleaned_content is not None else response.thinking,
                     tool_calls=(
                         [tc.model_dump() for tc in response.tool_calls]
                         if response.tool_calls
@@ -2219,6 +2498,25 @@ async def _run_agent_loop_impl(
                 error_code = error_details.get("code")
                 if isinstance(exc, StreamInterrupted):
                     generated_output |= bool(exc.partial_text or exc.partial_thinking)
+                if child_handoff:
+                    if cancelled():
+                        yield await cancellation_done_event()
+                        return
+                    if error_details["category"] == "content_filter":
+                        raise _ProviderFailure(ErrorEvent(
+                            message=str(error_details["message"]), is_fatal=True, exception=exc,
+                            error_code=error_code, error_category="content_filter", error_details=error_details,
+                        )) from exc
+                    # text_content is only finalized after a clean stream exit.
+                    partial = "".join(text_parts) or (exc.partial_text if isinstance(exc, StreamInterrupted) else "")
+                    if partial.strip():
+                        await commit_model_response(Message(role="assistant", content=partial))
+                        reason = StopReason.INTERRUPTED if isinstance(exc, StreamInterrupted) else StopReason.ERROR
+                        for event in await incomplete_child_handoff(
+                            partial, reason, str(error_details["message"]), details=error_details,
+                        ):
+                            yield event
+                        return
                 if error_details["category"] == "image_count_limit":
                     error_code = "IMAGE_COUNT_LIMIT_EXCEEDED"
                     if cancelled():
@@ -2230,7 +2528,9 @@ async def _run_agent_loop_impl(
                     if (not generated_output and not retried_image_count and callable(limit_images)
                             and type(count) is int and type(limit) is int and count > limit):
                         limit_images(limit)
-                        projection = await prepare_request(messages, input_limit=projection_input_limit)
+                        # A reduced-output request may already use the send
+                        # limit. Count the smaller image set on the same basis.
+                        projection = await prepare_request(messages, allow_headroom=True)
                         retry_manifest = getattr(projection, "image_context", None) or {}
                         retry_count = (retry_manifest.get("requestSize") or {}).get("image_count")
                         if not projection.blocked_reason and type(retry_count) is int and retry_count <= limit:
@@ -2246,23 +2546,34 @@ async def _run_agent_loop_impl(
                         yield await cancellation_done_event()
                         return
                     actual_input = error_details.get("actualInputTokens")
-                    reported_window = error_details.get("contextWindowTokens")
-                    reported_input_limit = error_details.get("inputLimitTokens")
+                    limits.observe(error_details)
+                    token_limit = compaction_target(token_limit)
+                    if initial_context_transition is None:
+                        result_storage.set_context_token_limit(token_limit)
                     rejected_request_input = None
                     if type(actual_input) is int and actual_input > 0:
                         calibration.record(llm, actual_input, request_local_input_tokens)
                         rejected_request_input = RequestInputMeasurement(actual_input, request_local_input_tokens)
                     if not generated_output and reactive_compaction_attempts < MAX_REACTIVE_COMPACTION_ATTEMPTS:
                         reactive_compaction_attempts += 1
-                        if type(reported_window) is int:
-                            reactive_window = min(reported_window, reactive_window or reported_window)
-                        if type(reported_input_limit) is int:
-                            reactive_input_cap = min(reported_input_limit, reactive_input_cap or reported_input_limit)
                         # The failed request may just have changed the route ratio. Recount
                         # its projected input on the same scale as the durable history.
                         projected_tokens = request_input_tokens(
                             provider_request_messages, budget_tools_by_name, llm=llm, calibration=calibration,
                         )
+                        # If only the requested output overflows, spend the first
+                        # bounded retry on a smaller output before rewriting history.
+                        if (reactive_compaction_attempts == 1 and request_output_override
+                                and limits.window is not None and request_max_output
+                                and projected_tokens <= request_limit()
+                                and (rejected_request_input is None or actual_input <= request_limit())
+                                and request_output_room(limits.window, projected_tokens, request_max_output)
+                                < request_max_output):
+                            if context_engine is not None:
+                                projection = await prepare_request(messages, allow_headroom=True)
+                            if context_engine is None or not projection.blocked_reason:
+                                reactive_request_retry = reactive_compaction_attempts
+                                continue
                         fixed_tokens = _calibrated_context_estimate(
                             messages[:1], budget_tools_by_name, llm=llm, calibration=calibration,
                         )
@@ -2273,22 +2584,8 @@ async def _run_agent_loop_impl(
                                                              calibration=calibration)
                         request_reserve = max(extra_tokens + transient_tokens, projected_tokens - history_tokens)
                         tightened_limit = max(fixed_tokens + 768, (projected_tokens - request_reserve) * 4 // 5)
-                        reactive_input_limit = token_limit
-                        if reactive_window is not None:
-                            output_reserve = min(
-                                configured_max_output if type(configured_max_output) is int else 0,
-                                OUTPUT_RESERVE_CAP_TOKENS,
-                            )
-                            observed_room = reactive_window - output_reserve - REQUEST_INPUT_HEADROOM_TOKENS
-                            reactive_input_limit = min(reactive_input_limit, observed_room)
-                        if reactive_input_cap is not None:
-                            # Input-only limits exclude output, so only the request headroom applies.
-                            reactive_input_limit = min(
-                                reactive_input_limit, reactive_input_cap - REQUEST_INPUT_HEADROOM_TOKENS,
-                            )
-                        reactive_input_limit = max(1, reactive_input_limit)
-                        if reactive_window is not None or reactive_input_cap is not None:
-                            tightened_limit = min(tightened_limit, reactive_input_limit - request_reserve)
+                        if limits.window is not None or limits.input_cap is not None:
+                            tightened_limit = min(tightened_limit, token_limit - request_reserve)
                         tightened_limit = max(1, min(tightened_limit, history_token_limit))
                         result, summarization_event = await compact_context(
                             tightened_limit, force=True, estimate_tools=budget_tools_by_name,
@@ -2306,13 +2603,12 @@ async def _run_agent_loop_impl(
                         if result.messages is not None and not result.blocked:
                             append_tool_descriptions(messages)
                             if context_engine is not None:
-                                projection_input_limit = reactive_input_limit
-                                projection = await prepare_request(messages, input_limit=projection_input_limit)
+                                projection = await prepare_request(messages, allow_headroom=True)
                             if context_engine is None or not projection.blocked_reason:
                                 reactive_request_retry = reactive_compaction_attempts
                                 continue
                             error_details["projectionBlockedReason"] = projection.blocked_reason
-                    partial_text = text_content or (exc.partial_text if isinstance(exc, StreamInterrupted) else "")
+                    partial_text = "".join(text_parts) or (exc.partial_text if isinstance(exc, StreamInterrupted) else "")
                     partial_thinking = thinking_content or (exc.partial_thinking if isinstance(exc, StreamInterrupted) else "")
                     if partial_text or partial_thinking:
                         await commit_model_response(Message(
@@ -2322,6 +2618,17 @@ async def _run_agent_loop_impl(
                 elif isinstance(exc, StreamInterrupted):
                     partial_text = exc.partial_text or ""
                     partial_thinking = exc.partial_thinking or ""
+                    if dsml is not None and not placeholder and not cancelled():
+                        streamed = "".join(text_parts)
+                        if sent_chars < len(streamed):
+                            cleaned = without_textual_tool_call(
+                                streamed, budget_tools_by_name, user_text=_latest_user_text(messages),
+                            )
+                            if cleaned is not None:
+                                partial_text = cleaned
+                                streamed = cleaned
+                            if unsent := streamed[sent_chars:]:
+                                yield ContentEvent(content=unsent, _streaming=True)
                     if partial_text or partial_thinking:
                         await commit_model_response(
                             Message(
@@ -2450,13 +2757,21 @@ async def _run_agent_loop_impl(
         if discard_placeholder:
             response = response.model_copy(update={"content": "", "thinking": None})
 
+        # Keep the raw diagnostic above. Preserve an assistant turn and its
+        # usage, but do not feed the malformed command back to the model.
+        if cleaned_content is not None and not response.tool_calls:
+            response = response.model_copy(update={
+                "content": display_content + textual_notice if retry_textual_call else display_content,
+                "thinking": None,
+            })
+
         # ── Suspected-truncation diagnostic (always on) ─────
         # A normal finish ("stop"/"end_turn"/None) with no tool calls but a
         # body that ends mid-thought means the provider likely clipped the
         # turn without admitting it (vs the honest "length" path below).
         # Logged unconditionally — independent of the continuation feature —
         # so the frequency is visible in box-agent-stderr.log for triage.
-        if (
+        suspected_truncation = bool(
             not response.tool_calls
             and response.finish_reason in (None, "stop", "end_turn")
             and response.content
@@ -2465,7 +2780,8 @@ async def _run_agent_loop_impl(
                 response.usage.completion_tokens if response.usage else None,
             )
             and looks_like_truncated_output(response.content)
-        ):
+        )
+        if suspected_truncation:
             # Mask the diagnostic copy before slicing can separate a credential
             # from its label. Continuation and history use the original content.
             _tail = redact_diagnostic_text(response.content).rstrip()[-40:]
@@ -2487,8 +2803,21 @@ async def _run_agent_loop_impl(
         invalid_tool_ids = not valid_tool_call_ids(response.tool_calls or ())
         receipt_response = None
         model_receipts = {}
-        if (not invalid_tool_ids
-                and response.finish_reason not in {"provider_stale", "length", "max_tokens", "content_filter"}
+        incomplete_handoff = (
+            child_handoff
+            and not (response.tool_calls or response.truncated_tool_calls or response.oversized_tool_calls)
+            and (
+                response.finish_reason == "missing_finish"
+                # A child hands partial evidence back without requesting any
+                # continuation. Preserve that warning even when retries are off.
+                or suspected_truncation
+                or (response.content.strip() and response.finish_reason not in {"stop", "end_turn", "stop_sequence"})
+            )
+        )
+        if (not invalid_tool_ids and not incomplete_handoff
+                and response.finish_reason not in {
+                    "provider_stale", "missing_finish", "length", "max_tokens", "content_filter",
+                }
                 and not (response.truncated_tool_calls or response.stream_dropped_mid_tool or response.oversized_tool_calls)
                 and ((response.content or "").strip() or response.tool_calls)):
             if callable(on_response_received):
@@ -2513,12 +2842,19 @@ async def _run_agent_loop_impl(
 
         if assistant_msg.usage is not None and request_usage_snapshot is not None and assistant_msg.usage.context_tokens > 0:
             assistant_msg.usage = assistant_msg.usage.model_copy()
+            # Provider totals include the original reply. Compare later edits
+            # with that version, without persisting the rejected invocation.
+            measured_reply = assistant_msg
+            if cleaned_content is not None:
+                measured_reply = assistant_msg.model_copy(update={
+                    "content": text_content, "thinking": thinking_content or None,
+                })
             assistant_msg.usage._request_snapshot = replace(
                 request_usage_snapshot,
-                local_reply_tokens=_local_message_tokens(assistant_msg, context_text_counter(llm)),
+                local_reply_tokens=_local_message_tokens(measured_reply, context_text_counter(llm)),
             )
 
-        if response.finish_reason == "content_filter":
+        if response.finish_reason == "content_filter" or (child_handoff and response.finish_reason == "refusal"):
             await commit_model_response(assistant_msg)
             msg = "模型输出触发内容安全拦截，本轮未完成。"
             if hook_mgr.hooks:
@@ -2545,6 +2881,20 @@ async def _run_agent_loop_impl(
         ):
             pending_transient_followup_blocks.clear()
             pending_transient_followup_tokens = 0
+
+        if incomplete_handoff:
+            await commit_model_response(assistant_msg)
+            capped = response.finish_reason in {"length", "max_tokens"}
+            reason = StopReason.MAX_TOKENS if capped else StopReason.INTERRUPTED
+            if capped:
+                error = "Child handoff reached the output limit."
+            elif suspected_truncation:
+                error = "Child handoff appears to end mid-sentence. Verify the partial answer."
+            else:
+                error = f"Child handoff stream interrupted ({response.finish_reason})."
+            for event in await incomplete_child_handoff(response.content, reason, error):
+                yield event
+            return
 
         if response.finish_reason == "provider_stale":
             has_partial_content = bool(response.content.strip())
@@ -2801,6 +3151,7 @@ async def _run_agent_loop_impl(
 
             if (
                 not visible_text
+                and (not child_handoff or truncated_tool_call_retries == 0)
                 and truncated_tool_call_retries < max_truncated_tool_call_retries
             ):
                 truncated_tool_call_retries += 1
@@ -2812,13 +3163,13 @@ async def _run_agent_loop_impl(
                     call_kind == "subagent_step" and response.thinking and not stream_dropped
                     and not invalid_tool_ids and not has_tool_attempt
                 )
-                if retry_without_thinking:
+                if retry_without_thinking and not child_handoff:
                     yield MessageInjection(
                         InjectionKind.TASK_CONTINUATION,
                         "Your previous output limit was exhausted before any answer or action. "
                         "Take one concrete tool action now or give a concise result using available evidence.",
                     ).apply(messages)
-                if not stream_dropped and hasattr(llm, "set_ephemeral_max_output_tokens"):
+                if not child_handoff and not stream_dropped and hasattr(llm, "set_ephemeral_max_output_tokens"):
                     if accepts_request_output_tokens(llm, allow_kwargs=False):
                         pending_output_boost = boosted
                     else:
@@ -2830,7 +3181,7 @@ async def _run_agent_loop_impl(
                     max_truncated_tool_call_retries,
                     stream_dropped,
                     has_broken_tool_call,
-                    None if stream_dropped else boosted,
+                    None if stream_dropped or child_handoff else boosted,
                     response.usage.completion_tokens if response.usage else None,
                     provider_request_id,
                 )
@@ -2857,7 +3208,7 @@ async def _run_agent_loop_impl(
             if usage is not None:
                 diag_parts.append(f"completion_tokens={usage.completion_tokens}")
                 diag_parts.append(f"total_tokens={usage.total_tokens}")
-            requested_max = getattr(llm, "max_output_tokens", None)
+            requested_max = request_max_output if child_handoff else getattr(llm, "max_output_tokens", None)
             if requested_max is not None:
                 diag_parts.append(f"requested_max_tokens={requested_max}")
             if provider_request_id:
@@ -2911,10 +3262,11 @@ async def _run_agent_loop_impl(
         provider_stale_recoveries = 0
 
         # ── Receipt delivered with the final reply ─────────
-        # A lone execution receipt is the turn's last action: run it and, once
-        # accepted, end the turn on the reply text of the same response (or the
+        # A lone execution receipt normally ends the turn. If accepted without
+        # pending feedback, use the reply text of the same response (or the
         # receipt's summary when there is none) instead of asking the model
         # again just to repeat what it reported.
+        accepted_receipt = False
         receipt_calls = (
             prepared_tools.canonicalize_calls(response.tool_calls)
             if response.tool_calls else []
@@ -2923,7 +3275,7 @@ async def _run_agent_loop_impl(
             len(receipt_calls) == 1
             and receipt_calls[0].function.name == EXECUTION_RESULT_TOOL_NAME
             and EXECUTION_RESULT_TOOL_NAME in tools
-            and not step_budget_exhausted
+            and not step_budget_exhausted and not child_handoff
             and not plan_approval_gate_enabled
         ):
             if not await run_checkpoint():
@@ -2955,16 +3307,18 @@ async def _run_agent_loop_impl(
             if (
                 EXECUTION_RESULT_TOOL_NAME in receipt_summary.successful_tools
                 and receipt_reply
+                and not receipt_summary.repair_guidance
                 and not cancelled()
             ):
                 # Accepted: the reply already streamed is the final answer.
                 # Without one, show the receipt's summary as the reply.
+                accepted_receipt = True
                 if not response.content.strip():
                     messages.append(Message(role="assistant", content=receipt_reply))
                     yield ContentEvent(content=receipt_reply)
                 response = response.model_copy(update={"tool_calls": None, "content": receipt_reply})
             else:
-                # Rejected (or cancelled): the model sees the reason and retries.
+                # Let the model handle feedback before displaying a fallback summary.
                 elapsed = perf_counter() - step_start
                 total = perf_counter() - run_start
                 yield StepEnd(step=step + 1, elapsed_seconds=elapsed, total_elapsed_seconds=total)
@@ -2974,10 +3328,19 @@ async def _run_agent_loop_impl(
 
         # ── No tool calls → done (or continue if injected) ──
         if not response.tool_calls:
-            pending = getattr(tools.get("sub_agent"), "has_uncollected_jobs", None)
+            jobs = current_jobs() if not nested else None
             reminder = None
-            if (not step_budget_exhausted and not collection_reminder_sent
-                  and callable(pending) and pending() is True):
+            if retry_textual_call and not cancelled():
+                textual_call_retried = True
+                reminder = MessageInjection(
+                    InjectionKind.OUTPUT_RECOVERY,
+                    "The last reply printed a tool invocation as text. Nothing in it ran. "
+                    "Continue from verified results. If a tool is needed, use the provided "
+                    "structured tool interface. Never repeat completed or uncertain writes. "
+                    "If unable to proceed, explain what remains undone.",
+                )
+            if (reminder is None and not step_budget_exhausted and not collection_reminder_sent
+                  and jobs is not None and jobs.pending):
                 collection_reminder_sent = True
                 reminder = MessageInjection(
                     InjectionKind.BUDGET,
@@ -3001,17 +3364,27 @@ async def _run_agent_loop_impl(
                 )
                 continue
 
-            # Check inject queue — if messages are pending, continue
-            # the loop so the LLM sees them on the next iteration.
+            # While jobs are running, silence or partial text can mean "wait".
+            # Only evaluate final-answer retries after processing pending work.
             async for event in apply_local_replies(step):
                 yield event
-            if inject_queue and not inject_queue.empty():
-                elapsed = perf_counter() - step_start
-                total = perf_counter() - run_start
-                if hook_mgr.hooks:
-                    await hook_mgr.fire_step_end(step=step + 1, elapsed_seconds=elapsed, total_elapsed_seconds=total)
-                yield StepEnd(step=step + 1, elapsed_seconds=elapsed, total_elapsed_seconds=total)
-                continue
+            waiting_for_jobs = _has_pending_turn_jobs()
+            if not cancelled() and not _has_queued_injections() and waiting_for_jobs:
+                async for park_event in _park_for_background_jobs(step + 1):
+                    yield park_event
+                if not await run_checkpoint():
+                    yield await cancellation_done_event()
+                    return
+                async for event in apply_local_replies(step):
+                    yield event
+            needs_continuation = (
+                truncation_continuation_enabled
+                and not child_handoff and not step_budget_exhausted
+                and truncation_continuations < max_truncation_continuations
+                and suspected_truncation
+            )
+            # New input takes priority over both retries and delivery checks.
+            resume = cancelled() or _has_queued_injections() or _has_pending_turn_jobs()
 
             # ── Suspected-truncation continuation (opt-in) ──
             # The provider reported a normal finish with no tool calls, but
@@ -3020,18 +3393,7 @@ async def _run_agent_loop_impl(
             # is already appended above, and we do NOT emit a DoneEvent, so
             # the continuation streams into the same prompt turn. Skipped for
             # short replies (legitimately end without punctuation).
-            if (
-                truncation_continuation_enabled
-                and not step_budget_exhausted
-                and truncation_continuations < max_truncation_continuations
-                and response.finish_reason in (None, "stop", "end_turn")
-                and response.content.strip()
-                and reply_is_substantial(
-                    len(response.content.strip()),
-                    response.usage.completion_tokens if response.usage else None,
-                )
-                and looks_like_truncated_output(response.content)
-            ):
+            if not resume and needs_continuation:
                 truncation_continuations += 1
                 tail = response.content.rstrip()[-40:]
                 cont_text = truncation_continuation_text(tail)
@@ -3045,7 +3407,7 @@ async def _run_agent_loop_impl(
                 yield StepEnd(step=step + 1, elapsed_seconds=elapsed, total_elapsed_seconds=total)
                 continue
 
-            if visible_tool_call_total > 0 and not response.content.strip():
+            if not resume and visible_tool_call_total > 0 and not response.content.strip():
                 if (
                     not empty_final_answer_retry_injected
                     and has_next_step
@@ -3098,46 +3460,48 @@ async def _run_agent_loop_impl(
                     elapsed_seconds=elapsed,
                     total_elapsed_seconds=total,
                 )
-                yield ErrorEvent(message=_EMPTY_FINAL_ANSWER_ERROR, is_fatal=True)
+                yield ErrorEvent(
+                    message=_EMPTY_FINAL_ANSWER_ERROR, is_fatal=True,
+                    error_code="EMPTY_CHILD_HANDOFF" if child_handoff else None,
+                )
                 yield DoneEvent(
                     stop_reason=StopReason.ERROR,
                     final_content=_EMPTY_FINAL_ANSWER_ERROR,
                 )
                 return
 
-            # A text-only reply ends the turn (Claude Code / Codex parity); no
-            # model judge is asked whether the answer stopped early.
-            # Re-enter the cancellation/queue handlers before ending the turn,
-            # so input that arrived with the final answer reaches the next step.
-            async for event in apply_local_replies(step):
-                yield event
-            if cancelled() or (inject_queue is not None and not inject_queue.empty()):
-                elapsed = perf_counter() - step_start
-                total = perf_counter() - run_start
-                if hook_mgr.hooks:
-                    await hook_mgr.fire_step_end(
-                        step=step + 1,
-                        elapsed_seconds=elapsed,
-                        total_elapsed_seconds=total,
-                    )
-                yield StepEnd(
-                    step=step + 1,
-                    elapsed_seconds=elapsed,
-                    total_elapsed_seconds=total,
-                )
-                continue
             # Capability checks are deterministic and cannot be waived by a
             # completion claim or a serialized tool result.
             # A budget wrap-up reports partial work; it does not claim completion.
-            if plan_approval_gate_enabled and not step_budget_exhausted:
-                # A proposal is not a completed delivery. Resume checks after consent.
-                await run_session_write(session_log, completion_checks.suspend)
-            completion_issues = (
-                [] if step_budget_exhausted or plan_approval_gate_enabled else await completion_checks.check()
-            )
-            async for event in apply_local_replies(step):
-                yield event
-            if cancelled() or (inject_queue is not None and not inject_queue.empty()):
+            completion_issues = None
+            if not resume:
+                if plan_approval_gate_enabled and not step_budget_exhausted:
+                    # A proposal is not a completed delivery. Resume checks after consent.
+                    await run_session_write(session_log, completion_checks.suspend)
+                elif not step_budget_exhausted:
+                    completion_issues = await completion_checks.check(defer_when=_has_user_followup)
+                async for event in apply_local_replies(step):
+                    yield event
+                resume = cancelled() or _has_queued_injections() or _has_pending_turn_jobs()
+            if resume:
+                # This marks a reply boundary only. Delivery checks apply to
+                # the task after the new input has been handled.
+                after_answer = (
+                    _has_user_followup() and not cancelled()
+                    and (accepted_receipt or response.finish_reason in ("stop", "end_turn"))
+                    and bool(response.content.strip()) and cleaned_content is None
+                    and not needs_continuation and not step_budget_exhausted and not plan_approval_gate_enabled
+                    and not waiting_for_jobs and not _has_pending_turn_jobs()
+                    and not (jobs is not None and jobs.pending)
+                )
+                elapsed = perf_counter() - step_start
+                total = perf_counter() - run_start
+                if hook_mgr.hooks:
+                    await hook_mgr.fire_step_end(step=step + 1, elapsed_seconds=elapsed, total_elapsed_seconds=total)
+                yield StepEnd(
+                    step=step + 1, elapsed_seconds=elapsed, total_elapsed_seconds=total,
+                    accepted_receipt=accepted_receipt and after_answer,
+                )
                 continue
             if completion_issues:
                 message = "Completion blocked: " + "\n".join(
@@ -3179,11 +3543,27 @@ async def _run_agent_loop_impl(
                     yield DoneEvent(stop_reason=StopReason.ERROR, final_content=response.content)
                     return
 
+            # A completion repair or queued input may still have recovered
+            # the call above. Only flag the reply that actually ends the turn.
+            if cleaned_content is not None and not nested and not cancelled():
+                if hook_mgr.hooks:
+                    await hook_mgr.fire_error(message=_TEXTUAL_CALL_NOTICE, is_fatal=False, exception=None)
+                yield ErrorEvent(
+                    message=_TEXTUAL_CALL_NOTICE, is_fatal=False, error_code="COMPLETION_GATE_UNSATISFIED",
+                )
             elapsed = perf_counter() - step_start
             total = perf_counter() - run_start
             stop_reason = StopReason.MAX_STEPS if step_budget_exhausted else StopReason.END_TURN
             if hook_mgr.hooks:
                 await hook_mgr.fire_step_end(step=step + 1, elapsed_seconds=elapsed, total_elapsed_seconds=total)
+            # Only classify a failed text-call recovery once the child actually
+            # finishes. Queued input and completion repairs above can still recover.
+            if nested and cleaned_content is not None:
+                yield StepEnd(step=step + 1, elapsed_seconds=elapsed, total_elapsed_seconds=total)
+                for event in await incomplete_child_handoff(response.content, StopReason.ERROR, _TEXTUAL_CALL_NOTICE):
+                    yield event
+                return
+            if hook_mgr.hooks:
                 await hook_mgr.fire_done(stop_reason=stop_reason, final_content=response.content)
             # Extract memory at agent loop end (background)
             if memory_extractor:
@@ -3194,7 +3574,10 @@ async def _run_agent_loop_impl(
                         turn_id=memory_turn_id,
                     )
                 )
-            yield StepEnd(step=step + 1, elapsed_seconds=elapsed, total_elapsed_seconds=total)
+            yield StepEnd(
+                step=step + 1, elapsed_seconds=elapsed, total_elapsed_seconds=total,
+                accepted_receipt=accepted_receipt,
+            )
             proposal = await _build_proposal_event_with_plan()
             if proposal is not None:
                 yield proposal
@@ -3219,11 +3602,11 @@ async def _run_agent_loop_impl(
         # per-call preparation, scheduling, permission continuation and results.
         control = ToolStepControl(
             step=step + 1,
-            allowed_names=frozenset() if step_budget_exhausted or plan_approval_gate_enabled else None,
+            allowed_names=frozenset() if child_handoff or step_budget_exhausted or plan_approval_gate_enabled else None,
             blocked_reason=(
                 near_limit_wrapup_text(step, max_steps)
                 if max_steps is not None and step_budget_exhausted
-                else _PLAN_APPROVAL_SKIP_MESSAGE
+                else child_blocked_reason if child_handoff else _PLAN_APPROVAL_SKIP_MESSAGE
             ),
             pending_followup_tokens=pending_transient_followup_tokens,
         )
@@ -3233,13 +3616,6 @@ async def _run_agent_loop_impl(
                 if isinstance(record, ToolStepSummary):
                     tool_summary = record
                 else:
-                    if not receipt_tool_exposed and event_reports_file_change(record):
-                        # A changed file (here or in a child agent) is when the prompt asks for
-                        # a receipt; make the deferred tool direct instead of a search away.
-                        receipt_tool_exposed = True
-                        require_receipt = getattr(tool_exposure_manager, "require_local_tools", None)
-                        if callable(require_receipt) and EXECUTION_RESULT_TOOL_NAME in tools:
-                            require_receipt((EXECUTION_RESULT_TOOL_NAME,))
                     yield record
         if cancelled():
             _cleanup_incomplete_messages(messages)
@@ -3366,6 +3742,8 @@ async def _run_agent_loop_impl(
     proposal = await _build_proposal_event_with_plan()
     if proposal is not None:
         yield proposal
+    if nested:
+        yield ErrorEvent(message=msg, is_fatal=True)
     yield DoneEvent(stop_reason=StopReason.MAX_STEPS, final_content=msg)
 
 
@@ -3522,7 +3900,7 @@ async def run_agent_loop(
     max_parallel_tools: int = 8,
     parallel_tool_timeout_seconds: float | None = 900.0,
     provider_stale_seconds: float | None = None,
-    truncation_continuation_enabled: bool = True,
+    truncation_continuation_enabled: bool = False,
     max_truncation_continuations: int = 3,
     max_truncated_tool_call_retries: int = 3,
     truncated_tool_call_boost_cap: int = 32768,

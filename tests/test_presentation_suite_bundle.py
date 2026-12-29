@@ -197,6 +197,7 @@ def source_repo(tmp_path, monkeypatch):
     monkeypatch.setitem(sync.__globals__, "_windows_compat_overlay", lambda _, data: data)
     monkeypatch.setitem(sync.__globals__, "_canvas_dimensions_overlay", lambda _, data: data)
     monkeypatch.setitem(sync.__globals__, "_runtime_fonts_overlay", lambda _, data: data)
+    monkeypatch.setitem(sync.__globals__, "_background_job_tools_overlay", lambda _, data: data)
     repo = tmp_path / "upstream"
     repo.mkdir()
     subprocess.run(["git", "init", "-q", str(repo)], check=True)
@@ -242,7 +243,7 @@ def test_refresh_removes_only_fonts_that_already_moved_to_runtime(tmp_path):
     namespace = runpy.run_path(str(REPO / "scripts/sync_presentation_suite.py"))
     refresh = namespace["refresh_host_overlays"]
     source = json.loads((SUITE / "source.json").read_text())
-    source["overlays"] = source["overlays"][:-1]
+    source["overlays"] = source["overlays"][:source["overlays"].index("runtime-fonts")]
     relative = "fonts/OFL-1.1.txt"
     original = (REPO / "box_agent/assets" / relative).read_bytes()
     file = tmp_path / relative
@@ -467,12 +468,14 @@ def test_full_sync_also_applies_image_recovery_policy(source_repo, tmp_path, mon
     "skills/sn-ppt-standard/SKILL.md",
     "skills/sn-ppt-standard/references/box-agent-tool-contract.md",
 ])
-def test_image_recovery_overlay_rejects_unreviewed_source(relative):
+def test_standard_instruction_overlays_reject_unreviewed_source(relative):
     with pytest.raises(ValueError, match="needs review"):
         _image_recovery_overlay()["apply"](relative, b"changed upstream policy\n")
+    with pytest.raises(ValueError, match="needs review"):
+        _sync_function().__globals__["_background_job_tools_overlay"](relative, b"changed upstream policy\n")
 
 
-def _chromium_preparation_sources():
+def _presentation_instruction_sources():
     overlay = runpy.run_path(str(REPO / "scripts/presentation_suite_overlays/host_chromium_preparation.py"))
     sources = {}
     for relative, replacements in overlay["REPLACEMENTS"].items():
@@ -480,13 +483,18 @@ def _chromium_preparation_sources():
         for old, new in reversed(replacements):
             assert text.count(new) == 1, relative
             text = text.replace(new, old, 1)
+        if relative == "skills/sn-ppt-standard/SKILL.md":
+            text = text.replace("sub_agent(task, run_in_background)",
+                                "sub_agent(title, task, skills, required_tools, files, write_scope, budget)")
+            text = text.replace("在 `task` 中列出独占输出路径", "使用精确 `write_scope`")
+            text = text.replace("路径、`task` 规则", "路径、`files/write_scope` 规则")
         sources[relative] = text.encode()
     return overlay, sources
 
 
-def test_chromium_preparation_refresh_is_reproducible_and_rejects_drift(tmp_path):
+def test_chromium_and_tool_refresh_is_reproducible_and_rejects_drift(tmp_path):
     sync = runpy.run_path(str(REPO / "scripts/sync_presentation_suite.py"))
-    overlay, sources = _chromium_preparation_sources()
+    overlay, sources = _presentation_instruction_sources()
     files = {}
     for relative, data in sources.items():
         target = tmp_path / relative
@@ -513,10 +521,12 @@ def test_chromium_preparation_refresh_is_reproducible_and_rejects_drift(tmp_path
             overlay["apply"](relative, b"unreviewed upstream source")
 
 
-def test_full_sync_applies_chromium_preparation(source_repo, tmp_path, monkeypatch):
+def test_full_sync_applies_chromium_and_tool_instructions(source_repo, tmp_path, monkeypatch):
     sync, repo, _ = source_repo
-    overlay, sources = _chromium_preparation_sources()
+    overlay, sources = _presentation_instruction_sources()
     monkeypatch.setitem(sync.__globals__, "_host_chromium_preparation_overlay", overlay["apply"])
+    monkeypatch.setitem(sync.__globals__, "_background_job_tools_overlay",
+                        _sync_function().__globals__["_background_job_tools_overlay"])
     for relative, data in sources.items():
         target = repo / relative
         target.parent.mkdir(parents=True, exist_ok=True)
@@ -528,6 +538,7 @@ def test_full_sync_applies_chromium_preparation(source_repo, tmp_path, monkeypat
     destination = tmp_path / "regenerated"
     result = sync(repo, revision, destination)
     assert "host-chromium-preparation" in result["overlays"]
+    assert "background-job-tools" in result["overlays"]
     for relative in sources:
         expected = (SUITE / relative).read_bytes()
         assert (destination / relative).read_bytes() == expected

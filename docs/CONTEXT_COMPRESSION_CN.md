@@ -153,7 +153,7 @@ Session Log 恢复后也执行相同检查。
 
 - 已采用 `model_context` 的成功结果在消息上记录预算豁免。
 - `read_file`、`query_jsonl`、`search_files` 通过 Infinity 明确退出，它们分别依赖行/字符分页、cursor/结构化摘要、结果数/字符分页；
-- `bash`、`bash_output` 也通过 Infinity 退出，因为工具内部已经执行一次 50,000 字符的 40% head + 60% tail 截断。
+- `bash`、`job_output`、`job_kill` 也通过 Infinity 退出，因为工具内部已经执行一次 50,000 字符的 40% head + 60% tail 截断。
 
 读取类工具成功返回的页面跳过单条长度检查，避免每个普通分页结果都落盘后又诱导模型重新读取。Infinity 只退出这条即时检查；当多个并行结果的合计内容超过请求总预算时，聚合检查仍可外置其中最大的页面。工具也可通过 `ToolResult.persistence_content` 请求统一落盘完整内容。
 
@@ -242,15 +242,16 @@ autoCompactThreshold = int(0.8 * (context_window - output_reserve))
 256,000 tokens 的窗口配合 64,000 tokens 的输出上限，阈值为 188,800 tokens。
 1,000,000 tokens 的窗口配合 100,000 tokens 的输出上限，阈值为 784,000 tokens。
 
-主模型窗口已知时，发送前从窗口扣除本次投影输入和 1,024 tokens 的组装余量，计算可用
-输出空间，并以 `output_reserve` 为下限。本次输出上限取适用的输出额度与可用空间的较小值。
+`output_reserve` 用于计算提前压缩的目标。主模型窗口已知时，发送前从窗口扣除完整投影
+输入，再留出最多 1,024 tokens 的估算余量，余量不超过剩余空间的一半。本次输出上限取
+适用的输出额度与可用空间的较小值，可以低于预留值。提前压缩需要有损回退时，先按发送上限
+复核原始请求，能放下就保留原文。
 Anthropic 和 OpenAI 兼容客户端仅在当前请求应用覆盖值。Anthropic 会按有效输出上限重算
 thinking 预算，确保低于本次输出上限。窗口未知时使用配置的输出额度。辅助请求沿用各自的
 输出上限。
 
 子 Agent 在实际模型路由完成后使用同一公式。`sub_agent_token_limit` 默认 `null`
-（自动），显式正数仅作为额外上限；Skill 预检、子循环及预取后的 batch_files
-完整请求共用该子模型推导的额度，并发子任务不共享可变的派生预算。
+（自动），显式正数仅作为额外上限。并发子任务各自推导自己的上下文预算。
 
 ACP 模型绑定可以通过当前所选模型的 `contextWindow` 和 `maxTokens` 覆盖这两个值。Agent 在创建会话时推导输入阈值，并在轮次之间切换模型绑定时重新计算。绑定缺少能力声明时，使用适用于当前模型的 profile、客户端、目录或 `config.yaml` 配置。
 
@@ -303,7 +304,7 @@ Session Log 的私有 `contextUsage` 元数据保存快照指纹和聚合计数�
 文本计数器。
 
 收到带输入 usage 的主模型响应后，直接用真实输入 token 数除以本次请求的本地估算值，得到当前路由的校准系数。
-完整输入、usage 后增量、重建历史和输出余量都用 `ceil(本地估算 × 当前路由比例)` 与窗口或预算比较。provider 已计量的 usage 直接使用。摘要预检使用摘要路由的比例。最近消息 15k、普通用户原文单条 2k/合计 10k、Skill 单个 5k/合计 25k、兜底 12k 都用本地 token 计数。可从 provider 的上下文
+完整输入、usage 后增量、重建历史和输出余量都用 `ceil(本地估算 × 当前路由比例)` 与窗口或预算比较。provider 已计量的 usage 直接使用。摘要预检使用摘要路由的比例。最近消息 15k、普通用户原文单条 2k/合计 10k、兜底 12k 都用本地 token 计数。可从 provider 的上下文
 超限错误解析实际输入 token 数时，也用于校准。比例初始为 `1.0`，在当前会话内存中保存。
 
 运行预算受当前客户端和匹配目录项的已知窗口约束。ACP 优先使用绑定显式传入的
@@ -357,19 +358,18 @@ system
 Goal、Plan 和 Todo 通过无副作用的 `compaction_state` 契约提供状态，按该顺序共享
 12,000 字符预算。每个区块为后续区块预留空间，未用额度顺延。
 
-压缩会按最近交付时间倒序恢复曾实际交付给模型的 Skill。当前 Skill 的 revision、source 和
-path 须通过校验。`[Invoked Skills]` 提示模型以这些 Skill 为参考，避免重复一次性初始化。
-每个 Skill 区块最多 5,000 tokens，整条消息最多 25,000 tokens。正文截断时提示通过
-`get_skill` 读取其余内容。版本过期或正文放不下时保留名称和路径。append-only 模式和普通
-模式按可见区间记账，已通过 system 后缀生效的 Skill 跳过重复恢复。共享前缀请求保留历史 Skill 工具返回，运行时注入的 Skill 正文可以转为回执。普通请求的 100,000 字符引用预算继续生效。[Skill Engine](design/skill-engine.md)
+压缩只保留已经交付给模型的 Skill 内容。优先保留本轮选中、待恢复、已读或复用的 Skill 及其必要依赖，再考虑其他历史 Skill。每组内按最近交付时间倒序排列。依赖关系只影响排序，未读的内容不会自动加入。
+根据当前输入上限、预留空间和校准后的历史用量计算剩余空间。已读片段能完整放下就保留。放不下或与当前内存目录中的来源、路径、版本不匹配时，尽量保留名称和路径，由模型按需调用 `get_skill`。路径也放不下时跳过该条目。压缩不为检查更新而重新读盘。
+`[Invoked Skills]` 提示模型参考已读内容，避免重复一次性初始化。append-only 模式和普通
+模式按可见区间记账，已通过 system 后缀生效的 Skill 跳过重复恢复。共享前缀请求保留历史 Skill 工具返回，运行时注入的 Skill 正文可以转为回执。普通请求自动注入的 100,000 字符预算保持不变。[Skill Engine](design/skill-engine.md)
 
 ### 重建请求超预算时的降级顺序
 
 初次选择窗口后，Box-Agent 按以下顺序腾出空间。每次移除一项后都重新组装请求，
 包括 Skill 恢复、工具说明和日期，再重新估算输入 tokens，满足目标后立即停止。
 
-1. 从最早的完整 assistant 轮次开始删除。切点向后移动，离开最近窗口的任务输入进入摘要内的原文条目。
-2. 从最早调用的 Skill 开始逐个移除正文，保留名称、路径和重读提示。
+1. 先移除优先级最低的 Skill 正文，空间允许时保留名称、路径和重读提示。
+2. 从最早的完整 assistant 轮次开始删除。切点向后移动，离开最近窗口的任务输入进入摘要内的原文条目。
 3. 从最早的普通用户原文条目开始移除。最新任务输入与完整摘要正文始终保留。
 4. 依次移除 Todo、Plan、Goal。
 
@@ -400,7 +400,9 @@ path 须通过校验。`[Invoked Skills]` 提示模型以这些 Skill 为参考�
 
 常规兜底有省略时，在末尾放一条 `role="user", source="runtime", runtime_kind="compaction_notice"` 消息。能定位日志和受影响的 seq 时，给出区间和 `session.jsonl` 绝对路径；缺少定位信息时只说明发生了省略。只有当前任务需要早期信息时才查询这些区间，优先用 `query_jsonl`，否则用 `read_file` 分页读取。兜底头部和通知的 `omitted_ranges` 保存前次省略与本次新增区间的并集，后续兜底直接读取该字段。全部内容均保留时省去末尾通知。摘要和兜底均只写一条头部。旧日志内的工作流 checkpoint 和中途注入文本也会在原位置回放。
 
-主请求在产生输出前被拒绝，允许对该请求最多做两次反应式压缩。任一成功响应都会复位次数，包括没有 usage 的工具调用响应。报错中的实际输入可用于校准。报错给出的上限分两类，解析时保留类型：总窗口型（输入与 max_tokens 合计，如 OpenAI `maximum context length`）按 provider tokens 收紧输入预算，扣除输出预留，并在本次运行余下的请求里参与 max_tokens 收紧；输入上限型（只限制输入，如 `Range of input length should be [1, N]`、`maximum input length is N`）只收紧输入预算，不扣输出预留，也不影响 max_tokens。用尽后返回 `CONTEXT_INPUT_BUDGET_EXCEEDED` 和 `reactiveCompactionAttempts`。已有部分输出时保留并结束本轮。
+主请求在产生输出前被拒绝时，每个请求最多有两次超限恢复机会。若仅输出额度过大，第一次可直接降低额度重试。任一成功响应都会复位次数，包括没有 usage 的工具调用响应。报错中的实际输入可用于校准。
+
+会话在内存中按接口和模型记录服务端明确报告的上限，后续轮次和同路由的摘要会复用它，用户配置更小时仍按配置执行。总窗口限制输入和输出之和。按获知的窗口计算提前压缩目标时，输出预留最多占窗口一半。纯输入上限只约束输入，不扣输出预留，也不收紧 `max_tokens`。用尽恢复次数后返回 `CONTEXT_INPUT_BUDGET_EXCEEDED` 和 `reactiveCompactionAttempts`。已有部分输出时保留并结束本轮。
 
 快速回填在同一步内只计一次。连续三次在后续一至三步内再次填满时，跳过这次远程摘要，在本地整理后继续。摘要重试计数只在单次压缩内有效。Python 事件记录 `summary_retries`、`head_truncated` 和 `summary_path`，Session Log 对应 `summaryRetries`、`headTruncated` 和 `summaryPath`（`shared`、`independent`、`deterministic`）。`degradation` 记录被移除的轮次、Skill 正文、用户原文条目数及运行时区块。
 

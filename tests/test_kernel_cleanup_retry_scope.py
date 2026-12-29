@@ -5,7 +5,7 @@ from unittest.mock import AsyncMock
 
 from box_agent.run_control import RunControl
 from box_agent.tools.base import bind_tool_cancellation
-from box_agent.tools.jupyter_tool import JupyterSandboxTool
+from box_agent.tools.jupyter_tool import ExecutionStatus, JupyterSandboxTool, KernelResult
 
 
 async def test_kernel_retry_clears_only_the_original_resource_failure(monkeypatch):
@@ -53,9 +53,28 @@ async def test_dead_kernel_replacement_retains_and_closes_its_old_tree(monkeypat
     tool._sessions[tool._session_key("kernel")] = old
     environment = SimpleNamespace(ensure_ready=AsyncMock(), _explicit_python=True)
     monkeypatch.setattr(tool, "_get_sandbox_env", lambda: environment)
-    monkeypatch.setattr(tool, "_start_session", AsyncMock())
+    replacement = SimpleNamespace(
+        workspace=tmp_path, start=AsyncMock(), stop=AsyncMock(), is_alive=lambda: True,
+    )
+    monkeypatch.setattr(tool, "_create_session", lambda *args: replacement)
+    calls = []
+
+    def execute(session, code, timeout):
+        calls.append((session, code))
+        return KernelResult(ExecutionStatus.COMPLETED, "restored", [])
+
+    monkeypatch.setattr(tool, "_execute_session_code", execute)
     result = await tool.execute("print(42)", session_id="kernel")
     assert "KERNEL_DIED" in result.error
     old.stop.assert_awaited_once()
     assert id(old) not in tool._retired_sessions
-    tool._start_session.assert_awaited_once()
+    assert not tool.has_live_kernel and not calls
+    replacement.start.assert_not_awaited()
+    # Let the Agent decide how to recover lost state. Only the next request
+    # should start a new kernel, and only its own code may run.
+    retry = await tool.execute("print('restored')", session_id="kernel")
+    assert retry.success and retry.content == "restored"
+    replacement.start.assert_awaited_once()
+    assert calls == [(replacement, "print('restored')")]
+    await tool.shutdown_owned_sessions()
+    replacement.stop.assert_awaited_once()

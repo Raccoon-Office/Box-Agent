@@ -62,7 +62,8 @@ async def _client(limit, captured):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("stream", [False, True])
-async def test_anthropic_request_output_cap_resizes_thinking_and_does_not_leak(stream):
+@pytest.mark.parametrize("cap,expected_budget", [(1_024, None), (1_651, 1_024), (4_096, 3_072)])
+async def test_anthropic_request_output_cap_resizes_thinking_and_does_not_leak(stream, cap, expected_budget):
     captured = []
     client = await _client(None, captured)
     client.reasoning_effort = "max"
@@ -70,19 +71,22 @@ async def test_anthropic_request_output_cap_resizes_thinking_and_does_not_leak(s
     try:
         if stream:
             events = [event async for event in client.generate_stream(
-                messages, thinking_enabled=True, max_output_tokens=4_096,
+                messages, thinking_enabled=True, max_output_tokens=cap,
             )]
             assert events[-1].type == "finish"
         else:
-            response = await client.generate(messages, thinking_enabled=True, max_output_tokens=4_096)
+            response = await client.generate(messages, thinking_enabled=True, max_output_tokens=cap)
             assert response.content == "seen"
         await client.generate(messages, thinking_enabled=True)
     finally:
         await client.client.close()
 
     first, second = [payload for _, payload in captured]
-    assert first["max_tokens"] == 4_096
-    assert first["thinking"]["budget_tokens"] == 3_072
+    assert first["max_tokens"] == cap
+    if expected_budget is None:
+        assert "thinking" not in first
+    else:
+        assert first["thinking"] == {"type": "enabled", "budget_tokens": expected_budget}
     assert second["max_tokens"] == 16_384
     assert second["thinking"]["budget_tokens"] == 12_288
 

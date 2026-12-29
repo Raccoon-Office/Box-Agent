@@ -284,7 +284,7 @@ async def test_managed_session_keeps_connector_skill_grants_for_parent_and_child
         assert (await catalog_tool.execute(query="pkulaw")).raw_output["skills"] == []
         denied = await skill_tool.execute(skill_name="pkulaw")
         assert not denied.success and "not enabled" in denied.error
-        denied_child = await child_tool.execute(task="Search the law", skills=["pkulaw"], required_tools=[])
+        denied_child = await child_tool._resolve_child_tools()["get_skill"].execute(skill_name="pkulaw")
         assert not denied_child.success
         catalog_update = state.skill_selector.update("pkulaw")
         assert "pkulaw" not in (catalog_update or "")
@@ -299,7 +299,7 @@ async def test_managed_session_keeps_connector_skill_grants_for_parent_and_child
         assert [row["name"] for row in visible] == ["pkulaw"]
         assert visible[0]["available"] is True
         assert (await skill_tool.execute(skill_name="pkulaw")).success
-        allowed_child = await child_tool.execute(task="Search the law", skills=["pkulaw"], required_tools=[])
+        allowed_child = await child_tool._resolve_child_tools()["get_skill"].execute(skill_name="pkulaw")
         assert allowed_child.success
     finally:
         await adapter.aclose()

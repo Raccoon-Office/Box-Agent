@@ -77,13 +77,19 @@ def test_long_body_is_complete_when_budget_allows_and_page_advances_when_not(tmp
     assert "budget" in exhausted.error.lower()
 
 
-def test_revision_change_rejects_stale_page(tmp_path):
+def test_revision_change_keeps_the_loaded_page(tmp_path):
     context, path = make_context(tmp_path)
     context.prepare_request([], budget_chars=50000)
     old = context.read("demo").raw_output["skill_reference"]["revision"]
     path.write_text(path.read_text() + "CHANGED_VERSION\n")
     result = context.read("demo", offset=1, revision=old)
-    assert not result.success and "changed" in result.error.lower()
+    assert result.success and "CHANGED_VERSION" not in result.content
+    assert result.raw_output["skill_reference"]["revision"] == old
+    context.runtime.loader.discover_skills()
+    restarted = context.read("demo", offset=999, revision=old)
+    assert restarted.success and restarted.raw_output["skill_reference"]["offset"] == 0
+    assert "CHANGED_VERSION" in restarted.content
+    assert not context.read("demo", offset=999).success
 
 
 def test_missing_required_returns_diagnostic_without_parent_body(tmp_path):
@@ -321,3 +327,19 @@ def test_multibyte_body_and_status_obey_actual_reference_budget(tmp_path):
     assert page.success and page.raw_output["skill_reference"]["next_offset"] > 0
     added = "".join(block["text"] for block in projection.messages[0].content[1:])
     assert reference_cost(added) + reference_cost(page.model_context) <= 2000
+
+
+def test_shrink_page_prices_the_actual_first_line_before_reporting_exhaustion():
+    from box_agent.skill_context import reference_cost, read_reference
+
+    runtime = skill_runtime.SkillRuntime(None)
+    runtime.register_reference("abcdefghij", "x\nxx\n")
+    context = SkillReferenceContext(runtime)
+    context.prepare_request([], budget_chars=460)
+    result = context.read("abcdefghij", budget_chars=460)
+    assert result.success and reference_cost(result.model_context) == 459
+    metadata, body = read_reference(result.model_context)
+    assert body == "x\n" and metadata["next_offset"] == 1 and not metadata["complete"]
+    assert context._remaining == 1
+    too_small = context.read("abcdefghij", budget_chars=458)
+    assert not too_small.success and too_small.raw_output["code"] == "SKILL_CONTEXT_BUDGET"

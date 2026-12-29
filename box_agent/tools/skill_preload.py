@@ -37,6 +37,11 @@ class AutoLoadedSkillsPrompt:
     changed: bool
 
 
+def explicit_skill_name(user_text: str) -> str | None:
+    match = _EXPLICIT_SKILL_RE.search(user_text)
+    return match.group("name") if match else None
+
+
 def resolve_explicit_skill_invocation(
     skill_loader: SkillLoader | None,
     user_text: str,
@@ -44,10 +49,9 @@ def resolve_explicit_skill_invocation(
     """Resolve an installed, enabled Skill named by a standalone slash token."""
     if skill_loader is None:
         return None
-    match = _EXPLICIT_SKILL_RE.search(user_text)
-    if match is None:
+    requested = explicit_skill_name(user_text)
+    if requested is None:
         return None
-    requested = match.group("name")
     canonical = next(
         (
             name
@@ -56,12 +60,24 @@ def resolve_explicit_skill_invocation(
         ),
         None,
     )
-    if canonical is None:
-        return None
-    skill = skill_loader.get_skill(canonical)
+    skill = skill_loader.get_skill(canonical or requested.casefold())
     if skill is None or skill.broken:
         return None
+    if canonical is None and (skill.source != "builtin" or skill.declared_skill is None):
+        return None
     return skill
+
+
+async def prepare_skill_invocation(
+    loader: SkillLoader | None, text: str, selected: tuple[str, ...] = (),
+) -> Skill | None:
+    """Resolve known slash names case-insensitively and discover newly uploaded ones."""
+    if loader is None:
+        return None
+    explicit = resolve_explicit_skill_invocation(loader, text)
+    name = explicit.name if explicit else explicit_skill_name(text)
+    await loader.prepare_turn((*selected, name) if name else tuple(selected))
+    return resolve_explicit_skill_invocation(loader, text)
 
 
 def strip_auto_loaded_skills(system_prompt: str) -> str:

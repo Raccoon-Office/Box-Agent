@@ -6,6 +6,12 @@ from box_agent.plugins.self_evolve.attribution import SkillVersion
 from box_agent.plugins.self_evolve.models import EXTRACTOR_VERSION
 
 
+# Bound the wait for real log/SQLite I/O on shared runners. The ordering
+# assertions must run while the deliberately stalled operation is still held.
+PROGRESS_TIMEOUT = 10
+STALL_TIMEOUT = 60
+
+
 def fact(fid, skill="sheets", *, version=None, qa="qa", step=1):
     owner = SkillVersion(skill, version or sha256(str(skill).encode()).hexdigest()) if skill else None
     return {"fact_id": fid, "content": fid, "entities": owner.entities if owner else [],

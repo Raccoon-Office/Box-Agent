@@ -125,8 +125,10 @@ def host(tmp_path, monkeypatch):
             pytest.fail("Unexpected operation: " + operation)
         return httpx.Response(200, json={"protocol": 2, "identity_epoch": bootstrap["identity_epoch"], "ok": True, "data": data})
 
-    client = httpx.AsyncClient
-    monkeypatch.setattr(httpx, "AsyncClient", lambda **kwargs: client(transport=httpx.MockTransport(respond), **kwargs))
+    monkeypatch.setattr(
+        "box_agent.desktop_memory.transport.async_http_client",
+        lambda **kwargs: httpx.AsyncClient(transport=httpx.MockTransport(respond), **kwargs),
+    )
     return state
 
 
@@ -1130,20 +1132,11 @@ async def test_hung_preload_is_bounded_and_cancellation_does_not_cancel_main_tas
 @pytest.mark.parametrize("operation", ["read", "write", "edit", "search", "managed_read", "experience_search"])
 def test_desktop_child_delegation_keeps_parent_core_qualification_private(host, operation):
     from dataclasses import replace
-    from box_agent.tools.sub_agent_capabilities import CapabilityResolver, CapabilityFailure, ResolvedCapabilityBundle
-    from tests.test_sub_agent_capabilities import _parse
-
+    from box_agent.tools.sub_agent_capabilities import can_delegate_tool
     manager = backend(host)
     tools = {tool.name: tool for tool in create_memory_tools(manager)}
     name = "memory_" + operation
-    spec = _parse(required_tools=[name])
-    spec = replace(spec, constraints=replace(spec.constraints, network=True))
-    resolved = CapabilityResolver().resolve(spec, parent_tools=tools)
-    if operation in {"read", "write", "edit"}:
-        assert isinstance(resolved, CapabilityFailure)
-    else:
-        assert isinstance(resolved, ResolvedCapabilityBundle)
-        assert resolved.tools[name] is tools[name]
+    assert can_delegate_tool(name, tools[name]) == (operation not in {"read", "write", "edit"})
 
 
 async def test_emoji_full_read_cannot_use_character_division_as_token_capacity(host):

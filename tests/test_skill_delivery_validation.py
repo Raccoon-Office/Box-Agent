@@ -359,7 +359,7 @@ def test_independent_group_totals_catch_swapped_adjustments_with_a_balanced_ledg
     check["全部"] = {"ranges": [[title, "D2:D3"]], "expected": sum(expected), "formulas": True}
     manifest = tmp_path / "expect.json"
     manifest.write_text(json.dumps(check))
-    args = [SKILLS / "document-skills/xlsx/scripts/validate_xlsx.py", path, "--expect", manifest]
+    args = [SKILLS / "data-analysis-workflow/scripts/validate_xlsx.py", path, "--expect", manifest]
     issues = json.loads(invoke(tmp_path, *args, rc=1))["issues"]
     assert len(issues) == 2 and all(item["code"] == "total_mismatch" for item in issues)
     for i in (2, 3):

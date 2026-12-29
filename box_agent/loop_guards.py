@@ -40,7 +40,6 @@ _DEFAULT_TOOL_LIMITS: Final = ToolLimitsConfig()
 
 # Backward-compatible aliases for callers/tests that inspect the shipped
 # defaults. Runtime execution reads the active ToolLimitsConfig instead.
-WEB_SEARCH_BATCH_SIZE: Final = _DEFAULT_TOOL_LIMITS.web_search.batch_size
 WEB_SEARCH_TOTAL_LIMIT: Final = _DEFAULT_TOOL_LIMITS.web_search.total_calls
 DEEP_RESEARCH_WEB_SEARCH_TOTAL_LIMIT: Final = (
     _DEFAULT_TOOL_LIMITS.web_search.deep_research_total_calls
@@ -90,6 +89,198 @@ STREAM_REPEAT_MAX_PATTERN_CHARS: Final[int] = 80
 STREAM_REPEAT_LIMIT: Final[int] = 8
 STREAM_REPEAT_WINDOW_CHARS: Final[int] = 4096
 STREAM_REPEAT_MIN_CHUNKS: Final[int] = 4
+
+
+_DSML_PREFIXES = tuple(
+    f"<{bar}DSML{bar}{name}" for bar in ("｜", "|") for name in ("call", "tool_call", "function_call", "invoke")
+)
+_DSML_INVOKE = (
+    r'<[｜|]DSML[｜|]invoke\s+name\s*=\s*"(?P<name>[^"\n]+)"\s*'
+    r'(?:/>|>\s*(?:</[｜|]DSML[｜|]invoke\s*>|'
+    r'<[｜|]DSML[｜|]parameter\s+name\s*=\s*"[^"\n]+"))'
+)
+_DSML_CALL = (
+    r'(?P<call>(?P<wrapper><[｜|]DSML[｜|](?:(?:tool|function)_)?calls?\s*>\s*)?'
+    + _DSML_INVOKE + r')'
+)
+_LIST_MARKER = r'(?:[-+*]|[0-9]{1,9}[.)])'
+_LIST_ITEM = re.compile(_LIST_MARKER + r'[ \t]+')
+_PENDING_ITEM = re.compile(r'[0-9]{1,9}|' + _LIST_MARKER + r'[ \t]*')
+_DSML_LINES = re.compile(
+    r'^(?P<indent>[ \t]*)(?P<item>' + _LIST_ITEM.pattern + r')?'
+    r'(?:(?P<fence>~{3,}|`{3,})(?P<info>[^\n]*)|' + _DSML_CALL + r'|\S)',
+    re.MULTILINE,
+)
+_DSML_SIBLING = re.compile(r'\s*' + _DSML_INVOKE)
+_DSML_ADJACENT = re.compile(r'[ \t]*' + _DSML_CALL)
+_DSML_WRAPPER_END = r"</[｜|]DSML[｜|](?:(?:tool|function)_)?calls?\s*>"
+# Some malformed replies repeat the opening invoke instead of closing it.
+_DSML_CALL_END = re.compile(
+    r'\s*(?:<[｜|]DSML[｜|]invoke\s+name\s*=\s*"[^"\n]+"\s*>\s*)?' + _DSML_WRAPPER_END
+)
+_DSML_FIELD_END = re.compile(
+    r"(?P<parameter></[｜|]DSML[｜|]parameter\s*>)|</[｜|]DSML[｜|]invoke\s*>|" + _DSML_WRAPPER_END
+)
+_DSML_NEXT_PARAMETER = re.compile(r'\s*<[｜|]DSML[｜|]parameter\s+name\s*=\s*"[^"\n]+"')
+_DSML_INVOKE_END = re.compile(r"\s*</[｜|]DSML[｜|]invoke\s*>")
+# A request for a literal example can legitimately produce unfenced markup.
+# Mentioning a previous DSML failure while asking to continue is not such a request.
+_DSML_EXAMPLE_REQUEST = re.compile(
+    r"(?:(?:\bdsml\s+(?:tool[ -]call\s+)?(?:examples?|samples?|syntax)|\b(?:examples?|samples?)\s+of\s+dsml)"
+    r"(?:,?\s+please)?"
+    r"|dsml\s*(?:[的の]\s*)?(?:(?:调用|呼叫|調用)\s*)?(?:示例|样例|範例|語法|语法|例(?:を見せて(?:ください)?)?))"
+    r"[\s。.!！?？]*\Z",
+    re.IGNORECASE,
+)
+
+
+class _CodeFence:
+    """Keep list indentation across lines, including before a fence opens."""
+
+    def __init__(self) -> None:
+        self.marker = ""
+        self.offset = 0
+
+    def begin_line(self, indent: int) -> None:
+        # A nonblank line outside a list implicitly ends its code block.
+        if indent < self.offset:
+            self.offset = 0
+            self.marker = ""
+
+    def observe(self, match: re.Match[str]) -> None:
+        indent = len(match["indent"].expandtabs(4))
+        self.begin_line(indent)
+        if indent > self.offset + 3:
+            return
+        if match["item"] and not self.marker:
+            self.offset = len((match["indent"] + match["item"]).expandtabs(4))
+        marker, info = match["fence"], match["info"]
+        if not marker:
+            return
+        if self.marker:
+            if not match["item"] and marker.startswith(self.marker) and not info.strip():
+                self.marker = ""
+        elif not (marker.startswith("`") and "`" in info):
+            self.marker = marker
+
+
+class DsmlStreamGuard:
+    """Hold only possible unquoted calls. The loop owns the full response."""
+
+    def __init__(self) -> None:
+        self._fence = _CodeFence()
+        self._fence_line: list[str] = []
+        self._indent: int | None = 0
+        self._pending = ""
+        self._holding = False
+
+    def feed(self, delta: str) -> str:
+        if self._holding:
+            return ""
+        if self._indent is None and not self._fence_line and "\n" not in delta:
+            return delta
+        text = self._pending + delta
+        self._pending = ""
+        start = 0
+        for part in text.split("\n"):
+            end = start + len(part)
+            if self._fence_line:
+                self._fence_line.append(part)
+            elif self._indent is not None:
+                suffix = part.lstrip(" ")
+                self._indent += len(part) - len(suffix)
+                if suffix and not suffix[0].isspace():
+                    self._fence.begin_line(self._indent)
+                max_indent = 3 + self._fence.offset
+                if self._indent <= 3 and not self._fence.marker and suffix:
+                    # A list marker can arrive one character at a time. Hold it
+                    # only until we know whether the item begins with a call.
+                    item = _LIST_ITEM.match(suffix)
+                    body = suffix[item.end():] if item else suffix
+                    if body.startswith(_DSML_PREFIXES):
+                        self._holding = True
+                        return text[:end - len(suffix)]
+                    if end == len(text) and (
+                        _PENDING_ITEM.fullmatch(suffix)
+                        or (body.startswith("<") and any(prefix.startswith(body) for prefix in _DSML_PREFIXES))
+                    ):
+                        self._pending = suffix
+                        return text[:end - len(suffix)]
+                if self._indent <= max_indent and suffix and suffix[0] in "~`-+*0123456789\t":
+                    self._fence_line.append(" " * self._indent + suffix)
+                if suffix or self._indent > max_indent:
+                    self._indent = None
+            if end < len(text):
+                if self._fence_line:
+                    match = _DSML_LINES.match("".join(self._fence_line))
+                    if match:
+                        self._fence.observe(match)
+                    self._fence_line.clear()
+                self._indent = 0
+            start = end + 1
+        return text
+
+
+def _parameter_span_end(text: str, start: int) -> int:
+    """Skip values without reading their contents as instructions."""
+    while True:
+        close = _DSML_FIELD_END.search(text, start)
+        if close is None:
+            # No confirmed boundary within this value.
+            return len(text)
+        if not close["parameter"]:
+            return close.end()
+        following = _DSML_NEXT_PARAMETER.match(text, close.end())
+        if following is None:
+            # Do not search past prose for a missing end tag.
+            end = _DSML_INVOKE_END.match(text, close.end())
+            return end.end() if end else close.end()
+        start = following.end()
+
+
+def _textual_call_span(text: str, first: re.Match[str], offered: dict[str, Any]) -> tuple[int, bool]:
+    """Inspect sibling names, skipping parameter contents and adjacent wrappers as a unit."""
+    known = False
+    call = first
+    while call is not None:
+        wrapper = call["wrapper"]
+        invoke = call
+        while invoke is not None:
+            known |= invoke["name"] in offered
+            end = invoke.end()
+            if text[end - 1] != ">":
+                end = _parameter_span_end(text, end)
+            if not wrapper:
+                break
+            # A missing outer end tag must not consume prose or the next block.
+            closing = _DSML_CALL_END.match(text, end)
+            if closing:
+                end = closing.end()
+                break
+            invoke = _DSML_SIBLING.match(text, end)
+        call = _DSML_ADJACENT.match(text, end)
+    return end, known
+
+
+def without_textual_tool_call(text: str, offered: dict[str, Any], *, user_text: str) -> str | None:
+    """Keep prose around a rejected invocation. Never interpret its arguments."""
+    fence = _CodeFence()
+    kept = []
+    cursor = 0
+    scanned = 0
+    for match in _DSML_LINES.finditer(text):
+        if match.start() < scanned:
+            continue
+        fence.observe(match)
+        if match["call"] and not fence.marker and len(match["indent"].expandtabs(4)) <= 3:
+            scanned, known = _textual_call_span(text, match, offered)
+            if not known:
+                continue
+            if not kept and _DSML_EXAMPLE_REQUEST.search(user_text):
+                return None
+            kept.append(text[cursor:match.start("item" if match["item"] else "call")])
+            cursor = scanned
+    return "".join(kept) + text[cursor:] if kept else None
 
 
 def repeated_stream_pattern(text: str) -> str | None:
@@ -151,15 +342,6 @@ def total_tool_call_budget_message(limit: int) -> str:
         f"Total tool call budget reached ({limit} calls this task). "
         "Do not call any more tools; synthesize the final answer from the "
         "evidence and tool results already collected."
-    )
-
-
-def delegated_tool_call_budget_message(limit: int) -> str:
-    """Synthetic error after delegated child work reaches its separate cap."""
-    return (
-        f"Delegated tool call budget reached ({limit} child calls this task). "
-        "Do not start another sub_agent. Continue with the parent tools to merge, "
-        "verify, finalize, and deliver the artifacts already produced."
     )
 
 

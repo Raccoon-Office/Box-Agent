@@ -140,7 +140,7 @@ def _expected_summary(llm):
 
 
 @pytest.mark.asyncio
-async def test_one_round_degradation_keeps_remaining_groups_and_resources(tmp_path):
+async def test_drop_old_skill_body_before_any_recent_round(tmp_path):
     case = _CompactionCase(tmp_path, first_round_has_user=False)
     original = [message.model_dump() for message in case.history]
     full, _ = await case.compact()
@@ -148,18 +148,65 @@ async def test_one_round_degradation_keeps_remaining_groups_and_resources(tmp_pa
     outcome, projected = await case.compact(limit=limit)
 
     assert outcome.mode == "summary" and outcome.estimated_after <= limit
-    assert outcome.degradation == _degradation(rounds=1)
+    assert outcome.degradation == _degradation(skills=1)
     assert len(projected) == 2 and outcome.summary_calls == 1
-    assert _tool_ids(outcome.messages) == _tool_ids(full.messages)[2:]
+    assert _tool_ids(outcome.messages) == _tool_ids(full.messages)
     assert [message.tool_calls for message in outcome.messages if message.tool_calls] == [
         message.tool_calls for message in full.messages if message.tool_calls
-    ][1:]
-    for marker in ("[Invoked Skills]", "[Post-Compaction Runtime State]"):
-        assert _messages_with_marker(outcome.messages, marker) == _messages_with_marker(full.messages, marker)
+    ]
+    (skills,) = _messages_with_marker(outcome.messages, "[Invoked Skills]")
+    assert "ALBATROSS_BODY" in skills.content and "ZEBRA_BODY" not in skills.content
+    assert "### Skill: zebra" in skills.content
+    marker = "[Post-Compaction Runtime State]"
+    assert _messages_with_marker(outcome.messages, marker) == _messages_with_marker(full.messages, marker)
     assert _summary(outcome.messages).content.startswith(_expected_summary(case.llm))
     latest_index = outcome.messages.index(case.latest)
     assert outcome.messages[latest_index + 1].tool_calls[0].id == "result-4-0"
     assert [message.model_dump() for message in case.history] == original
+
+
+@pytest.mark.asyncio
+async def test_kernel_spends_only_calibrated_spare_input_even_for_locators(tmp_path):
+    from box_agent.context_input import DefaultContextEngine
+
+    case = _CompactionCase(tmp_path)
+    case.llm.provider, case.llm.model = "test", "test-compaction"
+    calibration = context_engine.ContextTokenCalibration()
+    calibration.record(case.llm, 3, 2)
+    assert calibration.ratio(case.llm) == 1.5
+    engine = DefaultContextEngine(llm=case.llm, token_calibration=calibration)
+    engine.configure_run(skill_engine=case.references.runtime)
+
+    async def project(history, *, skill_budget, max_skill_bodies):
+        return await engine.acompact_history(
+            case.history, history, skill_budget=skill_budget, max_skill_bodies=max_skill_bodies,
+        )
+
+    async def compact(target):
+        return await context_engine._maybe_summarize(
+            case.llm, case.history, case.hard_limit, 0, False, force=True,
+            request_headroom_tokens=case.hard_limit - target, calibration=calibration,
+            compacted_history_projector=project, compaction_source_projector=case.references.compaction_source,
+        )
+
+    full = await compact(case.hard_limit)
+    (skills,) = _messages_with_marker(full.messages, "[Invoked Skills]")
+    assert all(entry["has_body"] for entry in skills.skill_compaction_ranges)
+    without_skills = [m for m in full.messages if m is not skills]
+    minimum = context_engine._calibrated_context_estimate(
+        without_skills, {}, llm=case.llm, calibration=calibration,
+    )
+    for spare, expected_bodies in [(0, None), (750, 0), (1900, 1)]:
+        outcome = await compact(minimum + spare)
+        assert outcome.estimated_after <= minimum + spare and not outcome.blocked
+        assert _tool_ids(outcome.messages) == _tool_ids(full.messages)
+        assert outcome.summary_calls == 1 and case.latest in outcome.messages
+        retained = _messages_with_marker(outcome.messages, "[Invoked Skills]")
+        if expected_bodies is None:
+            assert not retained
+        else:
+            assert sum(e["has_body"] for e in retained[0].skill_compaction_ranges) == expected_bodies
+            assert "Use get_skill" in retained[0].content
 
 
 @pytest.mark.asyncio
@@ -171,7 +218,7 @@ async def test_exhausting_headroom_rebuilds_each_stage_before_accepting_hard_lim
     assert outcome.degradation == _degradation(5, 2, 5, ("Todo", "Plan", "Goal"))
     assert case.llm.summary_calls == 1
     assert len(projected) == 16
-    assert [_tool_ids(candidate) for candidate in projected[:6]] == [
+    assert [_tool_ids(candidate) for candidate in projected[2:8]] == [
         [f"result-{index}-{part}" for index in range(drop, 5) for part in range(2)]
         for drop in range(6)
     ]
@@ -183,15 +230,15 @@ async def test_exhausting_headroom_rebuilds_each_stage_before_accepting_hard_lim
         assert _messages_with_marker(candidate, "[Post-Compaction Runtime State]") == _messages_with_marker(
             projected[0], "[Post-Compaction Runtime State]",
         )
-    for candidate in projected[5:]:
+    for candidate in projected[7:]:
         assert _summary(candidate).earlier_user_messages[-1] == case.latest.content
         assert not _tool_ids(candidate)
-    for index, candidate in enumerate(projected[:6]):
+    for index, candidate in enumerate(projected[2:8]):
         archive = _summary(candidate)
         assert archive.earlier_user_messages == (case.earlier + [case.latest.content])[:index + 1]
         assert all(text in archive.content for text in archive.earlier_user_messages)
 
-    for candidate, dropped in zip(projected[5:8], range(3)):
+    for candidate, dropped in zip(projected[:3], range(3)):
         (skills,) = _messages_with_marker(candidate, "[Invoked Skills]")
         for index, name in enumerate(case.skill_names):
             snapshot = case.references.runtime.resolve_reference(name)
@@ -221,13 +268,13 @@ async def test_exhausting_headroom_rebuilds_each_stage_before_accepting_hard_lim
 
     # Verify that the first fitting candidate wins even when later candidates are smaller.
     single_skill_body = None
-    for candidate_index, expected in [(6, _degradation(5, 1)), (8, _degradation(5, 2, 1)),
+    for candidate_index, expected in [(1, _degradation(0, 1)), (8, _degradation(5, 2, 1)),
                                       (13, _degradation(5, 2, 5, ("Todo",)))]:
         limit = context_engine.request_input_tokens(projected[candidate_index], {}, llm=case.llm)
         accepted, attempts = await case.compact(limit=limit)
         assert not accepted.blocked and accepted.estimated_after == limit
         assert accepted.degradation == expected and len(attempts) == candidate_index + 1
-        if candidate_index == 6:
+        if candidate_index == 1:
             single_skill_body = accepted.messages
     case.references.prepare_request(single_skill_body, budget_chars=50_000)
     reread = case.references.read(case.skill_names[0])
@@ -287,7 +334,8 @@ class _ReactiveProvider(_SummaryProvider):
     provider = "openai"
     model = "reactive-compaction-test"
     max_output_tokens = 1_000
-    summary = "Original summary beginning. " + "Evidence retained. " * 145 + "Original summary ending."
+    # Leave room for a recent tool round under the learned window.
+    summary = "Original summary beginning. " + "Evidence retained. " * 20 + "Original summary ending."
 
     def __init__(self):
         super().__init__()
@@ -321,6 +369,8 @@ async def test_reactive_degradation_retries_main_request_and_records_outcome(tmp
     assert not any(isinstance(event, ErrorEvent) for event in events)
     assert next(event for event in events if isinstance(event, DoneEvent)).stop_reason == StopReason.END_TURN
     (summary,) = [event for event in events if isinstance(event, SummarizationEvent)]
+    assert provider.estimate_text_tokens(f"<summary>{provider.summary}</summary>") <= provider.max_output_tokens
+    assert summary.estimated_after <= summary.token_limit == 4_960  # (7,200 - 1,000) * 0.8
     assert summary.mode == "summary" and summary.degradation["droppedRounds"] > 0
     assert provider.summary_calls == 1 and len(provider.main_requests) == 2
     initial, resumed = provider.main_requests

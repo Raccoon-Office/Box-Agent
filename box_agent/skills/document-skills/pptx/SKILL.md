@@ -61,10 +61,9 @@ main agent, and do not load the complete design catalog into its context.
 
 For both content review and design, use the host's native delegation tool.
 In Box-Agent, call `sub_agent` directly when its function is exposed. Otherwise
-use its current local `tool_ref`, looking it up with `tool_search` and
-`{"tool_names":["sub_agent"]}` when needed. Select only the `activated` entry
-named `sub_agent` with `source: "local"`. Invoke `call_tool` with that `tool_ref`
-and the complete role arguments serialized once as `arguments_json`.
+use its current local definition, looking it up with `tool_search` and
+`{"tool_names":["sub_agent"]}` when needed. Use the exact local name `sub_agent`
+and follow the current discovery instructions with the complete role arguments.
 Never substitute a connector or run the same role through both routes.
 
 If the invocation route is unclear, before falling back run this read-only
@@ -78,10 +77,11 @@ Choose a fresh UUID v4 and put it literally in this standalone Bash command;
 do not reuse it or generate it through shell substitution. The helper binds this
 pending invocation to the host's current request header, not a tool catalog or
 another session. `present` supplies the direct schema. `lookup_required` means
-the header exposes discovery, so use the exact lookup above. Only an explicit
-`missing` result for `sub_agent` without a direct schema, an `absent` header
-with neither route, or an explicit host restriction establishes unavailability.
-Treat `unknown`, pending lookups, conflicts and lookup errors as unverified.
+the header exposes discovery, so use the exact lookup above. Without a direct
+schema, an exact miss returns `No matching tools for sub_agent.` in `error`
+or lists `sub_agent` in the legacy `missing` field. Only that miss, an `absent`
+header with neither route, or an explicit host restriction establishes unavailability.
+Treat `unknown`, pending lookups, conflicts and other lookup errors as unverified.
 Do not inspect or repair session logs to change the result.
 
 The designer's instructions are in `references/design-role.md`. They are inputs
@@ -263,14 +263,11 @@ for them. Mechanical success does not establish semantic correctness.
 Before design or outline-only delivery of a broad research-backed story, obtain
 one initial isolated content review using `references/content-review-role.md`. Direct
 mapping of complete supplied pages and small content edits need no extra role.
-Invoke the host-authorized `sub_agent` through the applicable route above. Use
-`required_tools: ["read_file", "search_files"]`; for permitted public research,
-also include the available `web_search` tool for the role's bounded independent
-verification queries. Never enable external research for a file-only task.
-Use `budget: {"max_steps": 24, "max_tool_calls": 18}`; omit `files` to keep the
-tool-capable loop. This leaves room for Box-Agent's default ten-step wrap-up
-reserve without stopping the review at its third step. The tool-call and external
-verification caps remain unchanged; finish when the material checks are complete.
+Invoke the host-authorized `sub_agent` through the applicable route above. Put
+the review instructions and source paths in the task.
+Use read_file and search_files to inspect the material. For permitted public
+research, request bounded web verification. Never enable external research for
+a file-only task. Finish when the material checks are complete.
 Give the exact role path, original request, current outline, `qa/outline_check.json`,
 the `research-synthesis` report (`{topic}_final.md`), and the research plan/notes
 (or optional legacy research check if explicitly supplied). The report's inline
@@ -285,9 +282,7 @@ Example role arguments for `sub_agent`:
 
 ```json
 {
-  "task": "Your sole task is to return an independent content audit and a usable/revise verdict. Returning that report, including unresolved findings, completes this delegation; the parent saves it and owns all revisions and deck delivery. Read <absolute role path>. Original user request, for context only: <request>. Planning context to check: <selected audience/decision and open questions>. Review <outline path> using <outline_check report, research final report path, and research plan/notes paths>.",
-  "required_tools": ["read_file", "search_files"],
-  "budget": {"max_steps": 24, "max_tool_calls": 18}
+  "task": "Your sole task is to return an independent content audit and a usable/revise verdict. Returning that report, including unresolved findings, completes this delegation; the parent saves it and owns all revisions and deck delivery. Read <absolute role path>. Original user request, for context only: <request>. Planning context to check: <selected audience/decision and open questions>. Review <outline path> using <outline_check report, research final report path, and research plan/notes paths>."
 }
 ```
 
@@ -331,9 +326,7 @@ tool reference; never label rewritten text as the review's original wording.
 If verification adds material evidence or changes the central argument after that
 review, first finish the updated outline checks above, then make one
 focused recheck before design or outline-only delivery. Use the
-same role with no external tools and `budget: {"max_steps": 24, "max_tool_calls": 18}`.
-This is a ceiling for the focused task, not a target; return as soon as its
-material checks are complete. Leave room after the last read to produce the report.
+same role. Request a focused check using only the supplied files.
 Keep the same completion boundary: the child returns its review, and the parent
 owns saving and revisions. Give it the original request, prior findings, updated
 outline and outline check, plus only the changed facts, their source URLs/paths,
@@ -392,8 +385,7 @@ image slots in the outline before prepare so the brief already has this context.
 Keep image source decisions in the main workflow. The designer chooses the theme,
 palette, and compatible page layouts and visual options.
 
-The generated arguments preserve the read/search tools and the existing design
-budget. Let the task run with that budget. The designer reads the required packets,
+The designer reads the required packets,
 uses the shortlisted contracts first, and consults the broader catalog when needed.
 The main agent preserves the accepted palette contract.
 The role returns a response, not a complete deck plan. Never write or repair
@@ -436,7 +428,7 @@ If outline/research validation fails, it returns degraded delivery with unverifi
 content clearly reported; do not repeat research or validator debugging indefinitely. This is the delivery
 floor, not a completed visual review. Keep it until the normal deck is rendered.
 If `can_retry: true`, send the same brief path and `correction_file` to the designer
-once with budget {"max_steps": 16, "max_tool_calls": 24}. This is a fresh role;
+once in a fresh task. Ask the designer to
 read `correction_file` and follow its `requires_full_read` value:
 
 - `true`: read `brief_file` and its required packets using the design role's

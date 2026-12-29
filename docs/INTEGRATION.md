@@ -4,6 +4,24 @@
 开始逐步加入；每份文档中的兼容性小节才是对应能力的版本边界。CLI 不消费 ACP
 wire 格式，但底层共享 core/tool 行为仍可能一致。
 
+CLI、ACP 和公共 `Agent` 新会话默认使用[按名发现与调用协议](stable-tool-context.md#named-discovery-in-version-3)。
+模型先从运行时 `<available_deferred_tools>` 查看可检索的工具名，再用 `tool_search` 获取完整定义。
+用 `queries` 传一个或多个短语，用 `tool_names` 精确查找。延迟工具通过 `call_tool(name, arguments)` 调用。
+压缩摘要沿用原工具顺序。压缩提交后，版本 3 保留原顺序，按发现顺序在模型请求的 `tools` 末尾追加
+已交付完整定义、仍有效且能放入上下文预算的工具。模型可直接调用这些工具，也兼容原来的 `call_tool`。
+运行时用户消息同步去掉这些工具的定义和目录项，MCP 与连接器的 `tool_count` 仅统计剩余延迟工具。
+仅返回摘要的工具仍可搜索。普通搜索不调整原生工具顺序，服务重连后需重新发现工具。
+精确查找单个本地工具并完整命中时只返回 `tools`。其他搜索结果带 `total` 和 `activate`。
+`total` 统计当前权限范围内、`top_k` 截断前的命中工具，连同本次需要的伴随工具按 ID 去重。
+`activate` 只统计本次带 `input_schema` 的工具，每次最多 10 个。关键词搜索先由 `top_k` 选出候选。
+达到数量或累计字符预算后，`tools` 中剩余候选只提供名称、描述和适用的来源字段，`notice` 提示按 `tool_names` 补查。
+接入方应检查 `input_schema`，不能用 `tools` 数组长度推断激活数量。
+目录仍在加载且可能影响命中时，`notice` 提示结果可能不完整。已就绪的指定服务不受其他 MCP 加载影响。
+未命中返回 `0/0` 和 `error`，部分命中可同时返回 `tools` 和 `error`。未匹配名称仅在超出文本预算时省略，并注明数量。
+未限定来源时，独立 MCP 工具标注 `server_name`，连接器工具标注可用于下次搜索的 `connector` ID。
+历史会话按原协议恢复，未标记的日志使用版本 1。已停用的实验版本 4 恢复后使用版本 3，
+保留原始会话记录。现有工具结果和连接器回执继续使用相同的通道。
+
 > ACP 入口：`box-agent-acp` 走 stdio JSON-RPC。
 > 公共扩展点：`session/new._meta`（一次性配置）、`session/prompt._meta`（每轮可变）、`update_tool_call.rawOutput`（结构化产物）。
 
@@ -119,7 +137,7 @@ SDK 0.12.1 与配套 Lab 的接口、生命周期约束和回归矩阵见
 
 ### 按需发现连接器与恢复入口
 
-这是可选的版本 1 扩展，只在新建的工具接口 v2 会话中协商启用：
+这是可选的版本 1 扩展，只在新建的工具接口 v2 或 v3 会话中协商启用：
 
 1. `initialize` 返回 `_meta.connectorDiscovery = {"versions": [1]}`。
 2. 宿主在 `session/new._meta.hostCapabilities.connectorDiscovery` 传整数 `1`，
@@ -135,9 +153,10 @@ SDK 0.12.1 与配套 Lab 的接口、生命周期约束和回归矩阵见
 不能仅因存在通用工具就认定需求已被覆盖，也不为已能完成的任务增加不必要的连接步骤。
 这是模型行为指引，不是强制路由；原有旧模式提示和工具执行协议不变。
 模型先用 `tool_search({tool_names: ["search_connectors", "suggest_connectors"]})`
-取得 `input_schema` 和 `tool_ref`，下一模型步再通过
-`call_tool({tool_ref, arguments_json})` 调用，不能直接调用延迟工具名。
-开启后，`tool_search` 查可执行工具，`search_connectors({queries})` 查宿主连接器目录，
+取得完整的 `input_schema`。下一步使用 `call_tool({name, arguments})`。
+已绑定版本 2 的会话继续使用 `call_tool({tool_ref, arguments_json})`。
+开启后，`tool_search` 查可执行工具。未选中、未连接或待授权的连接器下的工具不进入 `tool_catalog`。
+`search_connectors({queries})` 查宿主连接器目录，包括未连接的服务，
 返回 `search_id` 和最多 10 个候选。模型可用 `suggest_connectors({search_id, connector_ids})`
 提交本轮最近一次搜索中的 1～3 个候选。工具通过 `tool_call_update.rawOutput` 发出
 `connector_action_required` 回执并结束当前轮次。多候选时回执增加 `candidates` 数组，
@@ -161,8 +180,16 @@ ACP 恢复会话或编辑历史时只恢复当前可用的技能，跳过无法�
 保持 legacy 行为，不因后续提供元数据自动升级。新模式会话恢复时需要宿主重新提供
 能力声明和快照；旧宿主重绑时使用 legacy 行为，保留已存的模式供受支持宿主恢复。
 `session/new` 可同时传新快照与旧 `connectorStatuses`，以支持工具接口 v1 回退。
-新模式从本轮内存快照取出输入框可见的连接器（已配置或当前会话已选中），
-把 ID、名称和根据本轮快照计算的有效状态随用户消息写入 `<connector-status>`。
+新模式从本轮内存快照取出输入框可见的连接器（已配置或当前会话已选中）。
+工具接口 v3 将连接器状态和可见工具合并到一条 `role=user`、`source=runtime` 的
+`tool_descriptions` 消息中。会话日志保留 `tool_catalog` JSON，发给模型时使用
+`<system-reminder>` 内的 `<available_deferred_tools>` 分组文本。
+首次在当前用户输入之后、模型请求之前追加。目录变化或压缩移除目录后才再次追加。
+`connectors` 按连接器 ID 汇总多个服务，`mcp` 按服务名列出独立 MCP，工具不会重复计数。
+每组的 `tool_count` 只计算当前会话可见的工具，未就绪的连接器仍显示状态和简介。
+目录预算为 2,000 个估算 token，优先保留各服务的简介和数量。空间允许时，
+`tools` 列出整组工具名和简短描述。按 `connector` 或 `server_name` 可查完整定义。
+工具接口 v1、v2 继续将状态随用户消息写入 `<connector-status>`。
 仅当宿主不支持推荐卡时，快照中的 `seko` 即使未配置且未选中，也会写入状态。
 首个快照和后续变化才追加到对话，最新快照覆盖之前的状态。
 连接状态不代表当前会话已选中或可执行，执行仍需通过实时工具权限检查。
@@ -216,7 +243,7 @@ stateRevision 是非负 JavaScript 安全整数，同一绑定内不可回退，
 `connected`、`unauthorized`、`error`、`cancelling`、`disconnecting`、`disabled` 和 `unknown`。
 建议的 reasonCode 包括 `STATUS_UNAVAILABLE`、`SKILL_UNAVAILABLE`、`AUTH_REQUIRED`、
 `CONNECTION_FAILED`、`EXECUTION_UNAVAILABLE`、`UNSUPPORTED_*`，不放底层错误或凭据。
-模型通过 `tool_search(query/queries)` 还能看到最多 3 个相关候选，候选用途最多
+未启用多候选推荐时，模型通过 `tool_search(queries=…)` 还能看到最多 3 个相关连接器候选，候选用途最多
 160 字符；候选、状态、action、CLI 方法名与附加 notice 的实际 JSON 文本总计最多
 2400 字符（包括转义）。完整清单不进入模型消息或工具定义，固定引导总计不超过
 600 字符，包括状态说明以及连接器发现和设置引导。
@@ -241,8 +268,9 @@ action 为 `connect`（未配置）、`enable`（已配置但禁用）、`reauth
 `retry`（配置后故障或执行能力缺失）、`select`（已就绪但当前会话未选）、`wait`
 （正在配置/授权/连接/取消/断开），或 `recheck`（状态未知/不可读/平台不支持）。
 未知和进行中状态优先于配置标志，授权失效优先于禁用。
-server_name、tool_names、混合查询和不唯一的名称不会生成设置回执；现有 MCP 工具
-的 count、top_k、精确 scope、schema 与 tool_ref 语义保持不变。
+server_name、tool_names、混合查询和不唯一的名称不会生成设置回执。
+版本 2 的计数与引用保持不变。版本 3 在 `tools` 中提供完整定义，
+保留 `top_k` 和精确查找的范围，省去常规命中的统计字段和 `tool_ref`。
 
 `wait_for_user: true` 表示 Agent 保存当前工具结果后以 `waiting_for_user` 停止本轮，
 同批后续工具及下一轮模型调用都不执行。宿主可立即展示一个就绪操作入口，用户确认且所需能力

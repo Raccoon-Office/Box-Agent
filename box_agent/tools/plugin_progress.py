@@ -44,7 +44,7 @@ def register_channels(tool: MCPTool, context: ModelToolContext, meta: Any) -> No
     if (context.activity is not None and meta.get(BACKGROUND) is True
             and (tool.mcp_descriptor.get("_meta") or {}).get(BACKGROUND) is True):
         if context.activity.jobs is None:
-            context.activity.jobs = TurnJobs()
+            context.activity.jobs = TurnJobs(registry=context.activity.job_registry)
         jobs = context.activity.jobs
         offered = {c for c in channels if isinstance(c, str) and _CHANNEL.fullmatch(c)}
         jobs.channels.update(offered)
@@ -60,6 +60,8 @@ def register_channels(tool: MCPTool, context: ModelToolContext, meta: Any) -> No
     for channel in channels:
         if not isinstance(channel, str) or not (_CHANNEL.fullmatch(channel) or _TURN_CHANNEL.fullmatch(channel)):
             continue
+        if context.activity is not None and _CHANNEL.fullmatch(channel):
+            context.activity.has_progress_channels = True
         key = (context.session_id, context.turn_id, channel)
         tool.progress_channels[key] = tool.mcp_generation
         if len(tool.progress_channels) > _MAX_CHANNELS:
@@ -150,7 +152,9 @@ class TurnActivity:
     """Private to one top-level loop. No global routing, timer or extra model requests."""
 
     def __init__(self) -> None:
+        self.has_progress_channels = False
         self.jobs: TurnJobs | None = None
+        self.job_registry: Any = None
         self._targets: dict[tuple[int, str], ProgressReporter] = {}
         self._last = ""
         self._sent_at = 0.0

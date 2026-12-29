@@ -64,6 +64,7 @@ Thumbs.db
 # Config (contains API keys)
 config.yaml
 mcp.json
+!/box_agent/skills/raccoon-plugin-dev/assets/sample-bar-chart/mcp.json
 
 # test file
 demo.py
@@ -89,6 +90,8 @@ box_agent/skills/raccoon-ppt-skill
 # Include the example scene modules and their license in the video plugin.
 !box_agent/skills/hyperframes-video-director/assets/examples/race/lib/
 !box_agent/skills/hyperframes-video-director/assets/examples/race/lib/*.js
+!box_agent/skills/hyperframes-video-director/assets/examples/motion/lib/
+!box_agent/skills/hyperframes-video-director/assets/examples/motion/lib/*.js
 
 # temp
 tmp/

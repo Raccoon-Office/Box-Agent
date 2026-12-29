@@ -74,7 +74,7 @@ def overview_entry(shot,index,rate,im,recent):
         recent.append((shot,None))
     return entry
 
-def check(movie,timeline,out):
+def check(movie,timeline,out,overlay_warnings=()):
     if not movie.is_file():
         raise ValueError('未找到本地视频')
     if ((out/'review.json').exists() or (out/'review.json').is_symlink() or any(out.glob('review-*.jpg'))
@@ -92,7 +92,7 @@ def check(movie,timeline,out):
     except (ValueError,ZeroDivisionError):
         raise ValueError('视频帧率无效，请检查源文件是否含有可解码的画面') from None
     w,h=v['width'],v['height']
-    problems=[]; warnings=[]
+    problems=[]; warnings=list(overlay_warnings)
     expected=float(v.get('duration',0))
     shots=config.get('shots',[])
     if timeline:
@@ -134,9 +134,20 @@ def check(movie,timeline,out):
     indices={min(n-1,max(0,i)) for i in indices}
     ff=[tool('ffmpeg'),'-nostdin','-v','error','-xerror','-i',str(movie)]
     peak=loudness=true_peak=None
+    sound_starts=None
     if a:
-        res=sp.run([ff[0],'-nostdin','-hide_banner','-nostats','-xerror','-abort_on','empty_output','-i',str(movie),
-                    '-map','0:a:0','-af','volumedetect','-f','null','-'],stderr=sp.PIPE,text=True)
+        volume=[ff[0],'-nostdin','-hide_banner','-nostats','-xerror','-abort_on','empty_output',
+                '-i',str(movie),'-map','0:a:0','-af']
+        # Frame metadata records a return to sound, unlike the log line that
+        # also closes trailing silence at EOF. Keep the original volume check
+        # available on FFmpeg builds without these optional filters.
+        detect='silencedetect=noise=-40dB:duration=0.1,ametadata=mode=print:key=lavfi.silence_end'
+        res=sp.run([*volume,detect+',volumedetect','-f','null','-'],stderr=sp.PIPE,text=True)
+        if res.returncode and 'No such filter' in res.stderr:
+            res=sp.run([*volume,'volumedetect','-f','null','-'],stderr=sp.PIPE,text=True)
+        elif not res.returncode:
+            times=re.findall(r'^\[Parsed_ametadata_[^]]+\] lavfi\.silence_end=(\d+(?:\.\d+)?)$',res.stderr,re.M)
+            sound_starts=[float(t) for t in times]
         if res.returncode:
             raise ValueError('音轨为空或解码失败')
         m=re.search(r'max_volume: ([-.0-9]+) dB',res.stderr)
@@ -269,6 +280,10 @@ def check(movie,timeline,out):
               edit=edit,integratedLufs=loudness,truePeakDb=true_peak,
               seconds=count/rate,audio=a['codec_name'] if a else None,peakDb=peak,sampleFrames=sorted(indices),
               sheets=sheet_count,errors=problems,warnings=warnings)
+    if sound_starts is not None:
+        data['soundAfterSilence']=sound_starts
+        if sound_starts:
+            print('静音后有声的时刻（秒），请对照动作复核',sound_starts[:12])
     checks={'video_decode':count>0}
     if a:
         checks['audio_decode']=True
@@ -287,9 +302,10 @@ if __name__=='__main__':
     parser=argparse.ArgumentParser()
     parser.add_argument('movie',type=Path)
     parser.add_argument('--timeline',type=Path)
+    parser.add_argument('--overlay-warning',action='append',default=[],help='附上合成时测得的叠加层边缘提示')
     parser.add_argument('--out',type=Path)
     args=parser.parse_args()
     try:
-        check(args.movie,args.timeline,args.out or args.movie.parent)
+        check(args.movie,args.timeline,args.out or args.movie.parent,args.overlay_warning)
     except (ValueError,OSError,sp.CalledProcessError,KeyError,TypeError) as exc:
         sys.exit(f'成片检查失败 {exc}')

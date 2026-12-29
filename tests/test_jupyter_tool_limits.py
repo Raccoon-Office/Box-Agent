@@ -4,41 +4,55 @@ from __future__ import annotations
 
 import pytest
 
-from box_agent.tools.file_tools import MAX_FILE_TOOL_CONTENT_CHARS
+from box_agent.tools.argument_limits import RECOMMENDED_WRITE_FILE_CHUNK_CHARS
 from box_agent.tools.jupyter_tool import MAX_EXECUTE_CODE_CHARS, JupyterSandboxTool
 
 
-def test_execute_code_schema_exposes_code_size_limit():
-    code_schema = JupyterSandboxTool().parameters["properties"]["code"]
+def test_execute_code_advertises_code_timeout_and_background():
+    tool = JupyterSandboxTool()
+    expected = {
+        "type": "object",
+        "properties": {
+            "code": {
+                "type": "string", "maxLength": 24000,
+                "description": "Python code, up to 24000 characters. For longer scripts, "
+                               "use write_file and run the saved script.",
+            },
+            "run_in_background": {
+                "type": "boolean", "default": False,
+                "description": "Optional: set true to run this cell asynchronously as a turn-scoped background job and return a job_id immediately. Wait for completion before reusing this kernel.",
+            },
+            "timeout": {
+                "type": "integer", "minimum": 1, "maximum": 600, "default": 300,
+                "description": "Execution timeout in seconds.",
+            },
+        },
+        "required": ["code"],
+    }
+    assert tool.to_schema()["input_schema"] == expected
+    assert tool.to_openai_schema()["function"]["parameters"] == expected
 
-    assert code_schema["maxLength"] == MAX_EXECUTE_CODE_CHARS
-    assert f"{MAX_EXECUTE_CODE_CHARS:,} characters" in code_schema["description"]
-    assert "do not inline the body in execute_code" in code_schema["description"]
-    assert "ordered write_file chunks" in code_schema["description"]
-    assert "chunk_index/final" in code_schema["description"]
-    assert "JSON manifests" in code_schema["description"]
+
+def test_execute_code_fits_recommended_write_file_chunk():
+    assert MAX_EXECUTE_CODE_CHARS <= RECOMMENDED_WRITE_FILE_CHUNK_CHARS
 
 
-def test_execute_code_limit_is_not_looser_than_file_chunk_limit():
-    assert MAX_EXECUTE_CODE_CHARS <= MAX_FILE_TOOL_CONTENT_CHARS
+@pytest.mark.asyncio
+@pytest.mark.parametrize("timeout", [0, 601, 1.5, True, "300"])
+async def test_execute_code_rejects_invalid_timeout_before_execution(timeout):
+    result = await JupyterSandboxTool().invoke({"code": "1 + 1", "timeout": timeout})
+    assert not result.success
+    assert result.raw_output["code"] == "INVALID_TOOL_ARGUMENTS"
+    assert result.raw_output["issues"][0]["path"] == "/timeout"
 
 
-def test_execute_code_description_does_not_ban_shell_package_installation():
-    description = JupyterSandboxTool().description
-
-    assert "use that interpreter's `-m pip`" in description
-    assert "Never use the bash tool" not in description
-
-
-def test_execute_code_installation_advice_respects_user_prohibitions():
-    description = JupyterSandboxTool().description
-
-    assert "If the user forbids installation" in description
-    assert "do not install packages or trigger environment provisioning" in description
-    assert "Use existing compatible capabilities or report the blocker" in description
-    assert "only for top-level module names (no dots)" in description
-    assert "catch ImportError" in description
-    assert "does not verify transitive dependencies" in description
+@pytest.mark.asyncio
+@pytest.mark.parametrize("field", ["python_path", "session_id"])
+async def test_legacy_kernel_options_still_require_strings(field):
+    result = await JupyterSandboxTool().invoke({"code": "1 + 1", field: 42})
+    assert not result.success
+    assert result.raw_output["code"] == "INVALID_TOOL_ARGUMENTS"
+    assert result.raw_output["issues"][0]["path"] == f"/{field}"
 
 
 @pytest.mark.asyncio
@@ -58,3 +72,28 @@ async def test_execute_code_rejects_oversized_code_before_kernel_start(monkeypat
     assert "Split the work into multiple execute_code calls" in result.error
     assert "ordered write_file chunks" in result.error
     assert "chunk_index/final" in result.error
+
+
+@pytest.mark.asyncio
+async def test_long_script_fits_stream_and_schema_but_limit_is_enforced(monkeypatch):
+    import json
+
+    from box_agent.tools.argument_limits import streamed_argument_limit
+    from box_agent.tools.base import ToolResult
+
+    calls = []
+
+    async def record(self, code, **kwargs):
+        calls.append(code)
+        return ToolResult(success=True)
+
+    monkeypatch.setattr(JupyterSandboxTool, "execute", record)
+    tool = JupyterSandboxTool()
+    for length in (8392, 10149, 15102, 24000):
+        code = ("print('ok')\n" * (length // 12)) + "#" * (length % 12)
+        assert len(code) == length
+        assert len(json.dumps({"code": code})) < streamed_argument_limit("execute_code")
+        assert (await tool.invoke({"code": code})).success
+        assert calls[-1] == code
+    assert not (await tool.invoke({"code": code + " "})).success
+    assert len(calls) == 4

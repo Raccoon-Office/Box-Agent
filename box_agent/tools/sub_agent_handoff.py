@@ -7,58 +7,20 @@ from dataclasses import dataclass, field
 from pathlib import PurePosixPath
 from typing import Any
 
-from ..events import ArtifactEvent, ToolCallResult
-from .base import Tool, ToolResult
+from ..events import ArtifactEvent, ContentEvent, LLMOutputEvent, ToolCallResult
+from .base import ToolResult
 
-
-CHECKPOINT_TOOL = "sub_agent_checkpoint"
-WORK_ITEMS_SCHEMA = {
-    "type": "array",
-    "minItems": 1,
-    "maxItems": 12,
-    "description": (
-        "Independently verifiable items for long multi-item work. Give each item a stable, distinct ID "
-        "and a self-contained brief so the child can checkpoint it and only pending items can be resumed."
-    ),
-    "items": {
-        "type": "object",
-        "properties": {
-            "id": {"type": "string", "minLength": 1, "maxLength": 64},
-            "task": {"type": "string", "minLength": 1, "maxLength": 800},
-        },
-        "required": ["id", "task"],
-        "additionalProperties": False,
-    },
-}
-
-
-def normalize_work_items(value: Any) -> tuple[dict[str, str], ...] | None:
-    if value is None:
-        return ()
-    if not isinstance(value, list) or not 1 <= len(value) <= 12:
-        return None
-    items: dict[str, dict[str, str]] = {}
-    for item in value:
-        if not isinstance(item, dict) or set(item) != {"id", "task"}:
-            return None
-        item_id, task = item["id"], item["task"]
-        if not isinstance(item_id, str) or not isinstance(task, str):
-            return None
-        item_id, task = item_id.strip(), task.strip()
-        if not 1 <= len(item_id) <= 64 or not 1 <= len(task) <= 800 or item_id in items:
-            return None
-        items[item_id] = {"id": item_id, "task": task}
-    return tuple(items.values())
+_PARTIAL_ANSWER_CHARS = 2_000
 
 
 @dataclass(slots=True)
 class SubAgentHandoff:
-    work_items: tuple[dict[str, str], ...]
-    completed: dict[str, str] = field(default_factory=dict)
-    artifacts: dict[str, str] = field(default_factory=dict)
+    """Preserve known outputs even if a timed-out child cannot be promoted."""
 
-    def remaining_items(self) -> list[dict[str, str]]:
-        return [item for item in self.work_items if item["id"] not in self.completed]
+    artifacts: dict[str, str] = field(default_factory=dict)
+    checkpoints: list[str] = field(default_factory=list)
+    partial_answer: str = ""
+    _stream_preview: str = ""
 
     def _note_file(self, path: Any, sha256: Any) -> None:
         if not isinstance(path, str) or not path or len(path) > 320 or "\\" in path:
@@ -71,16 +33,38 @@ class SubAgentHandoff:
             if digest or path not in self.artifacts:
                 self.artifacts[path] = digest
 
-    def observe(self, event: ArtifactEvent | ToolCallResult) -> None:
+    def discard_stream_preview(self) -> None:
+        self._stream_preview = ""
+
+    def note_partial_answer(self, content: str) -> None:
+        if content.strip():
+            self.partial_answer = content.strip()[:_PARTIAL_ANSWER_CHARS]
+
+    def observe(self, event: ArtifactEvent | ToolCallResult | LLMOutputEvent | ContentEvent) -> None:
+        if isinstance(event, ContentEvent):
+            if event._streaming and len(self._stream_preview) < _PARTIAL_ANSWER_CHARS:
+                self._stream_preview += event.content[:_PARTIAL_ANSWER_CHARS - len(self._stream_preview)]
+            return
+        if isinstance(event, LLMOutputEvent):
+            if self._stream_preview and not event.tool_calls and event.finish_reason in (
+                "stop", "end_turn", "provider_stale", "missing_finish", "length", "max_tokens",
+            ):
+                self._stream_preview = event.content[:_PARTIAL_ANSWER_CHARS]
+            else:
+                self.discard_stream_preview()
+            # Never promote private reasoning, tool arguments, or raw tool output.
+            if event.tool_calls and event.finish_reason in ("tool", "tool_use", "tool_calls", "stop"):
+                for line in event.content.splitlines():
+                    if line.startswith("Checkpoint:") and (note := line[len("Checkpoint:"):].strip()):
+                        self.checkpoints.append(note[:400])
+                        self.checkpoints = self.checkpoints[-5:]
+            elif event.finish_reason in ("length", "max_tokens") and not event.tool_calls:
+                self.note_partial_answer(event.content)
+            return
         if isinstance(event, ArtifactEvent):
             self._note_file(event.rel_path, event.sha256)
             return
         if not event.success or not isinstance(event.raw_output, dict):
-            return
-        if event.tool_name == CHECKPOINT_TOOL:
-            item_id, summary = event.raw_output.get("item_id"), event.raw_output.get("summary")
-            if isinstance(summary, str) and any(item["id"] == item_id for item in self.work_items):
-                self.completed.setdefault(item_id, summary)
             return
         if event.tool_name in {"write_file", "append_file", "edit_file", "apply_patch"} and event.raw_output.get("file_changes_version") == 2:
             changes = event.raw_output.get("file_changes")
@@ -90,67 +74,26 @@ class SubAgentHandoff:
                 if isinstance(change, dict) and change.get("after_sha256"):
                     self._note_file(change.get("path"), change["after_sha256"])
 
-    def result(
-        self, code: str, message: str, *, child_id: str, resume_from: str | None,
-    ) -> ToolResult:
-        pending = self.remaining_items()
-        payload: dict[str, Any] = {
-            "type": "sub_agent_handoff",
-            "code": code,
-            "message": message,
+    def result(self, code: str, message: str, *, child_id: str, answer: str = "") -> ToolResult:
+        partial = answer[:_PARTIAL_ANSWER_CHARS] or self.partial_answer
+        if code == "SUB_AGENT_TIMEOUT" and self._stream_preview.strip():
+            partial = self._stream_preview
+        payload = {
+            "type": "sub_agent_handoff", "code": code, "message": message,
             "sub_agent_id": child_id,
-            "remaining_item_ids": [item["id"] for item in pending],
+            "artifacts": [{"path": path, "sha256": sha} for path, sha in self.artifacts.items()],
+            "next_step": "Verify saved files before delegating any remaining work.",
         }
-        if resume_from is not None:
-            payload["resume_from"] = resume_from
-            next_step = (
-                "Verify the checkpoint and reuse the committed outputs. Continue only the pending items "
-                "with sub_agent using resume_from=<value> and task='Continue pending items'. "
-                "If not directly exposed, use call_tool with the current sub_agent tool_ref and arguments_json."
+        if self.checkpoints or partial:
+            payload["next_step"] = (
+                "Treat these child notes as incomplete. Verify findings and files before continuing remaining work."
             )
-        elif self.work_items and not pending:
-            next_step = "All assigned items were checkpointed. Verify and synthesize the existing results."
-        else:
-            next_step = (
-                "Verify saved files and reported completion. Continue only work you can identify as unfinished. "
-                "The original delegation may already have produced usable work."
-            )
-        payload["next_step"] = next_step
-        payload["completed_items"] = [
-            {"id": item_id, "summary": summary} for item_id, summary in self.completed.items()
-        ]
-        payload["artifacts"] = [{"path": path, "sha256": sha} for path, sha in self.artifacts.items()]
-        return ToolResult(success=False, error=json.dumps(payload, ensure_ascii=False), raw_output=payload)
-
-
-class SubAgentCheckpointTool(Tool):
-    """Record one assigned item after its result is available to the parent."""
-
-    name = CHECKPOINT_TOOL
-    allowed_during_wrapup = True
-    description = (
-        "Record an assigned work item as complete immediately after verifying its result. "
-        "Include the concise result or the committed workspace-relative output path. "
-        "A checkpoint is retained if this delegation times out. Keep working on pending items."
-    )
-    parameters = {
-        "type": "object",
-        "properties": {
-            "item_id": {"type": "string", "minLength": 1, "maxLength": 64},
-            "summary": {"type": "string", "minLength": 1, "maxLength": 400},
-        },
-        "required": ["item_id", "summary"],
-        "additionalProperties": False,
-    }
-
-    def __init__(self, handoff: SubAgentHandoff) -> None:
-        self._handoff = handoff
-
-    async def execute(self, item_id: str, summary: str) -> ToolResult:
-        if not any(item["id"] == item_id for item in self._handoff.work_items) or not summary.strip():
-            return ToolResult(success=False, error="Checkpoint requires an assigned item ID and a non-empty result.")
-        return ToolResult(
-            success=True,
-            content=f"Checkpoint recorded for {item_id}.",
-            raw_output={"item_id": item_id, "summary": summary.strip()},
-        )
+            if self.checkpoints:
+                payload["checkpoints"] = list(self.checkpoints)
+            if partial:
+                payload["partial_answer"] = partial
+        full = None
+        if len(answer) > _PARTIAL_ANSWER_CHARS:
+            full = json.dumps({**payload, "partial_answer": answer}, ensure_ascii=False)
+        return ToolResult(success=False, error=json.dumps(payload, ensure_ascii=False),
+                          raw_output=payload, persistence_content=full)

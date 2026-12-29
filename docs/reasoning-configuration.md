@@ -96,7 +96,7 @@ the parameter.
 | DeepSeek V4 family | Medium/high/xhigh use `high`; max uses `max`; fast disables native thinking. |
 | Gemini | Medium uses `medium`; higher settings use `high`; fast retains its model-specific policy. |
 | Qwen, Doubao, older DeepSeek | Retain their native on/off controls. |
-| Anthropic manual-thinking models | Low through max use native thinking budgets of 2,000 / 4,000 / 8,000 / 16,000 / 32,000 tokens, capped to leave at least 25% of `max_output_tokens` (minimum 1,024 tokens) for the response. Fast omits thinking. |
+| Anthropic manual-thinking models | Low through max use native thinking budgets of 2,000 / 4,000 / 8,000 / 16,000 / 32,000 tokens, adjusted to fit each request as described below. Fast omits thinking. |
 
 Claude Opus 4.7/4.8 use `thinking.type=adaptive` plus `output_config.effort`
 for explicit non-Fast native selections. Fast, omitted choices, and utilities
@@ -104,13 +104,16 @@ preserve their previous default request. GPT-4.1 and other non-reasoning GPT-4/
 GPT-3.5 families omit native effort even when an old host supplies a preference.
 See [Anthropic effort](https://platform.claude.com/docs/en/build-with-claude/effort).
 
-Anthropic manual thinking requires `max_output_tokens >= 2048` so both thinking and
-the response have at least 1,024 tokens available. Smaller caps fail locally
-when thinking is requested; fast and utility calls retain the full output cap
-without a thinking budget. At an 8,192-token cap, xhigh/max request 6,144 thinking
-tokens; at 12,288, they request 9,216. The default 64,000-token cap retains all
-four native budgets. This headroom reduces truncation risk, but cannot guarantee
-a complete response for every task. See the [Anthropic budget rules](https://platform.claude.com/docs/en/build-with-claude/extended-thinking#budget-rules-and-tuning).
+[Anthropic manual thinking](https://platform.claude.com/docs/en/build-with-claude/thinking/reference/configuration)
+requires a budget of at least 1,024 tokens and strictly less than `max_tokens`.
+Box-Agent keeps the requested output cap and adjusts only the current request.
+
+- Up to 1,024 tokens, omit manual thinking so the full cap is available for the answer.
+- From 1,025 to 2,047 tokens, use 1,024 for the thinking budget. At 1,651 tokens
+  this leaves at least 627 for the answer. Very small caps can still truncate it.
+- At 2,048 tokens or more, reserve at least 1,024 tokens or 25% of the cap,
+  whichever is larger, for the answer. At 8,192 tokens, xhigh/max use a thinking
+  budget of 6,144. At 12,288, they use 9,216.
 
 GLM-5.2 fast and utility requests retain the legacy disabled-thinking dialect:
 no effort field by default, or the existing SenseNova policy when the model is

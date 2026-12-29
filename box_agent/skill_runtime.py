@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import json
-from collections.abc import Callable, MutableMapping, MutableSequence
+from collections.abc import Callable, Iterable, MutableMapping, MutableSequence
 from contextlib import contextmanager
 from dataclasses import replace
 from typing import Any
@@ -86,24 +86,50 @@ class SkillRuntime:
         # them across retries until a complete read or explicit removal.
         self._restoring = self._restore_pending
 
+    def _active_skills(self, *, strict: bool) -> set[str]:
+        active = set(self.selected_names) | set(self.restoring_names) | set(self.turn_deliveries)
+        catalog = self._reference_validation.catalog if self._reference_validation else self.loader
+        if catalog is not None:
+            for name in sorted(active):
+                if name in self.state.reads and self.state.reads[name].source == "caller":
+                    continue
+                try:
+                    active.update(skill.name for skill in resolve_required_skills(catalog, [name]))
+                except SkillDependencyError:
+                    # An unavailable root must not demote other roots' dependencies.
+                    if strict:
+                        raise
+        return active
+
+    @property
+    def active_skill_names(self) -> set[str]:
+        return self._active_skills(strict=False)
+
     @property
     def reclaimable_after_compaction(self) -> frozenset[str]:
-        active = set(self.selected_names) | set(self.restoring_names) | set(self.turn_deliveries)
-        if self.loader is not None and active:
-            names = sorted(name for name in active
-                           if name not in self.state.reads or self.state.reads[name].source != "caller")
-            try:
-                active.update(skill.name for skill in resolve_required_skills(self.loader, names))
-            except SkillDependencyError:
-                # A failed selection is not evidence that older methods can
-                # be discarded. Normal request validation reports the error.
-                return frozenset()
+        try:
+            active = self._active_skills(strict=True)
+        except SkillDependencyError:
+            # A failed selection is not evidence that older methods can be discarded.
+            return frozenset()
         # A new turn alone does not establish a task switch. Without a current
         # method selection/read, conservatively preserve possible continuation.
         return frozenset(self._compaction_candidates - active) if active else frozenset()
 
+    def _distinct_names(self, names: Iterable[str]) -> tuple[str, ...]:
+        """Send one body if a host or an old session names both sides of a builtin rename."""
+        selected = dict.fromkeys(names)
+        catalog = self._reference_validation.catalog if self._reference_validation else self.loader
+        if catalog is not None and len(selected) > 1:
+            for name in tuple(selected):
+                skill = catalog.get_skill(name)
+                if (skill and skill.source == "builtin" and skill.declared_skill
+                        and skill.declared_skill.name in selected):
+                    del selected[name]
+        return tuple(selected)
+
     def select(self, names: list[str] | tuple[str, ...]) -> None:
-        self.state.selected = tuple(dict.fromkeys(name.strip() for name in names if name.strip()))
+        self.state.selected = self._distinct_names(name.strip() for name in names if name.strip())
 
     def materialize_selected_messages(self, messages: list[Any]) -> tuple[tuple[str, str], ...]:
         """Return durable runtime messages for explicitly selected Skills.
@@ -244,16 +270,11 @@ class SkillRuntime:
 
     @property
     def active_names(self) -> tuple[str, ...]:
-        return self._active_names(refresh=True)
+        return self.current_active_names
 
     @property
     def current_active_names(self) -> tuple[str, ...]:
         """Use published source facts for synchronous tool exposure."""
-        return self._active_names(refresh=False)
-
-    def _active_names(self, *, refresh: bool) -> tuple[str, ...]:
-        if refresh and self.loader is not None and self._reference_validation is None:
-            self.loader.maybe_reload()
         names = []
         for name in dict.fromkeys((*self.state.reads, *self.state.selected)):
             try:
@@ -373,7 +394,7 @@ class SkillRuntime:
         self.state = SkillSessionState(reads=restored,
                                        sequence=max((item.order for item in restored.values()), default=0))
         self._restore_diagnostics = diagnostics
-        self._restore_pending = tuple(restored)
+        self._restore_pending = self._distinct_names(restored)
         self._restoring = ()
         self._restore_generation += 1
         self._deferred_restore_records = []
@@ -438,7 +459,7 @@ class SkillRuntime:
 
     def _remember(self, skill: Any, prompt: str, reason: str, metadata: dict[str, Any]) -> None:
         self._deferred_restore_records = [row for row in self._deferred_restore_records if row.get("name") != skill.name]
-        revision = sha256(prompt.encode()).hexdigest()
+        revision = metadata["revision"]
         old = self.state.reads.get(skill.name)
         ranges = set(old.delivered_ranges) if (old is not None and old.revision == revision
                   and old.source == skill.source and old.path == str(skill.skill_path or "")) else set()
@@ -483,18 +504,15 @@ class SkillRuntime:
         return self._legacy_system_suffixes
 
     def resolve_reference(self, name: str) -> SkillReferenceSnapshot:
-        """Validate the effective source and return data without recording a read."""
-        import json
-
+        """Resolve instructions without recording a read or probing for updates."""
         if self._reference_validation is not None:
             return self._reference_validation.resolve(name)
-        if self.loader is not None:
-            self.loader.maybe_reload()
-        skill = self._resolve(name.strip())
+        return self.validate_references((name.strip(),)).resolve(name)
+
+    @staticmethod
+    def snapshot(skill: Any, catalog: Any) -> SkillReferenceSnapshot:
         prompt = skill.to_prompt()
-        if self.loader is not None:
-            self.loader.verify_skill_source(skill)
-        metadata = self._metadata(skill, prompt, offset=0, reason="tool")
+        metadata = SkillRuntime._metadata(skill, prompt, catalog)
         return SkillReferenceSnapshot(skill.name, skill.source, str(skill.skill_path or ""),
                                       metadata["revision"], prompt, json.dumps(metadata, ensure_ascii=False))
 
@@ -503,7 +521,7 @@ class SkillRuntime:
         for name in names:
             record = self.state.reads.get(name)
             if record is not None and record.source == "caller":
-                metadata = self._metadata(self._resolve(name), record.prompt, offset=0, reason="tool")
+                metadata = self._metadata(self._resolve(name), record.prompt, self.loader)
                 references[name] = SkillReferenceSnapshot(name, record.source, record.path, record.revision,
                                                           record.prompt, json.dumps(metadata, ensure_ascii=False))
         return references
@@ -511,17 +529,24 @@ class SkillRuntime:
     def validate_references(self, names: tuple[str, ...]) -> SkillValidation:
         callers = self._caller_references(names)
         source_names = tuple(name for name in names if name not in callers)
-        result = (self.loader.validate_references(source_names) if self.loader is not None and source_names
-                  else self._unvalidated_references(source_names))
-        return SkillValidation({**result.references, **callers}, result.catalog, result.timed_out)
+        result = self._loaded_references(source_names)
+        if result is None:
+            result = self.loader.validate_references(source_names)
+        return replace(result, references={**result.references, **callers}) if callers else result
 
     async def avalidate_references(self, names: tuple[str, ...], *, allow_stale: bool = True) -> SkillValidation:
         callers = self._caller_references(names)
         source_names = tuple(name for name in names if name not in callers)
-        result = (await self.loader.avalidate_references(source_names, timeout=self.validation_timeout_seconds,
-                                                       allow_stale=allow_stale)
-                  if self.loader is not None and source_names else self._unvalidated_references(source_names))
-        return SkillValidation({**result.references, **callers}, result.catalog, result.timed_out)
+        result = self._loaded_references(source_names)
+        if result is None:
+            result = await self.loader.avalidate_references(
+                source_names, timeout=self.validation_timeout_seconds, allow_stale=allow_stale)
+        return replace(result, references={**result.references, **callers}) if callers else result
+
+    def _loaded_references(self, names: tuple[str, ...]) -> SkillValidation | None:
+        if self.loader is None or not names:
+            return self._unvalidated_references(names)
+        return self.loader.loaded_references(names)
 
     def _unvalidated_references(self, names: tuple[str, ...]) -> SkillValidation:
         error = SkillDependencyError("SKILL_PROVIDER_UNAVAILABLE", "No Skill source is configured.")
@@ -604,18 +629,19 @@ class SkillRuntime:
 
         return SkillReferenceContext(self).read(name, **kwargs)
 
-    def _metadata(self, skill: Any, prompt: str, *, offset: int, reason: str) -> dict[str, Any]:
+    @staticmethod
+    def _metadata(skill: Any, prompt: str, catalog: Any) -> dict[str, Any]:
         metadata = {"name": skill.name, "source": skill.source, "path": str(skill.skill_path or ""),
-                "revision": sha256(prompt.encode()).hexdigest(), "offset": offset, "end_offset": offset,
+                "revision": sha256(prompt.encode()).hexdigest(), "offset": 0, "end_offset": 0,
                 "instruction_digest": getattr(skill, "instruction_digest", None),
                 "skill_version": str((getattr(skill, "metadata", None) or {}).get("version", "")).strip(),
                 "total_lines": len(prompt.splitlines()), "complete": False, "has_more": False,
                 "required_skills": list(skill.required_skills or []),
-                "related_skills": list(skill.related_skills or []), "reason": reason,
+                "related_skills": list(skill.related_skills or []), "reason": "tool",
                 "guidance": "Method reference only; required_skills must be read before their steps. This does not grant tools or permission."}
         dependencies = []
         for name in dict.fromkeys([*metadata["required_skills"], *metadata["related_skills"]]):
-            related = self.loader.get_skill(name) if self.loader is not None else None
+            related = catalog.get_skill(name) if catalog is not None else None
             description = str(getattr(related, "description", ""))
             dependencies.append({"name": name, "required": name in metadata["required_skills"],
                                  "description": description[:160] + ("… (list_skills for details)" if len(description) > 160 else ""),

@@ -1,4 +1,4 @@
-"""Offline ACP acceptance of the default v2 routing and Skill context."""
+"""Offline ACP acceptance of the default named routing and Skill context."""
 import json
 from types import SimpleNamespace
 
@@ -33,8 +33,9 @@ class TodoModel:
                 name='tool_search', arguments={'tool_names': ['plan_write', 'plan_read', 'todo_write']}))
         elif len(self.requests) == 2:
             search = next(m for m in messages if m.role == 'tool' and m.tool_call_id == 'discover-retired')
-            assert json.loads(search.content)['activated'] == []
-            call = ToolCall(id='todo-v2', type='function', function=FunctionCall(
+            missing = json.loads(search.content)
+            assert missing["total"] == missing["activate"] == 0 and "plan_write" in missing["error"]
+            call = ToolCall(id='todo-direct', type='function', function=FunctionCall(
                 name='todo_write', arguments={'action': 'create', 'todos': [
                     {'task': 'Verify migration', 'status': 'pending'},
                 ]}))
@@ -46,7 +47,7 @@ class TodoModel:
 
 
 @pytest.mark.asyncio
-async def test_default_acp_v2_offers_todo_without_plan_and_persists_skill_catalog(tmp_path):
+async def test_default_acp_named_offers_todo_without_plan_and_persists_skill_catalog(tmp_path):
     folder = tmp_path / 'skills' / 'demo'
     folder.mkdir(parents=True)
     folder.joinpath('SKILL.md').write_text(
@@ -62,7 +63,7 @@ async def test_default_acp_v2_offers_todo_without_plan_and_persists_skill_catalo
     try:
         session = await host.new_session(**acp_params(SimpleNamespace(cwd=str(tmp_path), field_meta={})))
         state = host._sessions[session.sessionId]
-        assert state.agent.tool_interface_version == 2
+        assert state.agent.tool_interface_version == 3
         await host.prompt(**acp_params(SimpleNamespace(sessionId=session.sessionId,
             prompt=[{'text': 'demo workflow'}], field_meta={})))
         assert len(model.requests) >= 2
@@ -83,7 +84,7 @@ async def test_default_acp_v2_offers_todo_without_plan_and_persists_skill_catalo
         history = state.agent.messages
         assert any(m.role == 'assistant' and m.tool_calls and m.tool_calls[0].function.name == 'todo_write'
                    for m in history)
-        assert any(m.role == 'tool' and m.tool_call_id == 'todo-v2' and m.name == 'todo_write' for m in history)
+        assert any(m.role == 'tool' and m.tool_call_id == 'todo-direct' and m.name == 'todo_write' for m in history)
         updates = [u.update.rawOutput for u in conn.updates
                    if isinstance(getattr(u.update, 'rawOutput', None), dict)]
         assert not any(item.get('type') == 'plan_snapshot' for item in updates)

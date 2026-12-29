@@ -12,7 +12,7 @@ import anthropic
 from anthropic._constants import DEFAULT_CONNECTION_LIMITS
 
 from ..auth import is_private_service_url
-from ..network_tls import async_http_client, windows_trust_enabled
+from ..network_tls import async_http_client, desktop_network_enabled
 from ..retry import RetryConfig, StreamInterrupted, async_retry, is_retryable_stream_error
 from ..schema import FunctionCall, LLMResponse, Message, StreamEvent, TokenUsage, ToolCall
 from ..tools.argument_limits import (
@@ -36,6 +36,7 @@ logger = logging.getLogger(__name__)
 # larger than this rarely improve answer quality for agentic workflows and
 # waste tokens. Tune here if we ever expose it as config.
 _THINKING_BUDGET = 8000
+_MIN_THINKING_BUDGET = 1024
 
 
 _PROMPT_CACHE_ENV = "BOX_AGENT_PROMPT_CACHE"
@@ -171,7 +172,7 @@ class AnthropicClient(LLMClientBase):
                     factory=anthropic.DefaultAsyncHttpxClient, follow_redirects=not private_service,
                     limits=DEFAULT_CONNECTION_LIMITS,
                 )
-                if private_service or windows_trust_enabled() else None
+                if private_service or desktop_network_enabled() else None
             ),
         )
 
@@ -197,20 +198,14 @@ class AnthropicClient(LLMClientBase):
             if effort is not None:
                 # The bundled SDK predates output_config; extra_body merges at HTTP top level.
                 params["extra_body"] = {"output_config": {"effort": effort}}
-        elif thinking_enabled and effort != "fast":
+        elif thinking_enabled and effort != "fast" and max_tokens > _MIN_THINKING_BUDGET:
             budget = {
                 "low": 2000, "medium": 4000, "high": 8000, "xhigh": 16000, "max": 32000,
             }.get(effort, _THINKING_BUDGET)
-            # Thinking and the final response share max_tokens. Reserve a
-            # quarter (at least 1024 tokens) for text or tool arguments rather
-            # than allowing high efforts to consume almost the entire cap.
+            # Manual thinking requires 1024 <= budget_tokens < max_tokens.
+            # Shrink the usual response reserve before giving up thinking.
             response_reserve = max(1024, (max_tokens + 3) // 4)
-            budget = min(budget, max_tokens - response_reserve)
-            if budget < 1024:
-                raise ValueError(
-                    "thinking requires max_output_tokens of at least 2048 "
-                    "to leave room for the final response"
-                )
+            budget = min(budget, max(_MIN_THINKING_BUDGET, max_tokens - response_reserve))
             params["thinking"] = {"type": "enabled", "budget_tokens": budget}
         if prompt_cache_enabled():
             apply_cache_breakpoints(params)
@@ -253,8 +248,7 @@ class AnthropicClient(LLMClientBase):
             system_message: Optional system message
             api_messages: List of messages in Anthropic format
             tools: Optional list of tools
-            thinking_enabled: When True, add ``thinking`` config with an
-                8000-token budget (Anthropic native extended thinking).
+            thinking_enabled: Request extended thinking when the output cap allows it.
 
         Returns:
             Anthropic Message response
@@ -644,7 +638,9 @@ class AnthropicClient(LLMClientBase):
         text_content = ""
         thinking_content = ""
         tool_calls: list[ToolCall] = []
-        finish_reason = "stop"
+        # Preserve an absent upstream stop reason through EOF, as the OpenAI
+        # client does. The loop applies its normal fallback outside handoffs.
+        finish_reason: str | None = None
 
         # Token tracking
         input_tokens = 0
@@ -671,7 +667,7 @@ class AnthropicClient(LLMClientBase):
             text_content = ""
             thinking_content = ""
             tool_calls = []
-            finish_reason = "stop"
+            finish_reason = None
             input_tokens = 0
             output_tokens = 0
             cache_read_tokens = 0
@@ -807,7 +803,7 @@ class AnthropicClient(LLMClientBase):
                         # ── Message delta (stop reason + output tokens) ──
                         elif event.type == "message_delta":
                             if hasattr(event, "delta") and hasattr(event.delta, "stop_reason"):
-                                finish_reason = event.delta.stop_reason or "stop"
+                                finish_reason = event.delta.stop_reason or finish_reason
                             if hasattr(event, "usage") and event.usage:
                                 output_tokens = getattr(event.usage, "output_tokens", 0) or 0
             except Exception as exc:

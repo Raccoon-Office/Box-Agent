@@ -6,6 +6,31 @@ from fractions import Fraction
 import numpy as np
 from PIL import Image, ImageDraw
 
+def evenly_spaced(items,limit=12):
+    ordered=sorted(items)
+    if len(ordered)<=limit:
+        return ordered
+    return [ordered[round((len(ordered)-1)*i/(limit-1))] for i in range(limit)]
+
+def action_frames(film,frame):
+    """Sample authored poses as well as regular intervals, e.g. a brief landing."""
+    actors=film.get('actors')
+    if not isinstance(actors,list) or not actors:
+        return []
+    times=set()
+    for actor in [*actors,film]:
+        if not isinstance(actor,dict):
+            continue
+        for track in (('view',) if actor is film else ('path','lift','turn')):
+            rows=actor.get(track)
+            if not isinstance(rows,list):
+                continue
+            for row in rows:
+                if (isinstance(row,list) and row and type(row[0]) in (int,float)
+                        and 0<=row[0]<=film['duration']):
+                    times.add(frame(row[0]))
+    return evenly_spaced(times)
+
 def check_indices(film,draft=False):
     n=film['frames']
     def frame(t):
@@ -15,17 +40,25 @@ def check_indices(film,draft=False):
         key={0,n-1}
         key.update(frame(e['time']) for e in film['events'] if e.get('review'))
         if len(key)>12:
-            ordered=sorted(key)
-            return [ordered[round((len(ordered)-1)*i/11)] for i in range(12)]
-        for i in [*film['cutFrames'],*(frame(t) for t in film.get('keyframes',[]))]:
+            return evenly_spaced(key)
+        poses=action_frames(film,frame)
+        for i in [*film['cutFrames'],*(frame(t) for t in film.get('keyframes',[])),*poses]:
             if len(key)<12:
                 key.add(i)
-        if len(key)<6:
+        if poses:
+            # Two key poses can look identical after a full rotation. Spend
+            # remaining samples on the longest unobserved intervals.
+            while len(key)<min(12,n):
+                ordered=sorted(key)
+                a,b=max(zip(ordered,ordered[1:]),key=lambda pair:pair[1]-pair[0])
+                key.add((a+b)//2)
+        elif len(key)<6:
             for i in range(8):
                 if len(key)<12:
                     key.add(round((n-1)*i/7))
         return sorted(key)
     selected={round((n-1)*i/7) for i in range(8)}
+    selected.update(action_frames(film,frame))
     selected.update(frame(ref['time']) for ref in film.get('references',[]))
     if film.get('quality')=='cinema':
         # Evaluate the interior of every shot, including very short inserts.
@@ -42,8 +75,9 @@ def check_indices(film,draft=False):
             selected.update((max(0,f-1),f,min(n-1,f+1)))
     return sorted(selected)
 
-def sheet(out,images,film,*,cell=None,details=()):
+def sheet(out,images,film,*,cell=None,details=(),views=()):
     from math import ceil
+    labels={v['frame']:v for v in views}
     cols=min(len(images),3) if cell else (4 if film['height']>film['width'] else 3)
     for j in range(0,len(images),12):
         batch=images[j:j+12]
@@ -54,7 +88,14 @@ def sheet(out,images,film,*,cell=None,details=()):
         for i,(index,im) in enumerate(batch):
             x,y=i%cols*(w+4),i//cols*(h+28)
             table.paste(im,(x+(w+4-im.width)//2,y+(h-im.height)//2))
-            draw.text((x+6,y+h+4),f'{index:05}   {index/film["fps"]:.3f} s', fill='#e2ebf1')
+            if index in labels:
+                axes=labels[index]
+                baseline=y+h+13
+                draw.text((x+7,baseline),'LEFT '+axes['left'],anchor='lm',fill='#ffcc55',font_size=16)
+                draw.text((x+w//2,baseline),f"#{index}   from {axes['from']}",anchor='mm',fill='#e2ebf1',font_size=14)
+                draw.text((x+w-6,baseline),axes['right']+' RIGHT',anchor='rm',fill='#ffcc55',font_size=16)
+            else:
+                draw.text((x+6,y+h+4),f'{index:05}   {index/film["fps"]:.3f} s',fill='#e2ebf1')
         for i,(index,im) in enumerate(details):
             width=table.width//len(details)
             scale=min((width-4)/im.width,224/im.height)
@@ -74,6 +115,7 @@ class Review:
         self.previous=None
         self.hold=None
         self.motion=[]
+        self.pose_changes=[]
         self.total=0
     def issue(self,reason,i,level='error'):
         e=self.issues.setdefault((level,reason),{'level':level,'reason':reason,'spans':[]})
@@ -82,6 +124,12 @@ class Review:
             spans[-1][1]=i
         else:
             spans.append([i,i])
+    def measurements(self,index,samples):
+        # Keep issue names stable for interval grouping. Only record actual captures.
+        for reason,values in samples.items():
+            item=self.issues.get(('error',reason))
+            if item and 'sample' not in item:
+                item['sample']=dict(frame=index,**values)
     def frame(self,index,image):
         self.total+=1
         image=image.convert('RGB')
@@ -111,7 +159,13 @@ class Review:
         self.previous=y
     def end_hold(self,i):
         if self.hold is not None and i-self.hold>=max(3,self.film['fps']*.65):
-            self.issue('possible freeze through frame '+str(i),self.hold,'warning')
+            reason='possible freeze through frame '+str(i)
+            self.issue(reason,self.hold,'warning')
+            # Keep the pixel warning independent of the intended motion.
+            # Count only transitions within the decoded low-change interval.
+            if len(self.pose_changes)>i:
+                changes=sum(self.pose_changes[self.hold+1:i+1])
+                self.issues['warning',reason]['sample']=dict(frame=self.hold,through=i,poseChanges=changes)
         self.hold=None
     def finish(self,meta):
         if self.film.get('quality')=='cinema':
@@ -126,7 +180,7 @@ class Review:
             self.issue(f'decoded {self.total} frames, expected {expected}',0)
         if self.motion and max(self.motion)<.15 and self.film.get('motion',True):
             self.issue('no movement detected: check seek(t), camera or occlusion',0)
-        sheet(self.out,self.images,self.film)
+        sheet(self.out,self.images,self.film,views=meta.get('inspectionViews',()))
         if not self.draft and self.film.get('references'):
             from compare import make_comparisons
             meta['comparisons']=make_comparisons(self.project,self.out,self.film)
@@ -147,9 +201,13 @@ class Review:
         write_review(self.out/'review.json',data,checks,warnings=any(f['level']=='warning' for f in findings))
         print(self.out/'review.json',data['status'],flush=True)
         for item in findings[:10]:
-            print(item['level'],item['reason'],item['spans'][:5])
+            print(item['level'],item['reason'],item['spans'][:5],item.get('sample',''))
         print('Inspect',len(self.images),'samples in', (len(self.images)+11)//12,'review-*.jpg sheets',flush=True)
         if bad:
+            if self.preview and not self.film.get('actors') and any(
+                    item['reason'].startswith('out-of-frame:') for item in findings):
+                print('手写跟拍反复出画时，可把整体运动写成动作表，由插件按网格接地、跟拍。'
+                      '保留原工程和画质，用新目录 init shot --plan plan.json --draft，见 references/actors.md。')
             raise SystemExit('Review failed. See review.json and review-*.jpg, fix the project and retry.')
 
 def verify(movie,review,ffmpeg,probe,audio):

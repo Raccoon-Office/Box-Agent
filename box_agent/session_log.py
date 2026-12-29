@@ -27,6 +27,7 @@ from .browser_target import UserBrowserTarget
 from .schema import Message
 from .schema.schema import RequestUsageSnapshot
 from .session_projection import SessionProjection, mark_submitted_tool_results
+from .tool_interface import DEFAULT_TOOL_INTERFACE, RETIRED_DIRECT_INTERFACE, SUPPORTED_TOOL_INTERFACES
 from .windows_session_lock import WINDOWS_LOCK_CONTENTION, WindowsSessionLock
 
 if TYPE_CHECKING:
@@ -117,6 +118,8 @@ def _timed_fsync(fd: int) -> None:
 
 
 SESSION_LOG_VERSION = 1
+# The set accepted on disk includes the retired direct-call experiment.
+_READABLE_TOOL_INTERFACES = (*SUPPORTED_TOOL_INTERFACES, RETIRED_DIRECT_INTERFACE)
 TOOL_NOT_STARTED = "TOOL_NOT_STARTED"
 TOOL_OUTCOME_UNKNOWN = "TOOL_OUTCOME_UNKNOWN"
 KNOWN_EVENT_TYPES = frozenset(
@@ -147,6 +150,9 @@ KNOWN_EVENT_TYPES = frozenset(
         "compaction/summary",
         "compaction/end",
         "subagent/descriptor",
+        "job/registered",
+        "job/settled",
+        "job/notice",
     }
 )
 
@@ -452,7 +458,7 @@ class SessionLog:
         if "history/revise" in self._event_types:
             self._restore_browser_target()
         self._staging_lock = threading.Lock()
-        self._staged: list[tuple[str, dict[str, Any], Future]] = []
+        self._staged: list[tuple[str, dict[str, Any], Future, bool]] = []
         self.undispatched_header_seq: int | None = None
         self._durable_event_count = len(events)
         self._surface: list[tuple[int, Message]] = []
@@ -494,23 +500,24 @@ class SessionLog:
 
     def resolve_tool_interface_version(self, requested: int) -> int:
         """Read the protocol without publishing state during construction."""
-        if type(requested) is not int or requested not in (1, 2):
+        if type(requested) is not int or requested not in SUPPORTED_TOOL_INTERFACES:
             raise ValueError("unsupported tool interface version")
         contracts = [event["data"].get("version") for event in self._events
                      if event["type"] == "tools/contract"]
         if contracts:
-            if any(type(version) is not int or version not in (1, 2)
+            if any(type(version) is not int or version not in _READABLE_TOOL_INTERFACES
                    for version in contracts) or len(set(contracts)) != 1:
                 raise SessionLogIncompatible("session tool interface version is unsupported")
-            return contracts[0]
+            # Keep the log and its original calls intact. Never append a second contract.
+            return DEFAULT_TOOL_INTERFACE if contracts[0] == RETIRED_DIRECT_INTERFACE else contracts[0]
         if self._bound_tool_interface_version is not None:
             return self._bound_tool_interface_version
         return requested if self._newly_created else 1
 
     def bind_tool_interface_version(self, requested: int) -> int:
-        """Pin v2 before its first request; legacy logs remain backward readable."""
+        """Pin the selected protocol before its first request; legacy logs remain backward readable."""
         version = self.resolve_tool_interface_version(requested)
-        if version == 2 and not any(event["type"] == "tools/contract" for event in self._events):
+        if version != 1 and not any(event["type"] == "tools/contract" for event in self._events):
             self.append("tools/contract", {"version": version})
             self.flush()
         self._bound_tool_interface_version = version
@@ -649,11 +656,15 @@ class SessionLog:
 
     def stage_ignorable(self, event_type: str, data: dict[str, Any]) -> Future:
         """Attach an optional record to the next ordinary durability barrier."""
+        return self.stage_event(event_type, data, ignorable=True)
+
+    def stage_event(self, event_type: str, data: dict[str, Any], *, ignorable: bool = False) -> Future:
+        """Queue a fact from the event loop. Only the serialized writer assigns seq and writes."""
         ready = Future()
         with self._staging_lock:
-            if self._closed or self._failed or len(self._staged) >= 64:
+            if self._closed or self._failed or (ignorable and len(self._staged) >= 64):
                 raise SessionLogDurabilityError("cannot stage session record")
-            self._staged.append((event_type, data, ready))
+            self._staged.append((event_type, data, ready, ignorable))
         return ready
 
     def events_of_type(self, event_type: str):
@@ -891,7 +902,7 @@ class SessionLog:
                         )
                     if event_type == "tools/contract":
                         version = event["data"].get("version")
-                        if type(version) is not int or version not in (1, 2):
+                        if type(version) is not int or version not in _READABLE_TOOL_INTERFACES:
                             raise SessionLogIncompatible("session tool interface version is unsupported")
                         if any(previous["type"] == "tools/contract" and
                                previous["data"]["version"] != version for previous in events):
@@ -993,7 +1004,8 @@ class SessionLog:
             "time": int(time.time() * 1000) if timestamp_ms is None else timestamp_ms,
             "data": data,
         }
-        if ignorable:
+        # Job facts use the reliable staging queue, but older readers can skip them.
+        if ignorable or event_type in {"job/registered", "job/settled", "job/notice"}:
             event["ignorable"] = True
         if surface_op is not None:
             event["surfaceOp"] = surface_op
@@ -1026,10 +1038,12 @@ class SessionLog:
         with self._staging_lock:
             staged, self._staged = self._staged, []
         try:
-            for event_type, data, ready in staged:
+            for event_type, data, ready, ignorable in staged:
                 try:
-                    self.append(event_type, data, ignorable=True)
+                    self.append(event_type, data, ignorable=ignorable)
                 except (TypeError, ValueError, UnicodeError) as exc:
+                    if not ignorable:
+                        raise
                     # Encoding a malformed optional record has not touched the
                     # file. Required conversation records can still be flushed.
                     ready.set_exception(exc)
@@ -1038,14 +1052,14 @@ class SessionLog:
             _timed_fsync(self._handle.fileno())
             self._durable_event_count = event_count
         except Exception as exc:
-            for _, _, ready in staged:
+            for _, _, ready, _ in staged:
                 if not ready.done():
                     ready.set_exception(exc)
             if isinstance(exc, OSError):
                 self._failed = True
                 raise SessionLogDurabilityError("session log flush failed") from exc
             raise
-        for _, _, ready in staged:
+        for _, _, ready, _ in staged:
             if not ready.done():
                 ready.set_result(None)
 
@@ -1863,17 +1877,82 @@ class SessionLog:
         )
         return closers
 
-    def prepare_resume(self) -> list[dict[str, Any]]:
+    def _scan_job_events(
+        self,
+    ) -> tuple[dict[str, dict[str, Any]], dict[str, dict[str, Any]], set[str]]:
+        """Collect unsettled jobs, crash-lost jobs, and already-notified job IDs."""
+        unsettled: dict[str, dict[str, Any]] = {}
+        lost: dict[str, dict[str, Any]] = {}
+        notified: set[str] = set()
+        if not self.has_event_type("job/registered"):
+            return unsettled, lost, notified
+        for event in self._active_events():
+            event_type = event.get("type")
+            data = event.get("data", {})
+            if event_type == "job/registered":
+                jid = str(data.get("job_id") or "")
+                if jid:
+                    unsettled[jid] = data
+            elif event_type == "job/settled":
+                jid = str(data.get("job_id") or "")
+                if jid:
+                    info = unsettled.pop(jid, {})
+                    if data.get("status") == "lost":
+                        lost[jid] = {**info, **data}
+                    else:
+                        lost.pop(jid, None)
+            elif event_type == "job/notice":
+                for jid in data.get("job_ids") or ():
+                    notified.add(str(jid))
+        return unsettled, lost, notified
+
+    def unnotified_lost_jobs(self) -> list[dict[str, Any]]:
+        """Return crash-lost background jobs that have not yet been surfaced via job/notice."""
+        _, lost, notified = self._scan_job_events()
+        return [entry for jid, entry in lost.items() if jid not in notified]
+
+    def repair_unsettled_jobs(
+        self, owned_jobs: dict[str, dict[str, Any] | None] | None = None,
+    ) -> list[dict[str, Any]]:
+        """Recover known outcomes and mark only unowned jobs as lost."""
+        unsettled, _, _ = self._scan_job_events()
+        # A replaced ACP handle can reconnect to the same process. A service
+        # may still be live (None), or have finished while its log was closed.
+        owned = owned_jobs or {}
+        return [
+            self.append(
+                "job/settled",
+                owned.get(jid) or {
+                    "job_id": jid,
+                    "status": "lost",
+                    "cause": "interrupted",
+                    "exit_code": None,
+                    "finished_at": None,
+                    "awaited": False,
+                    "label": info.get("label", ""),
+                    "kind": info.get("kind", "job"),
+                },
+            )
+            for jid, info in unsettled.items()
+            if jid not in owned or owned[jid] is not None
+        ]
+
+    def prepare_resume(
+        self, *, owned_jobs: dict[str, dict[str, Any] | None] | None = None,
+    ) -> list[dict[str, Any]]:
         """Close a crash-open lifecycle and durably delimit the loaded prefix."""
 
         appended = self.repair_interrupted_turn()
+        appended.extend(self.repair_unsettled_jobs(owned_jobs))
         appended.append(self.append("session/end-seed", {}))
         self.flush()
         return appended
 
-    def prepare_resume_projection(self, projection: SessionProjection) -> SessionProjection:
+    def prepare_resume_projection(
+        self, projection: SessionProjection, *, owned_jobs: dict[str, dict[str, Any] | None] | None = None,
+    ) -> SessionProjection:
         """Reuse validated state unless crash repair appended new session facts."""
-        appended = self.prepare_resume()
+        appended = self.prepare_resume(owned_jobs=owned_jobs)
         if any(event["type"] not in {"step/end", "turn/end", "session/end-seed"}
                for event in appended):
             return self.replay()
@@ -1892,7 +1971,7 @@ class SessionLog:
         with self._staging_lock:
             self._closed = True
             staged, self._staged = self._staged, []
-        for _, _, ready in staged:
+        for _, _, ready, _ in staged:
             if not ready.done():
                 ready.set_exception(SessionLogDurabilityError("session log closed before checkpoint"))
         self._pending_message_metadata.clear()

@@ -4,6 +4,16 @@
 SDK 包版本与 ACP 线协议版本是两回事：`initialize.protocolVersion` 仍使用整数 `1`。
 本次按 Lab / Box-Agent 配套版本验收，不提供与旧组件混装的兼容层。
 
+## 桌面系统代理
+
+支持反向查询的桌面宿主启动 stdio 子进程时设置 `BOX_AGENT_DESKTOP_PROXY=1`。Agent 启动时消费该变量，独立 CLI 和未声明能力的宿主沿用 HTTPX 自身的代理选择。macOS 通过 truststore 使用钥匙串信任策略并保留 certifi 根证书，Windows 沿用系统 CA 扩展。显式 CA 配置与 `RACCOON_DISABLE_SYSTEM_CA=1` 继续生效。
+
+模型、认证和 HTTP MCP 的共享客户端保留调用方指定的传输、代理和 `trust_env=False`。本机回环及 .local、按 HTTPX 规则命中 NO_PROXY 的目标直连。后台经验学习保留当前宿主的代理解析器。IPv6 地址使用压缩小写形式查询。其余请求优先采用显式环境代理，否则通过 ACP 发送 `_network/resolve_proxy`，参数如 `{"origin":"https://model.example"}`，不含路径、查询串和凭据。宿主返回 `{"rule":"PROXY 127.0.0.1:7890"}` 或 `{"rule":"DIRECT"}` 等 Chromium 规则。
+
+同一 ACP 连接内仅合并同源、尚未完成的查询，查询完成后不缓存结果。单个等待方取消不影响其他请求。解析最多等待 4 秒，按出口复用连接池。
+
+发出请求前依次检查规则，采用首个可用的 DIRECT、PROXY、HTTP、HTTPS、SOCKS、SOCKS4 或 SOCKS5。SOCKS 和 SOCKS4 使用本机解析的 IPv4 目标，遇到 IPv6 字面地址时跳过该候选。没有可用规则时向当前请求返回代理错误。选定后连接失败不切换线路，不重放请求。已有流可继续读取，关闭客户端后迟到的结果不能新建连接。
+
 ## 接口与职责
 
 - Agent Python 接口为 `initialize`、`new_session`、`load_session`、`resume_session`、`prompt`、`cancel`、`ext_method`，
@@ -120,7 +130,9 @@ Agent 最多保留最近使用的 8 个可回收空闲会话，回收时释放�
 
 SDK 自动去掉一个前导下划线；回调名不要再加 `_`。这两个扩展不经过 `_bound_session` 或活跃轮 busy 检查。ping 不执行模型、工具、文件读写或会话恢复。retry 只访问原 `(sessionId, turn_id)` 及宿主身份的退役记录；并发重复调用共用一次有界尝试，不访问新轮。未知或非所属记录返回 `UNKNOWN_CANCELLED_TURN`。未完成记录不因新轮建立而删除，完成后仅保留有上限的轻量回执。
 
-`cancelled` 表示逻辑执行结束；`cleanup_pending: true` 仍需保护旧资源可能写入的文件。后续 `session_info_update._meta` 带 `turnId` 和 `cleanup_complete: true`，或 `cleanup_failed: true, cleanup_retryable: true, cleanup_error_code: RESOURCE_CLEANUP_UNCONFIRMED`。清理失败落入已有诊断日志，不写已关闭的 Session Log。完成状态不能被迟到的 pending/failed 撤销；宿主按来源 child/启动代次、会话、轮次核对。未声明能力时不发送新扩展，不把不支持方法当成共享进程故障。
+`cancelled` 表示旧轮次已停止接收工作。收到 `cleanup_pending: true` 时，宿主应保持该会话忙碌，保护旧资源可能写入的文件。只有原进程和启动代次、会话、轮次均匹配的清理确认到达，且本地收尾完成，才能开始下一轮。其他会话可以继续执行。
+
+例如 A 取消后仍在关闭工具，用户又向 A 发送消息。ACP 在重新绑定会话前最多等待 5 秒确认资源清理。清理失败或等待超时会返回 `SESSION_BUSY`，新消息尚未执行。宿主应保留输入，等待 `session_info_update._meta` 返回原 `turnId` 和 `cleanup_complete: true`。收到 `cleanup_failed: true, cleanup_retryable: true, cleanup_error_code: RESOURCE_CLEANUP_UNCONFIRMED` 后，可通过已协商的 `_session/retry_cleanup` 重试清理，返回 `complete` 也可确认完成。迟到的 pending/failed 不撤销已有确认。清理失败写入诊断日志，不写已关闭的 Session Log。未声明能力时不发送新扩展。
 
 旧连接已退役时，可在新连接恢复聊天绑定；文件保护另行等待资源退出确认。POSIX 的 Bash、Python 工具可建立独立进程组，因此 Agent 本体或其进程组退出不能单独证明这些工具退出。缺少完整证据时保留旧 writer 的文件保护；Windows 外层 Job 的成员全部退出可作为完整进程树证据。迟到的旧进程确认只作用于该进程拥有的记录。
 首轮标题生成任务完成后，会话才可参与空闲回收。设备委派发送超时、结果未知且无在途请求时，会话可以回收。同一 Agent 连接中的迟到设备回执可以重新打开原日志，父轮自然结束时仍沿用发起该委派的组织处理续跑。

@@ -115,6 +115,7 @@ async def environment(tmp_path, monkeypatch, *, interface_version=1, exit_after_
     monkeypatch.setattr(mcp_loader, "_mcp_connections", [backend])
     monkeypatch.setattr(mcp_loader, "_mcp_status", {})
     monkeypatch.setattr(mcp_loader, "_mcp_connection_epochs", {})
+    monkeypatch.setattr(mcp_loader, "_mcp_status", {})
     if standard_definition is not None:
         # Plugin launches check both the registered definition and epoch before opening stdio.
         monkeypatch.setattr(mcp_loader, "_mcp_server_definitions", {backend.name: standard_definition})
@@ -468,11 +469,15 @@ async def test_app_call_after_user_decision_keeps_model_checkpoint_and_history(
         assert response.field_meta["lastStopReason"] == "waiting_for_user"
         assert agent.active_tool_run_context is None
         checkpoint = list(agent.session_log.events_of_type("completion.paused"))[-1]["data"]
-        assert "get_skill" in checkpoint["checks"]
+        assert "get_skill" not in checkpoint["checks"]
+        assert "mcp_app_followup" in checkpoint["checks"]
+        # Replay a pause written before mandatory Skill recovery was retired.
+        legacy = {"version": 1, "deferred": {}, "work_attempted": True, "recovering": ["demo"]}
+        checkpoint = {**checkpoint, "checks": {**checkpoint["checks"], "get_skill": legacy}}
         if invalid_checkpoint:
-            checkpoint = {**checkpoint, "version": 99}
-            agent.session_log.append("completion.paused", checkpoint, ignorable=True)
-            agent.session_log.flush()
+            checkpoint["version"] = 99
+        agent.session_log.append("completion.paused", checkpoint, ignorable=True)
+        agent.session_log.flush()
         checkpoint_before = deepcopy(checkpoint)
         if reload_session:
             await host.load_session(str(tmp_path), session_id)

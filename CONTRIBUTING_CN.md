@@ -27,6 +27,8 @@
 
 ### 提交代码
 
+请先查阅 [AGENTS.md 中的当前 PR 目标分支](AGENTS.md#版本分支与-pr)。将下文的 `RELEASE_BRANCH` 设为该分支名，创建 PR 时在 GitHub 的 `base` 下拉框选择同一分支。
+
 #### 准备工作
 
 1. Fork 本仓库

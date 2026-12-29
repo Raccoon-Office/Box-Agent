@@ -17,6 +17,7 @@ from ..config import derive_context_token_limit
 from ..retry import RetryConfig
 from ..schema import LLMProvider, LLMResponse, Message, StreamEvent
 from ..session_trace import emit_session_trace
+from ..tool_interface import is_tool_catalog
 from .base import LLMClientBase, closing_llm_stream
 from .debug_logging import full_payload_logging_enabled
 from .reasoning import ReasoningEffort, parse_reasoning_effort, parse_raccoon_thinking_level
@@ -38,6 +39,9 @@ def _trace_request_message(message: Message) -> dict[str, Any]:
     payload = message.model_dump(exclude_none=True, exclude=Message.PROJECTION_METADATA)
     if message.role == "user":
         payload["source"] = message.source
+        if (message.source == "runtime" and message.runtime_kind == "tool_descriptions"
+                and is_tool_catalog(message.content)):
+            payload["content"] = message.model_content()
     if not message.trace_redact_content or not isinstance(message.content, list):
         return payload
 
