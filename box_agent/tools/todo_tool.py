@@ -384,6 +384,37 @@ class TodoWriteTool(Tool):
         )
 
 
+class TodoReview:
+    """One reminder per run, limited to open items created or changed in this run."""
+
+    def __init__(self, writer: Tool | None):
+        self._store = writer._store if isinstance(writer, TodoWriteTool) else None
+        # Store commits replace the whole mapping. Retain the prior snapshot without
+        # copying every historical row at the start of each conversation turn.
+        self._initial = self._store._items if self._store else {}
+        self._sent = False
+
+    def reminder(self) -> str | None:
+        if self._sent or self._store is None or self._store._items is self._initial:
+            return None
+        ids = [
+            "#" + row["id"] for row in self._store._items.values()
+            if row["status"] in ("pending", "in_progress") and row != self._initial.get(row["id"])
+        ]
+        if not ids:
+            return None
+        self._sent = True
+        listed = ", ".join(ids[:12])
+        if len(ids) > 12 or len(listed) > 256:
+            listed = f"{len(ids)} items (use todo_read to check IDs)"
+        return (
+            f"Execution result already received. Review open todos from this turn: {listed}. "
+            "The report alone is not proof. Use todo_write by ID only for changes verified against actual results. "
+            "Leave unfinished or uncertain work open and explain limitations. "
+            "Do not repeat delivery or resubmit the same report. Avoid repeating text already shown."
+        )
+
+
 class TodoReadTool(Tool):
     """Read the current todo list."""
 

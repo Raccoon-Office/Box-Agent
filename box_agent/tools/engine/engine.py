@@ -49,6 +49,7 @@ from ..jobs import (
     format_promoted_notice,
 )
 from ..process_cleanup import await_cleanup, start_cleanup
+from ..todo_tool import TodoReview
 from ..execution_result_tool import EXECUTION_RESULT_TOOL_NAME, ExecutionReview, ReportExecutionResultTool
 from ..file_change_receipts import persist_file_change
 from ..delegated_budget import DelegatedBudget, current_budgets
@@ -204,6 +205,7 @@ class DefaultToolEngine:
         self._framework_errors: dict[str, int] = {}
         self._empty_search_guidance = False
         self._wait_guidance = WaitGuidance()
+        self._todo_review = TodoReview(self._tools.get("todo_write") if not context.nested else None)
         self._execution_targets: dict[str, Tool] = {}
         self._job_registry = context.job_registry
         if self._job_registry is not None:
@@ -862,6 +864,8 @@ class DefaultToolEngine:
             summary.executed_targets.append(call.target)
         if result.success:
             summary.successful_tools.add(call.name)
+            if isinstance(call.target, ReportExecutionResultTool) and result.raw_output:
+                summary.reported_outcome = result.raw_output.get("outcome")
             if (result.content or "").strip() and not search_files_result_is_empty(result):
                 summary.made_progress = True
             if call.allowed and call.target is not None and call.target.ends_turn_after_success(result):
@@ -1316,6 +1320,11 @@ class DefaultToolEngine:
             ))
         if summary.repair_guidance:
             self._placeholder_repairs += 1
+        elif (summary.reported_outcome == "completed" and not summary.completed_turn_ending_tool
+              and (self._options.max_steps is None or control.step < self._options.max_steps)
+              and (self.remaining_tool_calls is None or self.remaining_tool_calls > 0)):
+            # Check the final snapshot: the same batch may also update the list.
+            summary.repair_guidance = self._todo_review.reminder()
         summary.search_guidance = self._search.guidance(search, self._budget.tool_call_counts.get("web_search", 0))
         yield summary
 

@@ -147,3 +147,4 @@ class ToolStepSummary:
     correction_notices: list[CorrectionNotice] = field(default_factory=list)
     repair_guidance: str | None = None
     search_guidance: str | None = None
+    reported_outcome: str | None = None
