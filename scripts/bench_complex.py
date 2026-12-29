@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
-from contextlib import AsyncExitStack, aclosing
+from contextlib import AsyncExitStack, aclosing, asynccontextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
 from io import BytesIO
@@ -137,17 +137,21 @@ def prepare(folder, task_id, eval35_zip=EVAL35, inputs_zip=INPUTS):
 
 def year_checks(reply):
     """Treat explicit exclusions separately, including lists and table rows."""
+    # The endpoints of the question's date range are not answer choices.
+    reply = re.sub(r"(?<!\d)2020\s*[-–—]\s*2023(?!\d)", "", reply)
     negative = (r"不符合|不满足|未达|不达|未满足|排除|不包括|不合格|未通过|否|[❌✗×]|"
-                r"\b(?:no|not|neither|failed|exclude[ds]?|didn['’]t)\b")
+                r"\b(?:no|false|not|neither|failed|exclude[ds]?|didn['’]t)\b")
     positive = r"符合|满足|达标|通过|仅有|只有|[✅✓]|\b(?:yes|met|qualif\w*|both|only|pass(?:ed)?)\b"
-    split = (r"[。；;！!\n]|\.(?!\d)|[，,]\s*(?=但|而|but|while|whereas|不符合|未达|排除|not\b)"
+    split = (r"[。；;！!\n]|\.(?!\d)|[，,]\s*(?=但|而|but|while|whereas|不符合|未达|排除|not\b|neither\b|exclude[ds]?\b)"
              r"|\s+(?:but|while|whereas)\s+|(?<=符合)[，,]|(?<=达标)[，,]|(?<=满足)[，,]")
     accepted, mentioned, excluded = set(), set(), set()
     for clause in re.split(split, reply, flags=re.I):
         years = set(re.findall(r"(?<!\d)202[0-3](?!\d)", clause))
         if re.search(negative, clause, re.I):
             excluded.update(years)
-        elif re.search(positive, clause, re.I):
+        elif re.search(positive, clause, re.I) or (
+            len(years) > 1 and not re.sub(r"202[0-3]|\band\b|[年和及\s*,，、&]", "", clause, flags=re.I)
+        ):
             accepted.update(years)
         else:
             mentioned.update(years)
@@ -437,12 +441,14 @@ class ComplexTrace(BenchTrace):
 
     def __init__(self, case):
         super().__init__(case)
+        self.last_activity = monotonic()
         self.steps = {}
         self.child_step = ContextVar("classic_child_step", default=None)
         self.started = {}
         self.diagnostics = []
 
     def add(self, kind, **fields):
+        self.last_activity = monotonic()
         super().add(kind, **fields)
         if kind == "model_output":
             event = self.events[-1]
@@ -457,6 +463,7 @@ class ComplexTrace(BenchTrace):
                 event["role"] = "root"
 
     def observe(self, event, child=""):
+        self.last_activity = monotonic()
         scope = CURRENT.get()
         owner = scope.owner if scope else child or "root"
         if isinstance(event, StepStart):
@@ -465,7 +472,7 @@ class ComplexTrace(BenchTrace):
             self.diagnostics.append(dict(owner=owner, step=self.steps.get(owner), error=event.message))
         elif isinstance(event, ToolCallStart):
             dispatch = scope.row.dispatch_id if scope and scope.row else None
-            self.started[owner, event.tool_call_id] = event.tool_name, monotonic(), dispatch
+            self.started[owner, event.tool_call_id] = event.tool_name, self.last_activity, dispatch
         elif isinstance(event, ToolCallResult):
             key = owner, event.tool_call_id
             _, started, dispatch = self.started.pop(key, (None, None, None))
@@ -542,7 +549,7 @@ class ComplexTrace(BenchTrace):
 def make_client(cfg):
     return LLMClient(
         api_key=cfg.api_key, provider=LLMProvider(cfg.provider), api_base=cfg.api_base,
-        model=cfg.model, auth_file=cfg.auth_file, timeout=120, context_window=cfg.context_window,
+        model=cfg.model, auth_file=cfg.auth_file, timeout=cfg.timeout, context_window=cfg.context_window,
         max_output_tokens=cfg.max_output_tokens or 8192, image_input=cfg.image_input,
         retry_config=RetryConfig(enabled=True, max_retries=2),
     )
@@ -740,6 +747,42 @@ async def close_trial_browser(browser_key, trace):
         trace.diagnostics.append(dict(owner="root", step=trace.steps.get("root"), error=error))
 
 
+class IdleTimeoutError(TimeoutError):
+    pass
+
+
+@asynccontextmanager
+async def idle_watchdog(trace, seconds):
+    if not seconds:
+        yield
+        return
+
+    # Let asyncio distinguish our cancellation from a caller cancelling the trial.
+    deadline = asyncio.timeout(None)
+
+    async def monitor():
+        interval = min(1.0, max(0.01, seconds / 4))
+        while True:
+            await asyncio.sleep(interval)
+            if monotonic() - trace.last_activity >= seconds:
+                deadline.reschedule(asyncio.get_running_loop().time())
+                return
+
+    trace.last_activity = monotonic()
+    try:
+        async with deadline:
+            watcher = asyncio.create_task(monitor())
+            try:
+                yield
+            finally:
+                watcher.cancel()
+                await asyncio.gather(watcher, return_exceptions=True)
+    except TimeoutError as exc:
+        if deadline.expired():
+            raise IdleTimeoutError from exc
+        raise
+
+
 async def trial(args, group, task_id, folder, config, client, base_tools, secrets):
     history = folder.parent / "session_logs"
     trace_file = folder.parent / "trace.json"
@@ -770,7 +813,10 @@ async def trial(args, group, task_id, folder, config, client, base_tools, secret
             tools, prompt, runtime = await catalog(folder, config, base_tools, child, log, stack, question)
             started = monotonic()
             try:
-                async with asyncio.timeout(args.timeout):
+                async with (
+                    asyncio.timeout(args.timeout if args.timeout > 0 else None),
+                    idle_watchdog(trace, args.idle_timeout),
+                ):
                     if group == "classic_full":
                         await classic(question, folder, trace, tools, prompt, main, log, config)
                     else:
@@ -855,7 +901,9 @@ def parse_args(argv=None):
     parser.add_argument("--tasks", default=",".join(TASKS))
     parser.add_argument("--concurrency", type=int, default=3)
     # Only a benchmark watchdog for hung trials, independent of product timeouts.
-    parser.add_argument("--timeout", type=float, default=1200)
+    parser.add_argument("--timeout", type=float, default=0, help="Total seconds per trial (0 for unlimited).")
+    parser.add_argument("--idle-timeout", type=float, default=600,
+                        help="Seconds without trace activity before cancellation (0 to disable).")
     parser.add_argument("--max-steps", type=int, default=0, help="Step limit per run (0 for unlimited).")
     args = parser.parse_args(argv)
     for name, choices in (("groups", GROUPS), ("tasks", TASKS)):
@@ -863,8 +911,12 @@ def parse_args(argv=None):
         if len(selected) != len(set(selected)) or set(selected).difference(choices):
             parser.error(f"--{name} must select distinct values from {', '.join(choices)}")
         setattr(args, name, selected)
-    if args.concurrency <= 0 or not math.isfinite(args.timeout) or args.timeout <= 0:
-        parser.error("concurrency and timeout must be positive")
+    if args.concurrency <= 0:
+        parser.error("concurrency must be positive")
+    for name in ("timeout", "idle_timeout"):
+        value = getattr(args, name)
+        if not math.isfinite(value) or value < 0:
+            parser.error(f"--{name.replace('_', '-')} must be finite and nonnegative")
     if args.max_steps < 0:
         parser.error("max-steps must be nonnegative")
     return args

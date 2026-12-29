@@ -352,7 +352,7 @@ def offline(tmp_path, monkeypatch):
 
     def model(**kwargs):
         assert kwargs["max_output_tokens"] == 37000 and kwargs["model"] == script.model
-        assert kwargs["timeout"] == 120 and kwargs["retry_config"].enabled
+        assert kwargs["timeout"] == 1200 and kwargs["retry_config"].enabled
         return script
 
     monkeypatch.setattr(bench, "LLMClient", model)
@@ -615,6 +615,56 @@ async def test_trial_browser_cleanup_error_is_reported(offline, monkeypatch):
     assert trace["diagnostics"][-1]["error"] == row["error"]
 
 
+def test_make_client_uses_configured_timeout(monkeypatch):
+    from box_agent.config import LLMConfig
+
+    monkeypatch.setattr(bench, "LLMClient", dict)
+    assert bench.make_client(LLMConfig(timeout=345.5))["timeout"] == 345.5
+
+
+@pytest.mark.parametrize("activity", ["add", "observe"])
+async def test_progress_keeps_trial_alive(offline, monkeypatch, activity):
+    args, _, _ = offline
+    args.groups = ["classic_full"]
+    args.timeout, args.idle_timeout = 0, 0.1
+
+    async def progress(question, folder, trace, *rest):
+        for step in range(8):
+            await asyncio.sleep(0.025)
+            if activity == "add":
+                trace.add("model_input")
+            else:
+                trace.observe(bench.StepStart(step, None))
+        (folder / "qr.html").write_text(QR)
+
+    monkeypatch.setattr(bench, "classic", progress)
+    await bench.run(args)
+    row, = json.loads((args.output / "summary.json").read_text())
+    assert row["ok"] and row["total_s"] > args.idle_timeout
+
+
+async def test_idle_timeout_cancels_stalled_trial_and_saves_trace(offline, monkeypatch):
+    args, _, _ = offline
+    args.groups = ["classic_full"]
+    args.timeout, args.idle_timeout = 0, 0.05
+    cancelled = asyncio.Event()
+
+    async def stall(question, folder, trace, *rest):
+        trace.add("model_input")
+        try:
+            await asyncio.Future()
+        except asyncio.CancelledError:
+            cancelled.set()
+            raise
+
+    monkeypatch.setattr(bench, "classic", stall)
+    await asyncio.wait_for(bench.run(args), 5)
+    row, = json.loads((args.output / "summary.json").read_text())
+    trace = json.loads((args.output / "classic_full-FS_Q84_QRCode/trace.json").read_text())
+    assert cancelled.is_set() and not row["ok"] and row["total_s"] >= args.idle_timeout
+    assert trace["errors"] == [row["error"]] == ["IdleTimeoutError"]
+
+
 async def test_timeout_counts_pending_browser_call(offline, monkeypatch):
     args, _, _ = offline
     args.groups = ["classic_full"]
@@ -658,10 +708,15 @@ def test_cli(tmp_path):
     argv = ["--output", str(tmp_path)]
     args = bench.parse_args(argv)
     assert args.groups == list(bench.GROUPS) and args.tasks == list(ARTIFACTS)
-    assert (args.timeout, args.concurrency, args.max_steps) == (1200, 3, 0)
+    assert (args.timeout, args.idle_timeout, args.concurrency, args.max_steps) == (0, 600, 3, 0)
+    for flag in ("--timeout", "--idle-timeout"):
+        assert getattr(bench.parse_args(argv + [flag, "0"]), flag[2:].replace("-", "_")) == 0
+        for invalid in ("-1", "nan", "inf"):
+            with pytest.raises(SystemExit):
+                bench.parse_args(argv + [flag, invalid])
     assert bench.parse_args(argv + ["--max-steps", "0"]).max_steps == 0
     assert bench.parse_args(argv + ["--max-steps", "12"]).max_steps == 12
-    for extra in (["--tasks", "unknown"], ["--groups", "orch_same_ack,orch_same_ack"], ["--timeout", "nan"],
+    for extra in (["--tasks", "unknown"], ["--groups", "orch_same_ack,orch_same_ack"],
                   ["--concurrency", "0"], ["--max-steps", "-1"]):
         with pytest.raises(SystemExit):
             bench.parse_args(argv + extra)
@@ -669,6 +724,15 @@ def test_cli(tmp_path):
 
 @pytest.mark.parametrize("reply,ok", [
     ("2021 and 2023", True),
+    ("**2021 and 2023** are the only years in 2020–2023 that met both conditions at once.\n"
+     "| 2020 | +122.30% | No | ✗ |\n| 2022 | -40% | No | ✗ |", True),
+    ("2020-2023: 2021 and 2023.\n| 2020 | False |\n| 2022 | 否 |", True),
+    ("2021 in 2020–2023", False),
+    ("2020, 2021, and 2023", False),
+    ("2020, 2021, and 2023.\n|2021|Yes|\n|2023|Yes|", False),
+    ("2021 and 2023, exclude 2020 and 2022.", True),
+    ("Only 2021 and 2023.\n| 2020 | +122.30% | Yes | ✓ |", False),
+    ("2021 and 2023.\n| 2022 | Yes |", False),
     ("2021、2023 符合，2020、2022 不符合", True),
     ("只有 2021 年和 2023 年符合条件，而 2020 年和 2022 年均未达标。", True),
     ("2020 and 2022 did not meet both criteria. Only 2021 & 2023 did.", True),
@@ -704,14 +768,15 @@ def test_pending_tool_elapsed_and_dispatch(monkeypatch):
     from types import SimpleNamespace
 
     trace = bench.ComplexTrace(bench.Case("", {}))
-    clock = iter([10, 13.5])
-    monkeypatch.setattr(bench, "monotonic", lambda: next(clock))
+    now = 10
+    monkeypatch.setattr(bench, "monotonic", lambda: now)
     token = CURRENT.set(SimpleNamespace(owner="W1", request_id="main", row=SimpleNamespace(dispatch_id="D1")))
     try:
         trace.observe(bench.StepStart(2, None))
         trace.observe(bench.ToolCallStart("pending", "read_file", {"path": "x"}))
     finally:
         CURRENT.reset(token)
+    now = 13.5
     pending, = trace.details(None, [])["tool_events"]
     assert (pending["owner"], pending["step"], pending["dispatch_id"], pending["elapsed_s"]) == ("W1", 2, "D1", 3.5)
 
@@ -740,7 +805,7 @@ async def test_classic_parallel_child_steps(offline, monkeypatch):
         assert [e["step"] for e in workers if e["owner"] == owner] == [1, 2]
 
 
-@pytest.mark.parametrize("stage", ["catalog", "cleanup", "cancel"])
+@pytest.mark.parametrize("stage", ["catalog", "cleanup", "cancel", "cancel_running"])
 async def test_trace_survives_trial_interruption(offline, monkeypatch, stage):
     args, _, _ = offline
     args.groups = ["classic_full"]
@@ -757,21 +822,28 @@ async def test_trace_survives_trial_interruption(offline, monkeypatch, stage):
         if stage == "cancel":
             ready.set()
             await asyncio.Future()
-        stack.callback(fail)
+        if stage == "cleanup":
+            stack.callback(fail)
         return await original(folder, config, base_tools, child, log, stack, question)
 
+    async def stall(*args):
+        ready.set()
+        await asyncio.Future()
+
+    if stage == "cancel_running":
+        monkeypatch.setattr(bench, "classic", stall)
     monkeypatch.setattr(bench, "catalog", catalog)
     task = asyncio.create_task(bench.run(args))
-    if stage == "cancel":
+    if stage.startswith("cancel"):
         await asyncio.wait_for(ready.wait(), 5)
         task.cancel()
-    with pytest.raises(asyncio.CancelledError if stage == "cancel" else ExceptionGroup):
+    with pytest.raises(asyncio.CancelledError if stage.startswith("cancel") else ExceptionGroup):
         await task
     saved = (args.output / "classic_full-FS_Q84_QRCode/trace.json").read_text()
     assert "dummy-secret-value" not in saved and "dummy-image-secret" not in saved
     trace = json.loads(saved)
     assert trace["diagnostics"] == [{"error": "[REDACTED]"}]
-    assert trace["errors"] == (["CancelledError"] if stage == "cancel" else ["RuntimeError: [REDACTED]"])
+    assert trace["errors"] == (["CancelledError"] if stage.startswith("cancel") else ["RuntimeError: [REDACTED]"])
     if stage == "cleanup":
         assert trace["llm_calls"] and trace["tool_events"]
 
