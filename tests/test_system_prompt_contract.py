@@ -26,6 +26,16 @@ def test_system_prompt_guides_observable_background_work():
     assert "避免轮询或固定 sleep" in prompt
 
 
+def test_parallel_plan_distinguishes_batching_from_background_execution():
+    prompt = render_system_prompt_template(_prompt())
+    workflow = prompt.split("<workflow>", 1)[1].split("</workflow>", 1)[0]
+    assert "独立的耗时任务一起启动" in workflow
+    assert "用户要求串行" in workflow
+    assert '第一项传 `"run_in_background": true`' in prompt.split('</workflow>', 1)[1]
+    assert "同一响应中连续调用多个 `sub_agent`" in workflow
+    assert "run_in_background" not in resolve_capability_placeholders(_raw_prompt(), {"read_file"})
+
+
 def test_background_guidance_respects_available_executors():
     placeholder = "{BACKGROUND_EXECUTION}"
     assert resolve_capability_placeholders(placeholder, {"read_file"}) == ""

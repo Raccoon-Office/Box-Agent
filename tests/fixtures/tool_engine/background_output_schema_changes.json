@@ -73,8 +73,7 @@
     "bash": {
       "run_in_background": {
         "type": "boolean",
-        "description": "Return job_id immediately. Inspect with job_output or stop with job_kill.",
-        "default": false
+        "description": "TRUE for independent slow commands. Start them together even when exact commands are provided. False blocks later calls: use it for short, dependent or explicitly sequential work. True returns job_id for job_output or job_kill."
       },
       "service": {
         "type": "boolean",

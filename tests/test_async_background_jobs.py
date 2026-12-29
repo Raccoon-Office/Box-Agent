@@ -194,6 +194,9 @@ def test_background_examples_keep_foreground_defaults_and_kernel_order():
         assert tool.parameters["properties"]["run_in_background"]["default"] is False
         assert not tool.is_concurrency_safe({})
     assert "separate calls" in bash.description
+    background = bash.parameters["properties"]["run_in_background"]["description"]
+    assert "TRUE for independent slow commands" in background
+    assert "explicitly sequential" in background
     assert "Wait for completion before using its output or this kernel again" in python.description
 
 
