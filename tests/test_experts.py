@@ -123,6 +123,8 @@ def test_expert_session_context_parses_camel_and_snake_case() -> None:
     assert ctx is not None
     rendered = ctx.render_prompt()
     assert "行业研究员" in rendered
+    assert "selected expert's public name, role and scope" in rendered
+    assert "separate from the expert roster" in rendered
     assert "Starter prompt / default intent hint" in rendered
     assert "结论必须区分事实和推断" in rendered
     assert "Internal rules" in rendered

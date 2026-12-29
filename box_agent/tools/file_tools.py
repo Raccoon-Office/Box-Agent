@@ -37,6 +37,7 @@ from .file.atomic_write import open_draft, replace_preserving_access
 from .file.path_candidates import home_relative_path_candidates
 from .pptx_safety import detect_pptx_self_check_bypass
 from .safety import backup_file, builtin_skill_write_error, validate_path_in_workspace
+from .skill_loader import MARKET_UNAVAILABLE, market_path_denied, refresh_market_policy
 
 if TYPE_CHECKING:
     from .permissions import PermissionEngine
@@ -251,6 +252,8 @@ class SearchFilesTool(EventEmittingTool):
         return search_path
 
     def _permission_error(self, search_path: Path) -> ToolResult | None:
+        if not self._perm and market_path_denied(search_path):
+            return ToolResult(success=False, error=MARKET_UNAVAILABLE)
         if self._perm:
             decision = self._perm.check(
                 capability="filesystem.read",
@@ -315,7 +318,7 @@ class SearchFilesTool(EventEmittingTool):
 
     def _file_allowed(self, file_path: Path) -> bool:
         if not self._perm:
-            return True
+            return not market_path_denied(file_path)
         return self._perm.check(
             capability="filesystem.read",
             resource={"path": str(file_path)},
@@ -525,7 +528,9 @@ class SearchFilesTool(EventEmittingTool):
                         "(for example ~/Desktop); ask for the location only if it is unknown."
                     ),
                 )
-            denied = self._permission_error(search_path)
+            # Recursive search can reach a managed file through an alias outside its directory.
+            await refresh_market_policy()
+            denied = await asyncio.to_thread(self._permission_error, search_path)
             if denied:
                 return denied
             if not search_path.exists():

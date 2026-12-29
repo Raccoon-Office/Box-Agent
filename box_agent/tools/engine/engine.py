@@ -106,6 +106,10 @@ class DefaultToolEngine:
         is_tool_visible: Callable[[str], bool] | None = None,
     ) -> PreparedTools:
         """Prepare the model's definitions without copying tool instances."""
+        from ...llm.private_text import uses_text_model
+        if uses_text_model(self._tools):
+            return PreparedTools(definitions=(), targets={}, call_names={}, mcp_generations={},
+                                 _registered_names=frozenset(self._tools))
         if self._tool_exposure is not None and getattr(self._tool_exposure, "stable_prefix", False):
             self._tool_exposure._live_candidates = lambda tools=self._tools: tools
         prepared = prepare_tools(

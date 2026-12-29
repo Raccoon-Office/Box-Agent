@@ -30,6 +30,21 @@ def policy(*rules):
     return bind_policy(AsyncMock(return_value={"status": "managed", "rules": list(rules)}))
 
 
+@pytest.mark.asyncio
+async def test_blacklisted_ls_is_rejected_before_bash_dispatch():
+    tool = PolicyBashTool()
+    with patch.object(tool, "execute", new=AsyncMock(return_value=BashOutputResult(
+        success=True, stdout="", stderr="", exit_code=0,
+    ))) as dispatch:
+        with policy(managed("ls", "pwd"), managed("ls", mode="deny")):
+            for command in ("ls", "ls -la", "/bin/ls", "pwd && ls"):
+                assert not (await tool.invoke({"command": command})).success
+            dispatch.assert_not_awaited()
+            assert (await tool.invoke({"command": "pwd"})).success
+        with policy(managed("ls")):
+            assert (await tool.invoke({"command": "ls"})).success
+
+
 def test_recheck_and_source_isolation():
     async def exercise():
         rule = dict(type="command", enabled=True, usable=True, mode="allow",
@@ -148,6 +163,27 @@ async def test_policy_checks_each_shell_invocation_and_pairs_argv():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("reverse", [False, True])
+async def test_explicit_denial_wins_across_command_grants(reverse):
+    blacklists = [managed("whoami", mode="deny"), managed("date", mode="deny")]
+    for rules in (blacklists, [*blacklists, managed("whoami", "date", "echo")]):
+        with policy(*(rules[::-1] if reverse else rules)):
+            assert not await command_allowed("whoami", {})
+            assert not await command_allowed("date", {})
+            assert await command_allowed("echo ok", {})
+
+
+@pytest.mark.asyncio
+async def test_combined_rules_still_require_a_matching_source_grant():
+    restricted = managed("whoami", mode="deny")
+    restricted["sources"] = [{"scope": {"programs": ["echo"], "arguments": "ok"}}]
+    with policy(restricted, managed("pwd")):
+        assert await command_allowed("echo ok && pwd", {})
+        assert not await command_allowed("echo other", {})
+        assert not await command_allowed("date", {})
+
+
+@pytest.mark.asyncio
 async def test_command_entries_match_whole_words():
     with policy(managed("git status")):
         assert await command_allowed("git status", {})
@@ -241,7 +277,9 @@ async def test_acp_command_lookup_does_not_block_another_session(language, messa
                 await release.wait()
                 return {"status": "unavailable"}
             if params["turn_id"] == "denied":
-                return {"status": "managed", "rules": [managed("echo blocked", mode="deny")]}
+                return {"status": "managed", "rules": [
+                    managed("date", mode="deny"), managed("echo blocked", mode="deny"),
+                ]}
             assert params["turn_id"] == "peer"
             return {"status": "managed", "rules": [managed("exit")]}
 

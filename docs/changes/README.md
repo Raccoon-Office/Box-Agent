@@ -6,6 +6,14 @@ must compare with the current target branch: compatibility, migration,
 security, release, rollback, and follow-up constraints. It is not a changelog
 of every commit.
 
+## 2026-12-28 — Explicit denials across managed Bash rules
+
+When the host returns multiple valid command rules, a listed denial takes
+precedence over grants for the same invocation. Other invocations still
+require a grant covering the program and its arguments. Desktop installers
+pick up this fix when they bundle the updated Agent runtime.
+See the [policy regression tests](../../tests/test_command_policy.py).
+
 ## 2026-12-23 — Local plugin activation on install
 
 - Lab !1523 uses the [native management command](../integration/acp-sdk-0.12.md)

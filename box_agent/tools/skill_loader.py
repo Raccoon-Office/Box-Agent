@@ -14,7 +14,7 @@ Supports:
 import asyncio
 import json
 import logging
-from collections.abc import Collection, Mapping
+from collections.abc import Awaitable, Collection, Mapping
 from concurrent.futures import Future
 from hashlib import sha256
 import os
@@ -23,6 +23,7 @@ import sys
 import threading
 import unicodedata
 from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from stat import S_ISREG
@@ -362,6 +363,111 @@ class _SourceEntry:
     projected: bool = False
 
 
+_denied_market: ContextVar[frozenset[str]] = ContextVar("denied_market", default=frozenset())
+
+
+MarketReader = Callable[[], Awaitable[dict[str, Any]]]
+_market_reader: ContextVar[MarketReader | None] = ContextVar("market_reader", default=None)
+MARKET_UNAVAILABLE = "Market Skill unavailable. Do not retry via another tool."
+
+
+def _market_installations() -> dict[str, object]:
+    """Resolve installed market identities off the event loop, even after restart."""
+    try:
+        settings = json.loads(state_path("config/skill-settings.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError, RecursionError):
+        settings = {}
+    installs = settings.get("skillHubInstalls") if isinstance(settings, dict) else None
+    identities = {name: item.get("skillId") for name, item in installs.items()
+                  if isinstance(item, dict)} if isinstance(installs, dict) else {}
+    try:
+        directories = list(state_path("skills").iterdir())
+    except OSError:
+        directories = []
+    for directory in directories:
+        marker = directory / ".skill-installation.json"
+        try:
+            info = marker.lstat()
+            if not S_ISREG(info.st_mode) or info.st_size > 65536:
+                identities[directory.name] = None
+                continue
+            data = json.loads(marker.read_text(encoding="utf-8"))
+        except (FileNotFoundError, NotADirectoryError):
+            continue
+        except (OSError, ValueError, RecursionError):
+            identities[directory.name] = None
+            continue
+        if isinstance(data, dict) and data.get("source") == "hub":
+            identities[directory.name] = data.get("skillId")
+    return identities
+
+
+def denied_market_skills(allowed_ids: object, identities: dict[str, object] | None = None) -> frozenset[str]:
+    allowed = {item for item in allowed_ids if isinstance(item, str) and item} if isinstance(allowed_ids, list) else set()
+    if identities is None:
+        identities = _market_installations()
+    return frozenset(name for name, key in identities.items() if not isinstance(key, str) or key not in allowed)
+
+
+async def refresh_market_policy(path: Path | None = None) -> None:
+    """Recheck at use, even when multiple calls share a long-running turn."""
+    reader = _market_reader.get()
+    if reader is None:
+        return
+    if path is not None and not await asyncio.to_thread(_under_market_root, path):
+        return
+    identities = await asyncio.to_thread(_market_installations)
+    if not identities:
+        return
+    ids = None
+    try:
+        response = await asyncio.wait_for(reader(), timeout=6)
+        if isinstance(response, dict) and response.get("status") == "managed":
+            ids = response.get("ids")
+    except Exception:
+        _log.warning("skill/market_policy_unavailable")
+    # Do not mutate a shared catalog or a concurrent operation's policy.
+    _denied_market.set(denied_market_skills(ids, identities))
+
+
+def _under_market_root(path: Path) -> bool:
+    return path.resolve().is_relative_to(state_path("skills").resolve())
+
+
+@contextmanager
+def bind_market_skill_policy(denied: frozenset[str], reader: MarketReader | None = None):
+    token = _denied_market.set(denied)
+    previous = _market_reader.set(reader)
+    try:
+        yield
+    finally:
+        _market_reader.reset(previous)
+        _denied_market.reset(token)
+
+
+def market_path_denied(path: Path) -> bool:
+    """Apply the turn's marketplace restrictions to file tools as well as get_skill."""
+    blocked = _denied_market.get()
+    if not blocked:
+        return False
+    try:
+        resolved = path.resolve()
+        root = state_path("skills").resolve()
+    except (OSError, RuntimeError, ValueError):
+        return True
+    if not resolved.is_relative_to(root):
+        return False
+    parts = resolved.relative_to(root).parts
+    return bool(parts and parts[0] in blocked)
+
+
+def _market_denied(skill: Skill) -> bool:
+    blocked = _denied_market.get()
+    return bool(blocked and skill.source == "user" and (
+        skill.name in blocked or (skill.skill_path and skill.skill_path.parent.name in blocked)
+    ))
+
+
 @dataclass(frozen=True)
 class _SkillCatalog:
     enabled: Dict[str, Skill]
@@ -373,7 +479,8 @@ class _SkillCatalog:
 
     def get_skill(self, name: str, *, include_disabled: bool = False) -> Optional[Skill]:
         pool = (self.all_skills or self.enabled) if include_disabled else self.enabled
-        return pool.get(name)
+        skill = pool.get(name)
+        return None if skill and _market_denied(skill) else skill
 
 
 @dataclass(frozen=True)
@@ -499,7 +606,7 @@ class SkillLoader:
 
     @property
     def loaded_skills(self) -> Dict[str, Skill]:
-        return self._catalog.enabled
+        return self._skill_pool()
 
     @loaded_skills.setter
     def loaded_skills(self, value: Dict[str, Skill]) -> None:
@@ -717,6 +824,8 @@ class SkillLoader:
                                    timeout: float | None = None,
                                    allow_stale: bool = True) -> SkillValidation:
         """Share one in-flight worker; a timeout never cancels or unlocks it."""
+        if names:
+            await refresh_market_policy()
         timeout = self.validation_timeout_seconds if timeout is None else timeout
         deadline = asyncio.get_running_loop().time() + timeout
         snapshot = self._plugin_snapshot
@@ -1539,9 +1648,10 @@ class SkillLoader:
 
     def _skill_pool(self, include_disabled: bool = False) -> Dict[str, Skill]:
         catalog = self._catalog
-        if include_disabled:
-            return catalog.all_skills or catalog.enabled
-        return catalog.enabled
+        pool = (catalog.all_skills or catalog.enabled) if include_disabled else catalog.enabled
+        if not _denied_market.get():
+            return pool
+        return {name: skill for name, skill in pool.items() if not _market_denied(skill)}
 
     def _iter_skill_files(self, entry: _SourceEntry) -> List[Path]:
         """Return candidate SKILL.md files for one source.
@@ -1929,7 +2039,7 @@ class SkillLoader:
 
     def get_skill(self, name: str, *, include_disabled: bool = False) -> Optional[Skill]:
         """Get a loaded skill by name."""
-        return self._skill_pool(include_disabled=include_disabled).get(name)
+        return self._catalog.get_skill(name, include_disabled=include_disabled)
 
     def list_skills(self, *, include_disabled: bool = False) -> List[str]:
         """List one usable name per Skill, qualifying ambiguous connector names."""

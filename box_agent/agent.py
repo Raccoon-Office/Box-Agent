@@ -41,6 +41,7 @@ from .context_resources import ContextResourceLedger
 from .config import AgentConfig, ImageContextConfig, ToolLimitsConfig
 from .image_context import ImageContext, append_image_notices
 from .llm import LLMClient
+from .llm.private_text import model_text_prompt
 from .logger import AgentLogger
 from .project_context import WORKSPACE_STATEMENT_PREFIX
 from .kernel.context_engine import ContextTokenCalibration
@@ -1532,6 +1533,11 @@ class Agent:
         if self._memory_browser_target is None and not hasattr(self.session_log, "user_browser_tab"):
             self._memory_browser_target = initial_browser_target(self.messages, self.session_log)
         transition = effective_options.initial_context_transition
+        model_limit = transition.token_limit if transition else self.token_limit
+        text_prompt = model_text_prompt(self, effective_options.llm, model_limit)
+        def projector(prompt, suffixes):
+            return text_prompt or self._project_system_prompt(prompt, suffixes)
+
         run_arguments = dict(
             llm=effective_options.llm,
             summary_llm=effective_options.summary_llm,
@@ -1542,7 +1548,7 @@ class Agent:
             max_tool_calls=effective_options.max_tool_calls,
             max_delegated_tool_calls=effective_options.max_delegated_tool_calls,
             web_search_total_limit=effective_options.web_search_total_limit,
-            token_limit=transition.token_limit if transition else self.token_limit,
+            token_limit=model_limit,
             is_cancelled=effective_options.is_cancelled,
             run_control=effective_options.run_control,
             logger=effective_options.logger,
@@ -1577,7 +1583,7 @@ class Agent:
             cache_fingerprint_context=effective_options.cache_fingerprint_context,
             cache_fingerprint_sink=effective_options.cache_fingerprint_sink,
             skill_engine=self.skill_runtime,
-            context_engine=DefaultContextEngine(system_prompt_projector=self._project_system_prompt,
+            context_engine=DefaultContextEngine(system_prompt_projector=projector,
                                                 image_context=self.image_context,
                                                 llm=effective_options.llm,
                                                 thinking_enabled=self.thinking_enabled,

@@ -60,16 +60,7 @@ def _entry_matches(entry: str, invocation: ShellInvocation, program: str, *, pos
     return expected == (actual[:len(expected)] if deny else actual)
 
 
-def _matches(rule: dict, invocation: ShellInvocation, program: str, *, posix: bool) -> bool:
-    commands = rule["commands"]
-    mode = rule["mode"]
-    listed = any(
-        _entry_matches(entry, invocation, program, posix=posix, deny=mode == "deny")
-        for entry in commands
-    )
-    if listed != (mode == "allow"):
-        return False
-
+def _source_grants(rule: dict, invocation: ShellInvocation, program: str, *, posix: bool) -> bool:
     # Programs and arguments must come from the same role/department.
     for source in rule["sources"]:
         scope = source["scope"]
@@ -86,6 +77,22 @@ def _matches(rule: dict, invocation: ShellInvocation, program: str, *, posix: bo
         if expected == actual:
             return True
     return False
+
+
+def _invocation_allowed(rules: list, invocation: ShellInvocation, program: str, *, posix: bool) -> bool:
+    granted = False
+    for rule in rules:
+        deny = rule["mode"] == "deny"
+        listed = any(
+            _entry_matches(entry, invocation, program, posix=posix, deny=deny)
+            for entry in rule["commands"]
+        )
+        if deny and listed:
+            return False
+        # Grants from different sources add up, but a later explicit denial still wins.
+        if (deny or listed) and not granted:
+            granted = _source_grants(rule, invocation, program, posix=posix)
+    return granted
 
 
 def _valid_rule(rule: dict) -> bool:
@@ -123,7 +130,7 @@ def _denied(command: str, environment: Mapping[str, str] | None, rules: list, po
             if not environment or resolved != environment.get(name) or name in inspection.assigned_variables:
                 continue
             program = os.path.basename(resolved)
-        if not any(_matches(rule, item, _name(program), posix=posix) for rule in rules):
+        if not _invocation_allowed(rules, item, _name(program), posix=posix):
             return True
     return False
 

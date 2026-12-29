@@ -4,6 +4,12 @@
 SDK 包版本与 ACP 线协议版本是两回事：`initialize.protocolVersion` 仍使用整数 `1`。
 本次按 Lab / Box-Agent 配套版本验收，不提供与旧组件混装的兼容层。
 
+## 私有版市场技能授权
+
+私有版桌面在每次 `session/prompt` 的 `_meta.marketSkillIds` 发送当前组织成员可用的技能 ID 数组。未获授权的市场安装项不参与本轮发现和读取，空数组限制全部市场安装项。系统、个人和包内独立技能仍按原规则加载。其他宿主省略该字段时沿用原有行为。上线时配套更新 Enterprise、桌面和 Box-Agent，旧桌面不会发送授权快照。
+
+配套桌面还会发送 `_meta.marketSkillPolicy: 1`。Box-Agent 在加载技能、读取市场包文件或搜索文件前，通过 `_session/skill_policy` 携带 `sessionId`、`turn_id` 和 `operationId` 向宿主重新查询。宿主按当前运行任务和账号校验，返回 `{status: "managed", ids: [...]}`。不可用、超时、撤权或版本不一致时，受影响的市场技能不可用，任务中的其他操作可以继续。扩展文件权限和完全访问模式也执行此校验。校验不安装、替换或删除用户文件，不清除历史会话内容。仅发送数组的旧宿主仍按每轮快照校验。
+
 ## 接口与职责
 
 - Agent Python 接口为 `initialize`、`new_session`、`load_session`、`resume_session`、`prompt`、`cancel`、`ext_method`，

@@ -97,6 +97,8 @@ from box_agent.agent_service import AgentService
 from box_agent.run_control import RunControl
 from box_agent.tools.base import bind_tool_cancellation
 from box_agent.tools.command_policy import PolicyBashTool, bind_policy
+from box_agent.llm.private_text import bind_text_profile, text_template
+from box_agent.tools.skill_loader import bind_market_skill_policy, denied_market_skills
 from box_agent.agent_runtime import (
     build_agent,
     build_llm_client,
@@ -4375,9 +4377,35 @@ class BoxACPAgent:
                             cancellable=True,
                         )
 
-                    with bind_tool_cancellation(lambda: control.cancelled, control), bind_policy(
-                        read_policy if state._command_policy else None,
-                        ui_language=_meta_string(meta, "ui_language", "uiLanguage").lower(),
+                    async def read_skill_policy():
+                        return await self._request_host_tool(
+                            "session/skill_policy", {"sessionId": session_id, "turn_id": turn_id},
+                            cancellable=True,
+                        )
+
+                    # The native private host sends a fresh allow-list on each turn.
+                    # Keep it scoped to this task and its children, never the shared loader.
+                    denied = frozenset()
+                    if "market_skill_ids" in meta:
+                        denied = await asyncio.to_thread(denied_market_skills, meta["market_skill_ids"])
+                    text_prompt = None
+                    template = getattr(self, "_private_text", None)
+                    if (template and "market_skill_ids" in meta and not state.utility_session
+                            and state.session_mode in (None, "general") and not state.expert_context
+                            and not state.device_expert_id and not state.force_plan_start
+                            and not state.require_plan_approval and not meta.get("selected_skill_names")
+                            and all(block.type == "text" for block in params.prompt)):
+                        text_prompt = render_system_prompt_template(template, agent_identity=self._agent_identity)
+                    with (
+                        bind_text_profile(state.agent, text_prompt),
+                        bind_market_skill_policy(
+                            denied, read_skill_policy if meta.get("market_skill_policy") == 1 else None,
+                        ),
+                        bind_tool_cancellation(lambda: control.cancelled, control),
+                        bind_policy(
+                            read_policy if state._command_policy else None,
+                            ui_language=_meta_string(meta, "ui_language", "uiLanguage").lower(),
+                        ),
                     ):
                         try:
                             if state.device_expert_id and wake_turn is None:
@@ -8978,6 +9006,10 @@ async def run_acp_server(config: Config | None = None) -> None:
         else:
             system_prompt = "You are a helpful AI assistant."
 
+        private_text = None
+        if prompt_path and prompt_path.resolve() == (Config.get_bundled_config_dir() / "system_prompt.md").resolve():
+            private_text = text_template(system_prompt)
+
         # SANDBOX_INFO is injected per session so every session gets the same
         # cwd-rooted file and sandbox contract.
 
@@ -9012,6 +9044,7 @@ async def run_acp_server(config: Config | None = None) -> None:
                 memory_manager=memory_mgr, hooks=_hooks, skill_loader=skill_loader,
                 mcp_task=mcp_task, skill_task=skill_task, lite_llm=lite_llm,
             )
+            server_adapter._private_text = private_text
             return server_adapter
 
         connection = AgentSideConnection(

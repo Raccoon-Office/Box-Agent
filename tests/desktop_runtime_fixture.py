@@ -554,10 +554,13 @@ def main():
     import box_agent.acp as acp
 
     install_fixture(acp, root)
+    small = os.environ.get("BOX_AGENT_DESKTOP_TEST_SMALL_MODEL") == "1"
     config = Config(
         # Protocol fixtures include complete large snapshots plus supplements.
         # Declare a model window that fits them; production budget checks stay on.
-        llm=LLMConfig(api_key="synthetic-test-key", model="desktop-fixture", context_window=1_000_000),
+        llm=LLMConfig(api_key="synthetic-test-key", model="desktop-fixture",
+                      **({"context_window": 8192, "max_output_tokens": 2048} if small
+                         else {"context_window": 1_000_000})),
         agent=AgentConfig(workspace_dir=str(root / "profile/workspaces"), max_steps=5,
                           enable_memory=False, enable_memory_extraction=False,
                           memory_maintainer_enabled=False, memory_promotion_proposal_enabled=False),

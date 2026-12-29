@@ -20,6 +20,7 @@ from ...session_log import run_session_io
 from ..base import Tool, ToolResult
 from ..file_tools import _binary_file_error, _decode_text, _encoding_parameter, _resolve_from_active_root
 from ..safety import validate_path_in_workspace
+from ..skill_loader import MARKET_UNAVAILABLE, market_path_denied, refresh_market_policy
 
 if TYPE_CHECKING:
     from ..attachment_versions import AttachmentVersions
@@ -266,6 +267,9 @@ class ReadTool(Tool):
     def _validate_readable_file(
         self, file_path: Path, requested_path: str, *, text_only: bool = True,
     ) -> ToolResult | None:
+        # Elevated filesystem access omits PermissionEngine, never Skill authorization.
+        if not self._perm and market_path_denied(file_path):
+            return ToolResult(success=False, error=MARKET_UNAVAILABLE)
         if self._perm:
             decision = self._perm.check(
                 capability="filesystem.read",
@@ -444,6 +448,7 @@ class ReadTool(Tool):
             default_page = offset is None and limit is None and not refresh
             offset, limit = _normalize_read_pagination(offset, limit)
             file_path = self._resolve_file_path(path)
+            await refresh_market_policy(file_path)
             validation_error = await asyncio.to_thread(self._validate_readable_file, file_path, path)
             if validation_error:
                 return validation_error

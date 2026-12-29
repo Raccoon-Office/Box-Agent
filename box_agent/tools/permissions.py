@@ -503,6 +503,10 @@ class PermissionEngine:
         except (OSError, RuntimeError, ValueError):
             return PermissionDecision(allowed=False, reason=f"Access denied: cannot resolve {path}")
 
+        from .skill_loader import MARKET_UNAVAILABLE, market_path_denied
+        if market_path_denied(resolved):
+            return PermissionDecision(allowed=False, reason=MARKET_UNAVAILABLE)
+
         if self._grant_store:
             # Refusing A must survive a later directory grant from approving B.
             if self._grant_store.prompt_path_denied(resolved):
