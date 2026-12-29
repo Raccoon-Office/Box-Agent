@@ -7,7 +7,7 @@ from dataclasses import dataclass
 from time import perf_counter
 from typing import Any, Literal
 
-from ...context_resources import ContextResourceLedger
+from ...context_resources import ContextResourceLedger, ResourceClass
 from ...correction import CorrectionNotice
 from ...events import (
     AgentEvent,
@@ -29,6 +29,7 @@ from ..base import Tool, ToolResult
 from ..background_delegation import batch_checks_enabled
 from ..browser_intent import commit_browser_target
 from ..browser_result_adapter import _playwright_model_content, _trace_safe_tool_raw_output
+from ..file_tools import ReadTool
 from ..file_result_adapter import (
     _context_resource_history_decision,
     _record_context_resource_history,
@@ -262,6 +263,23 @@ def process_tool_result(
         user_browser_tab=result._user_browser_tab,
         tool_result_budget_exempt=False if needs_budget else None,
     )
+    # Only the actual invocation knows the final arguments after hooks and
+    # whether the resolved file is protected Skill material or a byte page.
+    descriptor = resource_decision.descriptor
+    if type(pipeline_input.tool) is ReadTool and not hook_text_modified and descriptor is not None:
+        tool_message._default_file_read = False
+        if (resource_decision.receipt is None and descriptor.resource_class is ResourceClass.RECONSTRUCTABLE
+                and descriptor.start_line == 1 and not pipeline_input.arguments.get("refresh")
+                and all(pipeline_input.arguments.get(k) is None for k in ("offset", "limit", "byte_offset"))):
+            tool_message._default_file_read = (descriptor.end_line, descriptor.total_lines)
+    if resource_decision.source_tool_call_ids:
+        # A later read in this very batch may already refer to an earlier
+        # page. Keep that source available under the ordinary budget.
+        for previous in reversed(pipeline_input.messages):
+            if previous.is_model_response:
+                break
+            if previous._default_file_read and previous.tool_call_id in resource_decision.source_tool_call_ids:
+                previous._default_file_read = False
     original_model_content = model_content
     search_context = None
     try:

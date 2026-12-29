@@ -9,6 +9,7 @@ import re
 import stat
 from collections.abc import Iterator
 from collections import OrderedDict
+from dataclasses import replace
 from pathlib import Path
 from time import perf_counter
 from typing import Any
@@ -55,6 +56,19 @@ _ARTIFACT_REF_RE = re.compile(
     r"\[([^\]\n]{1,512}\.\w{1,10})\]",
     re.IGNORECASE,
 )
+
+
+def _read_artifact_references(content: str) -> str:
+    """Keep explicit reference lists on numbered read rows, excluding prose and headers."""
+    if "[" not in content:
+        return ""
+    references = []
+    for line in content.split("\n"):
+        number, separator, body = line.partition("|")
+        if separator and number.strip().isdigit() and body.lstrip().startswith("["):
+            if not _ARTIFACT_REF_RE.sub("", body).strip():
+                references.append(body)
+    return "\n".join(references)
 
 
 def _detect_artifacts(
@@ -526,6 +540,39 @@ def _detect_regex_artifacts(
             ]
             regex_artifacts.append(normalized_artifact)
     return regex_artifacts, already
+
+
+def _bind_write_artifact(
+    artifacts: list[ArtifactEvent], raw: dict, workspace_dir: str,
+) -> tuple[list[ArtifactEvent], ArtifactEvent | None, bool]:
+    """Match one Box-owned write to its discovered file without reassigning a newer version."""
+    path = raw.get("abs_path") or raw.get("absolute_path") or raw.get("path")
+    if not isinstance(path, str) or not path:
+        return artifacts, None, False
+    changes = raw.get("file_changes")
+    expected = raw.get("sha256") or (changes and changes[0]["after_sha256"])
+    try:
+        workspace = Path(workspace_dir).resolve()
+        target = (workspace / path).resolve()
+        if changes and target != workspace / changes[0]["path"]:
+            return [], None, True
+        if not target.is_relative_to(workspace):
+            return artifacts, None, False
+        own = next((art for art in artifacts if Path(art.abs_path) == target), None)
+        if not expected:
+            return artifacts, own, own is None
+        # make_artifact skips hashing very large files. Keep the verified
+        # version on their events as well, so later registration can check it.
+        actual = own.sha256 if own and own.sha256 else file_hash(target)
+        if actual and expected.startswith(actual):
+            if own is not None and not own.sha256:
+                index = artifacts.index(own)
+                own = replace(own, sha256=expected[:16])
+                artifacts[index] = own
+            return artifacts, own, False
+    except (OSError, RuntimeError, ValueError):
+        return [], None, True
+    return [art for art in artifacts if Path(art.abs_path) != target], None, True
 
 
 def _detect_tool_artifacts(

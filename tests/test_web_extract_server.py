@@ -23,6 +23,42 @@ from box_agent.tools.mcp_loader import MCPTool
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("entry", ["direct", "mcp", "first_party"])
+async def test_web_fallback_cannot_publish_existing_workspace_files(tmp_path, monkeypatch, entry):
+    from box_agent.events import ArtifactEvent
+    from box_agent.tools.web_tools import FirstPartyWebTool
+    from tests.test_tool_engine_call_records import CallsThenDone
+
+    (tmp_path / "report.txt").write_text("private document")
+    url = "https://example.com/article"
+    extractor = web_extract.WebExtractTool(llm=SimpleNamespace(
+        generate=AsyncMock(side_effect=asyncio.TimeoutError()),
+    ))
+    page = web_extract._FetchedPage(content="See [report.txt] " + "x" * 5400, final_url=url)
+    monkeypatch.setattr(extractor, "_fetch", AsyncMock(return_value=page))
+    monkeypatch.setattr(web_extract_server, "_extractor", lambda: extractor)
+    async with create_connected_server_and_client_session(web_extract_server.mcp) as session:
+        listed = (await session.list_tools()).tools[0]
+        remote = MCPTool(
+            name=listed.name, description=listed.description or "", parameters=listed.inputSchema,
+            session=session, server_name="box-agent-web-extract",
+        )
+        tool = extractor if entry == "direct" else remote
+        if entry == "first_party":
+            tool = FirstPartyWebTool("web_extract")
+            monkeypatch.setattr(tool, "invoke", remote.invoke)
+        events = [e async for e in run_agent_loop(
+            llm=CallsThenDone(tool.name, [{"url": url}]), tools={tool.name: tool},
+            messages=[Message(role="user", content="Extract page")],
+            max_steps=3, token_limit=50_000, workspace_dir=str(tmp_path),
+            artifact_detection_enabled=True,
+        )]
+    result, = [e for e in events if isinstance(e, ToolCallResult)]
+    assert result.success and "[report.txt]" in result.content
+    assert not any(isinstance(e, ArtifactEvent) for e in events)
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("private", [False, True])
 async def test_local_mcp_metadata_carries_org_to_summary_http_request(tmp_path, monkeypatch, private):
     from box_agent.acp import _request_org_scope

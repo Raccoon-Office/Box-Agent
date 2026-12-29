@@ -216,7 +216,7 @@ from box_agent.session_trace import (
     set_session_trace_writer,
 )
 from box_agent.tools.file_change_receipts import (
-    parse_change_checkpoint_target_with_reason, reset_change_checkpoint, set_change_checkpoint,
+    parse_change_checkpoint_target_with_reason, receipt_without_artifact, reset_change_checkpoint, set_change_checkpoint,
 )
 from box_agent.session_log import (
     SessionLog, SessionLogCorrupted, SessionLogDurabilityError, SessionLogInUseError,
@@ -240,6 +240,7 @@ from box_agent.input_context import normalize_input_context, original_request, p
 from box_agent.input_resources import normalize_file_inputs
 from box_agent.task_registry import (
     ArtifactLineage,
+    ArtifactRevisionChanged,
     begin_task,
     finish_task,
     register_artifact_revision,
@@ -271,6 +272,7 @@ from box_agent.project_context import (
     compose_prompt_segments,
 )
 from box_agent.run_observer import (
+    ArtifactObservation,
     ArtifactObserver,
     RunObserver,
     cleanup_turn_resources,
@@ -7128,6 +7130,7 @@ class BoxACPAgent:
             trace_writer=state.trace_writer,
             turn_id=turn_id,
         )
+        pending_write: tuple[ArtifactEvent, ArtifactObservation] | None = None
         artifact_observer = ArtifactObserver(
             workspace_dir=state.agent.workspace_dir,
             task_context=task_context,
@@ -7807,6 +7810,7 @@ class BoxACPAgent:
                             policy_decision=policy_decision,
                             tool_id=tool_id,
                             server_name=server_name,
+                            write_artifact=write_artifact,
                         ):
                             if ok:
                                 log.info(
@@ -7848,6 +7852,13 @@ class BoxACPAgent:
                             if tname == "execute_code" and not ok and text and text != detail:
                                 detail = f"{text}\n{detail}"
                             result_text = f"{prefix} {detail}"
+                            if write_artifact is not None:
+                                # Desktop also displays a raw write receipt as an artifact.
+                                # Bind both notifications to the same registration decision.
+                                registration = artifact_observer.observe(write_artifact)
+                                pending_write = (write_artifact, registration)
+                                if isinstance(registration.error, ArtifactRevisionChanged):
+                                    raw_output = receipt_without_artifact(raw_output)
                             output = _tool_result_raw_output(
                                 raw_output,
                                 result_text,
@@ -7893,7 +7904,11 @@ class BoxACPAgent:
                             # ACP SessionUpdate has no native "artifact" variant —
                             # we ride on tool_call_update.rawOutput, with a stable
                             # ``type: "artifact"`` discriminator the host dispatches on.
-                            artifact_observation = artifact_observer.observe(art)
+                            if pending_write is not None and pending_write[0] is art:
+                                artifact_observation = pending_write[1]
+                                pending_write = None
+                            else:
+                                artifact_observation = artifact_observer.observe(art)
                             lineage = artifact_observation.lineage
                             if artifact_observation.error is not None:
                                 exc = artifact_observation.error
@@ -7904,6 +7919,8 @@ class BoxACPAgent:
                                     rel_path=art.rel_path,
                                     error=str(exc),
                                 )
+                                if isinstance(exc, ArtifactRevisionChanged):
+                                    continue
                             artifact_meta = _artifact_envelope(
                                 art,
                                 session_id=state.upstream_session_id,
@@ -8105,6 +8122,8 @@ class BoxACPAgent:
                                             rel_path=art.rel_path,
                                             error=str(exc),
                                         )
+                                        if isinstance(exc, ArtifactRevisionChanged):
+                                            continue
                                     progress["artifact"] = _artifact_envelope(
                                         art,
                                         session_id=state.upstream_session_id,

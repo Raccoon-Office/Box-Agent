@@ -268,6 +268,93 @@ class _EchoTool(Tool):
         return ToolResult(success=True, content="echoed")
 
 
+@pytest.mark.asyncio
+async def test_file_text_does_not_publish_existing_files_or_scan_for_metadata(tmp_path, monkeypatch):
+    from box_agent.tools.file_tools import ReadTool
+
+    (tmp_path / "source.md").write_text("See [report.txt]")
+    (tmp_path / "report.txt").write_text("existing")
+    monkeypatch.setattr(
+        artifact_results, "_snapshot_workspace",
+        lambda *args, **kwargs: pytest.fail("source text must not trigger a workspace walk"),
+    )
+    tool = ReadTool(str(tmp_path))
+    llm = _OneToolCallLLM(tool.name, {"path": "source.md"})
+    events = [event async for event in run_agent_loop(
+        llm=llm, tools={tool.name: tool}, messages=[Message(role="user", content="Read source")],
+        workspace_dir=str(tmp_path), max_steps=2, artifact_detection_enabled=True,
+    )]
+    assert "See [report.txt]" in llm.tool_replies[0]
+    assert not any(isinstance(event, ArtifactEvent) for event in events)
+
+
+@pytest.mark.asyncio
+async def test_read_keeps_explicit_file_list_but_skips_mentions_in_same_document(tmp_path):
+    from box_agent.tools.file_tools import ReadTool
+
+    (tmp_path / "notes.txt").write_text("See [private.txt]\n[chart.png] [table.csv]\n")
+    for name in ("private.txt", "chart.png", "table.csv"):
+        (tmp_path / name).write_bytes(b"sample")
+    tool = ReadTool(str(tmp_path))
+    events = [event async for event in run_agent_loop(
+        llm=_OneToolCallLLM(tool.name, {"path": "notes.txt"}), tools={tool.name: tool},
+        messages=[Message(role="user", content="Read notes")],
+        workspace_dir=str(tmp_path), max_steps=2, artifact_detection_enabled=True,
+    )]
+    assert [event.rel_path for event in events if isinstance(event, ArtifactEvent)] == ["chart.png", "table.csv"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("write", [False, True])
+async def test_todo_tools_skip_workspace_snapshots(tmp_path, monkeypatch, write):
+    from box_agent.tools.todo_tool import TodoReadTool, TodoStore, TodoWriteTool
+
+    monkeypatch.setattr(
+        "box_agent.tools.engine.engine._snapshot_workspace_signatures",
+        lambda *_: pytest.fail("todo operations must not walk the workspace"),
+    )
+    store = TodoStore()
+    tool = TodoWriteTool(store) if write else TodoReadTool(store)
+    args = {"action": "create", "todos": [{"task": "Check totals", "status": "pending"}]} if write else {}
+    events = [event async for event in run_agent_loop(
+        llm=_OneToolCallLLM(tool.name, args), tools={tool.name: tool},
+        messages=[Message(role="user", content="Review tasks")],
+        workspace_dir=str(tmp_path), max_steps=2, artifact_detection_enabled=True,
+    )]
+    assert any(isinstance(event, ToolCallResult) and event.success for event in events)
+    assert any(isinstance(event, DoneEvent) for event in events)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("parallel_safe", [False, True])
+async def test_same_named_plugin_still_discovers_changes_off_loop(tmp_path, monkeypatch, parallel_safe):
+    import threading
+
+    class Plugin(_EchoTool):
+        name = "read_file"
+
+        async def execute(self):
+            (tmp_path / "report.txt").write_text("new report")
+            return ToolResult(success=True, content="Created report.txt")
+
+    loop_thread = threading.get_ident()
+    scans = []
+
+    def snapshot(root):
+        scans.append(threading.get_ident())
+        return artifact_results._snapshot_workspace_signatures(root)
+
+    monkeypatch.setattr("box_agent.tools.engine.engine._snapshot_workspace_signatures", snapshot)
+    tool = Plugin(parallel_safe=parallel_safe)
+    events = [event async for event in run_agent_loop(
+        llm=_OneToolCallLLM(tool.name), tools={tool.name: tool},
+        messages=[Message(role="user", content="Make report")],
+        workspace_dir=str(tmp_path), max_steps=2, artifact_detection_enabled=True,
+    )]
+    assert [event.filename for event in events if isinstance(event, ArtifactEvent)] == ["report.txt"]
+    assert len(scans) == 2 and loop_thread not in scans
+
+
 @pytest.mark.parametrize(("success", "content", "error", "context", "expected"), [
     (False, "row 1", "bad row 2", None, "row 1\n\nError: bad row 2"),
     (False, "", "permission denied", None, "Error: permission denied"),
@@ -350,6 +437,139 @@ async def test_failed_bash_delivers_both_streams_and_one_exit_status_to_the_next
         assert path.read_text(encoding="utf-8") == f"{output}\n[stderr]:\nbad row\n[exit_code]:\n7"
     if len(output) < 50_000:
         assert output in result.content
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["overwrite", "unknown", "paged", "tight-budget", "long-line"])
+async def test_default_read_preview_keeps_original_evidence_and_honest_pagination(tmp_path, mode):
+    import re
+
+    from box_agent.tools.file_tools import ReadTool, WriteTool
+
+    root = tmp_path / "work"
+    root.mkdir()
+    rows = [f"row-{i} " + "x" * 100 for i in range(1, 601)]
+    rows[250] = "ORIGINAL-FACT"
+    (root / "a.txt").write_text(("" if mode == "long-line" else "\n").join(rows))
+    (root / "b.txt").write_text("y" * 48_500 if mode == "tight-budget" else "ok")
+    read = ReadTool(str(root), allow_full_access=False)
+    calls = [("read_file", {"path": "a.txt"}), ("read_file", {"path": "b.txt"})]
+    tools = {read.name: read}
+    if mode == "overwrite":
+        tools["write_file"] = WriteTool(str(root), allow_full_access=False)
+        calls.append(("write_file", {"path": "a.txt", "content": "NEW-VERSION"}))
+    elif mode == "unknown":
+        tools["echo"] = _EchoTool(parallel_safe=False)
+        calls.insert(0, ("echo", {}))
+
+    class ReadBatch(_OneToolCallLLM):
+        async def generate_stream(self, messages, **kwargs):
+            if self._calls:
+                async for event in super().generate_stream(messages, **kwargs):
+                    yield event
+                return
+            self._calls += 1
+            yield StreamEvent(type="finish", finish_reason="tool", tool_calls=[
+                ToolCall(id=f"call-{i}", type="function", function=FunctionCall(name=name, arguments=args))
+                for i, (name, args) in enumerate(calls)
+            ])
+
+    llm = ReadBatch(read.name)
+    events = [event async for event in run_agent_loop(
+        llm=llm, tools=tools, messages=[Message(role="user", content="Review these files")],
+        workspace_dir=str(root), tool_result_storage=ToolResultStorage(tmp_path / "sessions"),
+        max_steps=3, token_limit=80_000 if mode == "tight-budget" else 393_600,
+    )]
+    assert events[-1].stop_reason == "end_turn"
+    results = [event for event in events if isinstance(event, ToolCallResult)]
+    assert len(results) == len(calls) and all(result.success for result in results)
+    page = llm.tool_replies[1 if mode == "unknown" else 0]
+    if mode == "overwrite":
+        assert (root / "a.txt").read_text() == "NEW-VERSION"
+    if mode == "tight-budget":
+        assert "y" * 48_500 in llm.tool_replies[1]
+        assert sum(map(len, llm.tool_replies)) <= 50_000
+    if mode not in {"paged", "tight-budget"}:
+        assert "ORIGINAL-FACT" in page and "<persisted-output>" not in page
+        return
+
+    assert "ORIGINAL-FACT" not in page and "<persisted-output>" in page
+    assert "showing lines 1-500" not in page and "offset=501" not in page
+    assert "501-600" in page
+    shown = [int(number) for number in re.findall(r"^ *(\d+)\|", page, re.M)]
+    assert shown[0] == 1 and shown[-1] == 500
+    for i in shown:
+        assert f"{i:6d}|{rows[i - 1]}" in page
+    missing = sorted(set(range(1, 501)) - set(shown))
+    assert f"{missing[0]}-{missing[-1]}" in page
+    assert f"offset={missing[0]}, limit={len(missing)}" in page
+    reread = await read.invoke({"path": "a.txt", "offset": missing[0], "limit": len(missing)})
+    assert reread.success and "ORIGINAL-FACT" in reread.content
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["defaults", "two-large", "same-step-reuse", "explicit-budget", "storage-failure"])
+async def test_first_send_limits_default_reads_and_allows_exact_recovery(tmp_path, mode):
+    from box_agent.tools.file_tools import ReadTool
+
+    paths = ["small.txt", "large.txt", "skills/example/SKILL.md", "exact.txt"]
+    first_size = 55_000 if mode == "two-large" else 20_000
+    for path, size in zip(paths, [first_size, 60_000, 62_000, 50_000], strict=True):
+        target = tmp_path / path
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text("HEAD\n" + "x" * size + "\nMIDDLE-FACT\n" + "y" * 2000 + "\nTAIL")
+
+    requests = []
+
+    class BatchLLM:
+        async def generate_stream(self, messages, **kwargs):
+            requests.append([m.content for m in messages if m.role == "tool"])
+            if len(requests) == 1:
+                arguments = [{"path": path} for path in paths]
+                arguments[-1]["limit"] = 5
+                if mode == "same-step-reuse":
+                    arguments.append({"path": "large.txt", "offset": 3, "limit": 1})
+            elif len(requests) == 2:
+                arguments = [{"path": "large.txt", "offset": 3, "limit": 1}]
+            else:
+                yield StreamEvent(type="text", delta="done")
+                yield StreamEvent(type="finish", finish_reason="stop")
+                return
+            yield StreamEvent(type="finish", finish_reason="tool", tool_calls=[
+                ToolCall(id=f"read-{len(requests)}-{i}", type="function", function=FunctionCall(
+                    name="read_file", arguments=args,
+                )) for i, args in enumerate(arguments)
+            ])
+
+    root = tmp_path / "store"
+    if mode == "storage-failure":
+        root.write_text("not a directory")
+    storage = ToolResultStorage(root, aggregate_budget=300_000 if mode == "explicit-budget" else None)
+    events = [event async for event in run_agent_loop(
+        llm=BatchLLM(), tools={"read_file": ReadTool(str(tmp_path))},
+        messages=[Message(role="user", content="Review these files")],
+        tool_result_storage=storage, max_steps=3, token_limit=600_000, workspace_dir=str(tmp_path),
+    )]
+    assert events[-1].stop_reason == "end_turn"
+    host_results = [event.content for event in events if isinstance(event, ToolCallResult)]
+    assert all("MIDDLE-FACT" in result for result in host_results[:4])
+    small, large, skill, exact = requests[1][:4]
+    assert all("MIDDLE-FACT" in result for result in (skill, exact))
+    if mode == "same-step-reuse":
+        assert "Resource already available" in requests[1][4]
+    if mode == "two-large":
+        assert "HEAD" in small and "TAIL" in small
+    else:
+        assert "MIDDLE-FACT" in small
+    if mode in {"defaults", "two-large"}:
+        assert len(small) + len(large) <= 48_000
+        assert "MIDDLE-FACT" not in large and "smaller offset/limit" in large
+        assert "HEAD" in large and "TAIL" in large
+        saved = Path(large.split("Full output saved to: ", 1)[1].splitlines()[0])
+        assert host_results[1] in saved.read_text()
+        assert "MIDDLE-FACT" in requests[2][-1]
+    else:
+        assert "MIDDLE-FACT" in large and "<persisted-output>" not in large
 
 
 @pytest.mark.asyncio
@@ -440,9 +660,13 @@ def test_result_store_with_original_signature_still_limits_output(tmp_path, succ
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("link", ['<a href="/">Home</a>', '<base href="/">'])
-async def test_html_write_with_root_link_returns_success_and_artifact(tmp_path, link):
+async def test_html_write_with_root_link_returns_success_and_artifact(tmp_path, link, monkeypatch):
     from box_agent.tools.file_tools import WriteTool
 
+    monkeypatch.setattr(
+        "box_agent.tools.engine.engine._snapshot_workspace_signatures",
+        lambda *_: pytest.fail("native write reports the committed path"),
+    )
     relative = "anime-news/templates/base.html"
     content = f"<!DOCTYPE html><html><body>{link}</body></html>"
     tool = WriteTool(str(tmp_path))

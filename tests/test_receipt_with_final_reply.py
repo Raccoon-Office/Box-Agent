@@ -467,6 +467,30 @@ async def test_readback_checks_todos_before_the_next_action_without_changing_the
     assert [row["status"] for row in items] == ["completed", "in_progress", "in_progress"]
 
 
+@pytest.mark.parametrize("partial", [False, True])
+async def test_readback_keeps_todo_evidence_separate_from_artifact_references(tmp_path, file_tools, partial):
+    from box_agent.events import ArtifactEvent
+
+    (tmp_path / "private.txt").write_text("source")
+    (tmp_path / "chart.png").write_bytes(b"chart")
+    content = "See [private.txt]\n[chart.png]\n"
+    items, events, reminders = await run_with_todos(tmp_path, [
+        todo_call("create", PLAN),
+        tool_response("write_file", "w", path="draft.md", content=content),
+        tool_response("read_file", "r", path="draft.md", **({"limit": 1} if partial else {})),
+        LLMResponse(content="Checking.", finish_reason="stop"),
+    ], extra_tools=file_tools, artifact_detection_enabled=True)
+
+    written, read = [e for e in events if isinstance(e, ToolCallResult) and e.tool_call_id in ("w", "r")]
+    assert "See [private.txt]" in read.content and ("[chart.png]" in read.content) == (not partial)
+    cards = [e for e in events if isinstance(e, ArtifactEvent)]
+    assert written.write_artifact is cards[0] and read.write_artifact is None
+    expected = [("w", "draft.md")] if partial else [("w", "draft.md"), ("r", "chart.png")]
+    assert [(e.tool_call_id, e.rel_path) for e in cards] == expected
+    assert len(reminders) == int(not partial)
+    assert [row["status"] for row in items] == ["in_progress", "pending"]
+
+
 async def test_starting_the_check_before_readback_does_not_hide_the_next_pending_task(tmp_path, file_tools):
     # The agent starts #2 and reads the file in the same response. It has not
     # seen the contents yet and #3 must stay pending until the model decides.

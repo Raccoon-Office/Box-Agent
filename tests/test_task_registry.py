@@ -1,6 +1,9 @@
 import hashlib
 import json
+from dataclasses import replace
 from pathlib import Path
+
+import pytest
 
 from box_agent.acp import _artifact_envelope
 from box_agent.events import ArtifactEvent
@@ -20,6 +23,36 @@ def _artifact(path: Path, *, rel_path: str = "report.md") -> ArtifactEvent:
         sha256=hashlib.sha256(path.read_bytes()).hexdigest(),
         produced_at="2026-08-21T00:00:00+00:00",
     )
+
+
+@pytest.mark.parametrize("digest_length", [16, 64])
+def test_registry_rejects_swapped_file_before_recording_revision(tmp_path, digest_length):
+    path = tmp_path / "report.md"
+    path.write_text("first")
+    event = _artifact(path)
+    event = replace(event, sha256=event.sha256[:digest_length])
+    path.write_text("other")
+    context = TaskContext(session_id="s", task_id="task", turn_id="t")
+    with pytest.raises(ValueError, match="changed"):
+        register_artifact_revision(tmp_path, context, event)
+    assert not (tmp_path / ".box-agent/task-registry/tasks/task.json").exists()
+
+
+@pytest.mark.parametrize("change", ["deleted", "directory", "size"])
+def test_registry_rejects_unavailable_or_resized_output(tmp_path, change):
+    path = tmp_path / "report.md"
+    path.write_text("first")
+    event = _artifact(path)
+    if change == "size":
+        event = replace(event, sha256="")
+        path.write_text("longer")
+    else:
+        path.unlink()
+        if change == "directory":
+            path.mkdir()
+    context = TaskContext(session_id="s", task_id="task", turn_id="t")
+    with pytest.raises(ValueError, match="changed"):
+        register_artifact_revision(tmp_path, context, event)
 
 
 def test_task_id_normalization_rejects_path_traversal() -> None:

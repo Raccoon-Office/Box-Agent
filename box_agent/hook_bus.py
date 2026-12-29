@@ -151,6 +151,20 @@ class HookBus:
         """兼容原执行点的非空判断，返回副本避免运行期修改注册。"""
         return [entry.spec.handler for entry in self._entries.values()]
 
+    @property
+    def has_result_handlers(self) -> bool:
+        """Ignore inherited no-op result callbacks on lifecycle-only hooks."""
+        from .hooks import BaseHook
+
+        for entry in self._index.get(("tool.after_execution", "result_text"), ()):
+            handler = entry.spec.handler
+            if not isinstance(handler, LegacyHookAdapter):
+                return True
+            callback = getattr(handler.hook, "on_tool_result", None)
+            if callback is not None and getattr(callback, "__func__", callback) is not BaseHook.on_tool_result:
+                return True
+        return False
+
     def register(self, spec: HookSpec, owner: HookOwner) -> HookRegistration:
         if self.state != "Registering":
             raise HookStateError("只能在 Registering 阶段注册 Hook")

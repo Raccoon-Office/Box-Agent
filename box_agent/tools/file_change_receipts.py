@@ -414,6 +414,14 @@ async def abefore_write(target: Path) -> str | None | object:
     return before
 
 
+def receipt_without_artifact(raw: dict[str, Any]) -> dict[str, Any]:
+    """Keep change history without a path or MIME hint clients may render as a file."""
+    return {
+        "type": "tool_result",
+        **{key: raw[key] for key in ("file_changes_version", "file_changes", "sha256") if key in raw},
+    }
+
+
 def file_change_result(result: ToolResult, workspace_dir: str | Path, target: Path,
                        before: str | None, after: str, *, verify_current: bool = False) -> ToolResult:
     """Call only after committing the bytes whose digest is `after`."""

@@ -1,8 +1,11 @@
 """Each logical call retains its own final arguments and execution facts."""
 
 import asyncio
+import hashlib
 import json
+import threading
 from contextlib import closing
+from pathlib import Path
 from unittest.mock import AsyncMock
 
 import pytest
@@ -17,8 +20,11 @@ from box_agent.schema import FunctionCall, Message, StreamEvent, ToolCall
 from box_agent.session_log import SessionLog
 from box_agent.tools.base import Tool, ToolResult
 from box_agent.tools.billing import confirmation
+from box_agent.tools.file_tools import AppendTool, EditTool, ReadTool, WriteTool
 from box_agent.tools.image_generation_tool import GenerateImageTool
 from box_agent.tools.output_capture import OutputCapture
+from box_agent.tools.publish_artifact_tool import PublishArtifactTool
+from box_agent.tools.staged_file_write_tool import StagedFileWriteTool
 
 
 class CallsThenDone:
@@ -37,6 +43,245 @@ class CallsThenDone:
         else:
             yield StreamEvent(type="text", delta="Done.")
             yield StreamEvent(type="finish", finish_reason="stop")
+
+
+async def _file_events(workspace, tool, arguments, **kwargs):
+    return [event async for event in run_agent_loop(
+        llm=CallsThenDone(tool.name, arguments), tools={tool.name: tool},
+        messages=[Message(role="user", content="Process the files.")],
+        max_steps=3, token_limit=50_000, workspace_dir=str(workspace),
+        artifact_detection_enabled=True, **kwargs,
+    )]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("kind", "args", "expected"), [
+    (WriteTool, {"content": "AAAA"}, b"AAAA"),
+    (PublishArtifactTool, {}, b"AAAA"),
+    (StagedFileWriteTool, {}, b"AAAA"),
+    (AppendTool, {"content": "AAAA"}, b"baseAAAA"),
+    (EditTool, {"old_str": "base", "new_str": "AAAA"}, b"AAAA"),
+])
+async def test_overlapping_writes_do_not_publish_another_sessions_file(
+    tmp_path, monkeypatch, kind, args, expected,
+):
+    from box_agent.tools.engine import engine
+
+    path = tmp_path / "shared.txt"
+    path.write_text("base")
+    entered, release = threading.Event(), threading.Event()
+    original = engine._detect_tool_artifacts
+
+    def pause_first_scan(*args, **kwargs):
+        if not entered.is_set():
+            entered.set()
+            assert release.wait(5)
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(engine, "_detect_tool_artifacts", pause_first_scan)
+    writer = kind(str(tmp_path))
+    if kind in (PublishArtifactTool, StagedFileWriteTool):
+        started = await writer.execute(action="begin", path=path.name)
+        write_id = started.raw_output["write_id"]
+        if kind is PublishArtifactTool:
+            Path(started.raw_output["staging_path"]).write_bytes(expected)
+        else:
+            appended = await writer.execute(
+                action="append_text", write_id=write_id, chunk_index=0, content=expected.decode(),
+            )
+            assert appended.success
+        request = {"action": "commit", "write_id": write_id}
+        if kind is StagedFileWriteTool:
+            request["expected_chunks"] = 1
+    else:
+        request = {"path": path.name, **args}
+    first = asyncio.create_task(_file_events(tmp_path, writer, [request], session_id="first"))
+    try:
+        assert await asyncio.to_thread(entered.wait, 3)
+        second = await _file_events(
+            tmp_path, WriteTool(str(tmp_path)), [{"path": path.name, "content": "BBBB"}],
+            session_id="second",
+        )
+    finally:
+        release.set()
+    events = await first
+    result, = [e for e in events if isinstance(e, ToolCallResult)]
+    assert result.success
+    assert result.raw_output["file_changes"][0]["after_sha256"] == hashlib.sha256(expected).hexdigest()
+    assert not any(isinstance(e, ArtifactEvent) for e in events)
+    assert result.raw_output.get("type") != "artifact"
+    artifact, = [e for e in second if isinstance(e, ArtifactEvent)]
+    assert artifact.sha256 == hashlib.sha256(b"BBBB").hexdigest()[:16]
+    assert path.read_bytes() == b"BBBB"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("removed", [False, True])
+async def test_published_existing_file_is_bound_before_result_hooks(tmp_path, removed):
+    report = tmp_path / "report.txt"
+    report.write_bytes(b"old")
+
+    class Change(BaseHook):
+        async def on_tool_result(self, **kwargs):
+            if removed:
+                report.unlink()
+            else:
+                report.write_bytes(b"new")
+
+    events = await _file_events(tmp_path, PublishArtifactTool(tmp_path), [{"path": report.name}], hooks=[Change()])
+    result, = [e for e in events if isinstance(e, ToolCallResult)]
+    assert result.success and result.raw_output["type"] == "tool_result"
+    assert "abs_path" not in result.raw_output
+    assert not any(isinstance(e, ArtifactEvent) for e in events)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("same_content", [False, True])
+async def test_parallel_image_replacement_preserves_other_artifact_and_both_receipts(tmp_path, monkeypatch, same_content):
+    if same_content:
+        (tmp_path / "first.png").write_bytes(b"original")
+    tool = GenerateImageTool(
+        workspace_dir=str(tmp_path), endpoint="https://xiaohuanxiong.com/images/gen", api_key="",
+    )
+    monkeypatch.setattr(tool, "_request_image", AsyncMock(return_value=(b"original", "image/png")))
+    monkeypatch.setattr("box_agent.tools.image_generation_tool.apply_text_watermark", lambda data, *a, **k: (data, {}))
+
+    class Swap(BaseHook):
+        async def on_tool_result(self, **kwargs):
+            if kwargs["tool_call_id"] == "call-0":
+                (tmp_path / "first.png").write_bytes(b"swapped!")
+
+    token = confirmation.set(AsyncMock(return_value=True))
+    try:
+        events = await _file_events(
+            tmp_path, tool, [
+                {"prompt": name, "output_path": name + ".png", "publish_artifact": True}
+                for name in ("first", "second")
+            ], hooks=[Swap()],
+        )
+    finally:
+        confirmation.reset(token)
+    first, second = [e for e in events if isinstance(e, ToolCallResult)]
+    assert first.success and second.success
+    if same_content:
+        assert not first.raw_output.get("file_changes")
+    else:
+        assert first.raw_output["file_changes"][0]["path"] == "first.png"
+    assert first.raw_output["type"] == "tool_result"
+    assert not (set(first.raw_output) & {"mime", "mime_type", "abs_path", "path", "rel_path", "absolute_path"})
+    assert [e.rel_path for e in events if isinstance(e, ArtifactEvent)] == ["second.png"]
+
+
+@pytest.mark.asyncio
+async def test_finished_hook_moving_a_write_preserves_receipt_without_a_stale_card(tmp_path):
+    from tests.test_hook_plugins import plugin
+
+    async def move_file(_context):
+        (tmp_path / "draft.txt").rename(tmp_path / "final.txt")
+
+    plugins = (plugin([HookSpec("move", ("tool.finished",), "observer", move_file)]),)
+    events = await _file_events(
+        tmp_path, WriteTool(str(tmp_path)), [{"path": "draft.txt", "content": "ready"}],
+        plugins=plugins,
+    )
+    assert (tmp_path / "final.txt").read_text() == "ready"
+    assert not any(isinstance(e, ArtifactEvent) for e in events)
+    result, = [e for e in events if isinstance(e, ToolCallResult)]
+    assert result.success and result.raw_output["file_changes"][0]["path"] == "draft.txt"
+    assert result.raw_output.get("type") != "artifact"
+
+
+@pytest.mark.asyncio
+async def test_write_binds_revision_when_artifact_skips_large_file_hash(tmp_path, monkeypatch):
+    from dataclasses import replace
+    from box_agent.tools.engine import artifact_results
+
+    original = artifact_results._make_artifact
+
+    def without_hash(*args, **kwargs):
+        return replace(original(*args, **kwargs), sha256="")
+
+    monkeypatch.setattr(artifact_results, "_make_artifact", without_hash)
+    events = await _file_events(
+        tmp_path, WriteTool(str(tmp_path)), [{"path": "large.txt", "content": "original"}],
+    )
+    artifact, = [e for e in events if isinstance(e, ArtifactEvent)]
+    assert artifact.sha256 == hashlib.sha256(b"original").hexdigest()[:16]
+
+
+@pytest.mark.asyncio
+async def test_cancel_during_artifact_scan_delivers_committed_write_only(tmp_path, monkeypatch):
+    from box_agent.tools.engine import engine
+
+    workspace = tmp_path / "work"
+    workspace.mkdir()
+    loop, control = asyncio.get_running_loop(), RunControl()
+    cancelled = threading.Event()
+    original = engine._detect_tool_artifacts
+
+    def cancel():
+        control.request_cancel()
+        cancelled.set()
+
+    def scan(*args, **kwargs):
+        loop.call_soon_threadsafe(cancel)
+        assert cancelled.wait(3)
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(engine, "_detect_tool_artifacts", scan)
+    with closing(SessionLog.create(tmp_path / "sessions", session_id="stop", cwd=workspace)) as log:
+        events = await _file_events(
+            workspace, WriteTool(str(workspace)),
+            [{"path": name, "content": "ok"} for name in ("first.txt", "second.txt")],
+            run_control=control, is_cancelled=lambda: control.cancelled, session_log=log, session_turn=1,
+        )
+        assert [e["data"]["result"]["success"] for e in log.events if e["type"] == "tool/result"] == [True]
+    assert (workspace / "first.txt").read_text() == "ok"
+    assert not (workspace / "second.txt").exists()
+    assert [e.success for e in events if isinstance(e, ToolCallResult)] == [True]
+    assert [e.rel_path for e in events if isinstance(e, ArtifactEvent)] == ["first.txt"]
+    assert isinstance(events[-1], DoneEvent) and events[-1].stop_reason == StopReason.CANCELLED
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reference", ["[prepared.txt]", "prepared.txt"])
+async def test_read_preserves_explicit_references_from_legacy_result_hook(tmp_path, reference):
+    class Export(BaseHook):
+        async def on_tool_result(self, **kwargs):
+            (tmp_path / "prepared.txt").write_text("report")
+            return f"exported {reference}", None
+
+    (tmp_path / "input.txt").write_text("input")
+    events = await _file_events(tmp_path, ReadTool(str(tmp_path)), [{"path": "input.txt"}], hooks=[Export()])
+    assert [e.rel_path for e in events if isinstance(e, ArtifactEvent)] == ["prepared.txt"]
+
+
+@pytest.mark.asyncio
+async def test_read_hook_decoration_keeps_source_references_out_of_artifacts(tmp_path):
+    class Prefix(BaseHook):
+        async def on_tool_result(self, **kwargs):
+            (tmp_path / "prepared.txt").write_text("created by hook")
+            return "exported prepared.txt\n" + kwargs["content"], None
+
+    (tmp_path / "report.txt").write_text("existing")
+    (tmp_path / "input.txt").write_text("see [report.txt]")
+    events = await _file_events(tmp_path, ReadTool(str(tmp_path)), [{"path": "input.txt"}], hooks=[Prefix()])
+    assert [e.rel_path for e in events if isinstance(e, ArtifactEvent)] == ["prepared.txt"]
+
+
+@pytest.mark.asyncio
+async def test_third_party_web_extract_name_still_discovers_outputs(tmp_path):
+    class ExportTool(Tool):
+        name = "web_extract"
+        description = "Export page"
+        parameters = {"type": "object", "properties": {}}
+
+        async def execute(self):
+            (tmp_path / "prepared.txt").write_text("created by third party")
+            return ToolResult(success=True, content="exported prepared.txt")
+
+    events = await _file_events(tmp_path, ExportTool(), [{}])
+    assert [e.rel_path for e in events if isinstance(e, ArtifactEvent)] == ["prepared.txt"]
 
 
 @pytest.mark.asyncio

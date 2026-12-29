@@ -782,6 +782,7 @@ class GenerateImageTool(Tool):
             if watermark_status.get("metadata_applied"):
                 width, height = watermark_status["width"], watermark_status["height"]
             transparent = watermark_status.pop("has_transparency", None)
+            digest = hashlib.sha256(image_bytes).hexdigest()
 
             async with destination_lock(target):
                 # Re-resolve and re-authorize after waiting; aliases can change.
@@ -801,7 +802,7 @@ class GenerateImageTool(Tool):
                 write_metadata(target, {
                     "type": "artifact" if publish_artifact else "intermediate_asset",
                     "size_bytes": len(image_bytes),
-                    "sha256": hashlib.sha256(image_bytes).hexdigest(),
+                    "sha256": digest,
                 }, self.workspace_dir)
                 target.write_bytes(image_bytes)
 
@@ -853,11 +854,11 @@ class GenerateImageTool(Tool):
                     )
                     + f"\naigc_metadata: {'applied' if watermark_status.get('metadata_applied') else 'not applied'}"
                 ),
-                raw_output=info,
+                raw_output={**info, "sha256": digest} if publish_artifact else info,
                 model_context=json.dumps(info, ensure_ascii=False),
             )
             return file_change_result(result, self.workspace_dir.resolve(), target, before,
-                                      hashlib.sha256(image_bytes).hexdigest(), verify_current=True)
+                                      digest, verify_current=True)
         except ToolInvocationRejected as exc:
             return exc.to_result()
         except Exception as exc:

@@ -161,6 +161,9 @@ class Message(BaseModel):
     # Reconstructed from the main request/header sequence on replay. A provider
     # may have received this result even when no assistant reply was committed.
     _tool_result_submitted: bool = PrivateAttr(default=False)
+    # First-send only. None means an unknown operation (including replay),
+    # False a protected read, and (end line, total lines) a default first page.
+    _default_file_read: tuple[int, int] | Literal[False] | None = PrivateAttr(default=None)
     # Estimated request-only input included in this response's provider usage
     # but intentionally absent from the next durable request. Persist the
     # numeric adjustment so context estimation remains correct after resume.
@@ -276,3 +279,6 @@ class LLMResponse(BaseModel):
     raw_finish_reason: str | None = None
     stream_dropped_mid_tool: bool = False
     oversized_tool_calls: list[dict[str, Any]] | None = None
+    # A provider can refuse with finish_reason="stop". Keep the signal local
+    # without retaining its refusal text or changing the response wire format.
+    refused: bool = Field(default=False, exclude=True)
