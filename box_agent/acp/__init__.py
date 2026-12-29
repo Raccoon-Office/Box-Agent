@@ -1129,6 +1129,7 @@ class _DormantSession:
     params: NewSessionRequest
     # None keeps device wakes disabled when reopening a replay-only session.
     device_wake_orgs: dict[str, str] | None = None
+    cloud_thinking_models: frozenset[str] = frozenset()
 
 
 @dataclass
@@ -2291,7 +2292,9 @@ class BoxACPAgent:
                 has_device_receipts = broker is not None and bool(broker.operations)
                 if idle and (not state.host_can_resume or has_device_receipts) and state.resume_params is not None:
                     wake_orgs = broker.idle_wake_orgs() if broker is not None and state.device_auto_wake_enabled else None
-                    self._dormant[handle] = _DormantSession(state.resume_params, wake_orgs)
+                    self._dormant[handle] = _DormantSession(
+                        state.resume_params, wake_orgs, state.cloud_thinking_models,
+                    )
             finally:
                 self._retirements.pop(handle, None)
 
@@ -2569,7 +2572,9 @@ class BoxACPAgent:
                         broker = state.device_delegations
                         wake_orgs = (broker.idle_wake_orgs()
                                      if broker is not None and state.device_auto_wake_enabled else None)
-                        self._dormant[handle] = _DormantSession(state.resume_params, wake_orgs)
+                        self._dormant[handle] = _DormantSession(
+                            state.resume_params, wake_orgs, state.cloud_thinking_models,
+                        )
                 record.retired = True
                 self._failed_cancelled_cleanup.pop(id(state), None)
                 cleanup = asyncio.create_task(finish_resources(), name="acp-cancelled-session-cleanup")
@@ -2716,9 +2721,16 @@ class BoxACPAgent:
             if (is_cloud_runtime() and llm_binding and llm_binding["source"] == "builtin"
                     and bound_client.provider == LLMProvider.OPENAI and not capabilities
                     and is_gateway_chat_url(f"{bound_client.api_base.rstrip('/')}/chat/completions")):
-                candidates = llm_binding.get("autoRouting", {}).get("models", ())
-                cloud_thinking_models = frozenset(c["model"] for c in candidates) | {bound_client.model}
-                provider.cloud_thinking_model = bound_client.model
+                # Only automatic wake reuses the saved request object. Its binding
+                # may reflect a later prompt, not the pool that validated the level.
+                dormant = self._dormant.get(session_id)
+                if dormant is not None and params is dormant.params:
+                    cloud_thinking_models = dormant.cloud_thinking_models
+                else:
+                    candidates = llm_binding.get("autoRouting", {}).get("models", ())
+                    cloud_thinking_models = frozenset(c["model"] for c in candidates) | {bound_client.model}
+                if bound_client.model in cloud_thinking_models:
+                    provider.cloud_thinking_model = bound_client.model
             elif normalize_raccoon_thinking(capabilities.get(getattr(bound_client, "model", None))) is None:
                 raise RequestError(-32602, "Invalid params", {
                     "detail": "raccoon_thinking_level requires a hosted catalog capability",

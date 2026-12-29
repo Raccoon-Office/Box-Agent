@@ -809,10 +809,10 @@ class OpenAIClient(LLMClientBase):
             if unified:
                 # SDK merges this into the HTTP top level (no nested extra_body).
                 params["extra_body"] = unified
-        elif getattr(self, "cloud_thinking_model", None) == self.model and not unmanaged:
-            level = getattr(self, "raccoon_thinking_level", None)
-            if not call_kind and thinking_enabled and level is not None:
-                params["extra_body"] = {"raccoon_thinking_level": level}
+        elif (not call_kind and thinking_enabled and not unmanaged
+              and getattr(self, "cloud_thinking_model", None) == self.model
+              and getattr(self, "raccoon_thinking_level", None) is not None):
+            params["extra_body"] = {"raccoon_thinking_level": self.raccoon_thinking_level}
         elif is_raccoon_gateway(self) and not unmanaged:
             # The gateway filters native thinking fields for ordinary models.
             # Without catalog metadata no valid level is known, so send none

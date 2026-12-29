@@ -202,6 +202,50 @@ async def test_cloud_thinking_without_local_catalog(tmp_path, monkeypatch, auto,
                 assert "raccoon_thinking_level" not in json.loads(requests[-1].content)
 
 
+@pytest.mark.parametrize("selected,after_idle,level", [
+    ("advanced", "fast", "level_3"),
+    ("manual", "manual", None),
+])
+async def test_cloud_thinking_scope_survives_idle(tmp_path, monkeypatch, selected, after_idle, level):
+    monkeypatch.setenv("BOX_AGENT_RUNTIME_LOCATION", "cloud")
+    base = "https://code-test.xiaohuanxiong.com/api/web/llm/v2"
+    async with wire_agent(tmp_path, api_base=base) as (rpc, host, requests, _):
+        limits = {"contextWindow": 96000, "maxTokens": 4000}
+        binding = {**limits, "source": "builtin", "model": "fast", "autoRouting": {"models": [
+            {"model": "fast", "tags": ["auto", "chat"], "abilityLevel": 1},
+            {"model": "advanced", "tags": ["auto", "vision"], "abilityLevel": 3},
+        ]}}
+        sid = await new(rpc, tmp_path, llmBinding=binding, raccoonThinkingLevel="level_3")
+        for index, model in enumerate((selected, after_idle)):
+            if index:
+                await host._start_retirement(sid, host._sessions[sid], idle=True)
+                assert sid in host._dormant
+            requests.clear()
+            target = {**limits, "source": "builtin", "model": model}
+            result = await prompt(rpc, sid, turnId=f"turn-{index}", llmBinding=target)
+            assert result["_meta"]["ok"]
+            main, = [json.loads(r.content) for r in requests if json.loads(r.content).get("stream")
+                     and not r.headers.get("X-RACCOON-Call-Kind")]
+            assert main["model"] == model
+            assert main.get("raccoon_thinking_level") == level
+
+
+async def test_cloud_thinking_private_gateway_utility_keeps_native_effort(tmp_path, monkeypatch):
+    monkeypatch.setenv("BOX_AGENT_RUNTIME_LOCATION", "cloud")
+    monkeypatch.setenv("RACCOON_PRIVATE_DEPLOYMENT", "true")
+    monkeypatch.setenv("RACCOON_PRIVATE_OFFICE_URL", "https://office.example")
+    async with wire_agent(tmp_path, api_base="https://office.example/api/web/llm/v2") as (rpc, host, requests, _):
+        host._llm._client.reasoning_effort_when_disabled = "low"
+        binding = {"source": "builtin", "model": "gemini-2.5-flash", "contextWindow": 96000, "maxTokens": 4000}
+        sid = await new(rpc, tmp_path, llmBinding=binding, raccoonThinkingLevel="level_3")
+        await host._sessions[sid].session_llm.generate(
+            [Message(role="user", content="title")], thinking_enabled=False, call_kind="utility",
+        )
+        body = json.loads(requests[-1].content)
+        assert "raccoon_thinking_level" not in body
+        assert body["reasoning_effort"] == "low"
+
+
 @pytest.mark.parametrize("runtime,endpoint", [
     ("local", "https://code-test.xiaohuanxiong.com/api/web/llm/v2"),
     ("cloud", "https://inference.example/api/web/llm/v2"),
