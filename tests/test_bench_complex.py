@@ -14,6 +14,7 @@ from PIL import Image
 from pptx import Presentation
 from pptx.util import Inches
 import pytest
+import yaml
 
 from box_agent.schema import StreamEvent, TokenUsage
 from box_agent.tools import mcp_loader, setup
@@ -773,6 +774,36 @@ async def test_trace_survives_trial_interruption(offline, monkeypatch, stage):
     assert trace["errors"] == (["CancelledError"] if stage == "cancel" else ["RuntimeError: [REDACTED]"])
     if stage == "cleanup":
         assert trace["llm_calls"] and trace["tool_events"]
+
+
+async def test_web_extract_uses_isolated_model_overrides(offline, monkeypatch):
+    defaults, script, calls = offline
+    source = defaults.config_dir / "config.yaml"
+    source.write_text(source.read_text() + "auth_file: /old/auth.json\n")
+    original = source.read_bytes()
+    monkeypatch.setenv("BENCH_API_KEY", "dummy-override")
+    args = bench.parse_args(["--output", str(defaults.output), "--config-dir", str(defaults.config_dir),
+                             "--api-base", "https://gateway.invalid/v1", "--model", "test/model",
+                             "--api-key-env", "BENCH_API_KEY"])
+    script.model = args.model
+    async with AsyncExitStack() as stack:
+        config, _, _ = await bench.setup_batch(args, stack)
+        expected = dict(api_base=args.api_base, model=args.model, api_key="dummy-override", provider="openai")
+        assert config.llm.model_dump(include=set(expected)) == expected
+        assert config.llm.auth_file is None
+        mcp = Path(config.tools.mcp_config_path)
+        server = calls[-1]["mcpServers"]["box-agent-web-extract"]
+        home = Path(server["env"]["BOX_AGENT_HOME"])
+        assert home == mcp.parent / "web-extract-home"
+        assert "dummy-override" not in mcp.read_text()
+        path = home / "config" / "config.yaml"
+        assert home.stat().st_mode & 0o777 == path.parent.stat().st_mode & 0o777 == 0o700
+        assert path.stat().st_mode & 0o777 == 0o600
+        data = yaml.safe_load(path.read_text())
+        assert {key: data[key] for key in expected} == expected
+        assert "auth_file" not in data and data["max_output_tokens"] == 37000
+    assert not home.exists()
+    assert source.read_bytes() == original
 
 
 async def test_main_model_overrides_and_log_masking(offline, monkeypatch):

@@ -30,6 +30,7 @@ from uuid import uuid4
 from xml.etree import ElementTree as ET
 from zipfile import ZipFile
 
+import yaml
 from PIL import Image
 
 if __name__ == "__main__" and not __package__:
@@ -547,7 +548,7 @@ def make_client(cfg):
     )
 
 
-async def setup_batch(args, stack):
+async def setup_batch(args, stack, *, secrets=None):
     # MCP connections and server registrations are process-wide. Load once, before
     # starting concurrent trials. The explicit host path bypasses managed bootstrap.
     overrides = model_overrides(args)
@@ -561,7 +562,6 @@ async def setup_batch(args, stack):
         if key_file and not Path(key_file).is_file():
             for stale in ("RACCOON_BROWSER_VIEW_KEY_FILE", "RACCOON_BROWSER_HOST_FILE", "RACCOON_BROWSER_CLIENT_PID"):
                 env.pop(stale, None)
-    mcp.write_text(json.dumps({"mcpServers": selected}), encoding="utf-8")
     stack.enter_context(patch.dict(os.environ, {
         "BOX_AGENT_MCP_CONFIG_PATH": str(mcp), "BOX_AGENT_USER_MCP_CONFIG_PATH": "",
         "BOX_AGENT_SYSTEM_MCP_CONFIG_PATH": "", "BOX_AGENT_CONNECTOR_MCP_CONFIG_PATH": "",
@@ -576,11 +576,30 @@ async def setup_batch(args, stack):
     config.plugins["cua"] = {"runtime": {"enabled": False}}
     config.agent.max_steps = None if args.max_steps == 0 else args.max_steps
     cfg = config.llm.model_copy(update=overrides)
+    # Keep the original key masked even after replacing config.llm.
+    keys = {config.llm.api_key, cfg.api_key, config.image_generation.api_key}
+    if secrets is not None:
+        secrets.extend(sorted(keys - {""}, key=len, reverse=True))
+    if overrides:
+        config.llm = cfg
+        if "box-agent-web-extract" in selected:
+            home = tmp / "web-extract-home"
+            home.mkdir(mode=0o700)
+            (home / "config").mkdir(mode=0o700)
+            data = yaml.safe_load((args.config_dir / "config.yaml").read_text(encoding="utf-8"))
+            data.update(api_base=cfg.api_base, model=cfg.model, api_key=cfg.api_key, provider=cfg.provider)
+            data.pop("auth_file", None)
+            path = home / "config" / "config.yaml"
+            with os.fdopen(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w", encoding="utf-8") as out:
+                yaml.safe_dump(data, out, allow_unicode=True)
+            server = selected["box-agent-web-extract"]
+            server["env"] = {**(server.get("env") or {}), "BOX_AGENT_HOME": str(home)}
+    mcp.write_text(json.dumps({"mcpServers": selected}), encoding="utf-8")
     client = make_client(cfg)
     stack.push_async_callback(client.aclose)
     if args.reasoning_effort is not None:
         client = client.for_reasoning_effort(args.reasoning_effort)
-    if args.api_key_env is not None:
+    if overrides and cfg.api_key:
         # Cover all concurrent root and child writers before the first disk write.
         encode = session_log._encode_record
         masked = json.dumps(cfg.api_key, ensure_ascii=False)[1:-1].encode()
@@ -721,13 +740,9 @@ async def close_trial_browser(browser_key, trace):
         trace.diagnostics.append(dict(owner="root", step=trace.steps.get("root"), error=error))
 
 
-async def trial(args, group, task_id, folder, config, client, base_tools):
+async def trial(args, group, task_id, folder, config, client, base_tools, secrets):
     history = folder.parent / "session_logs"
     trace_file = folder.parent / "trace.json"
-    keys = {config.llm.api_key, config.image_generation.api_key}
-    if args.api_key_env is not None:
-        keys.add(client.api_key)
-    secrets = sorted(keys - {""}, key=len, reverse=True)
     stale = [path for path in (folder, history, trace_file) if path.exists()]
     if stale:
         # A previous process stopped before writing its result. Keep all of
@@ -813,14 +828,15 @@ async def run(args):
 
     async def once(key, path):
         async with slots:
-            row = await trial(args, *key, path.parent / "workspace", config, client, tools)
+            row = await trial(args, *key, path.parent / "workspace", config, client, tools, secrets)
             save(path, row)
             rows[key] = row
             print(*key, row["ok"], row["failure_reason"], round(row["total_s"], 2), row["total_tokens"], flush=True)
 
     if pending:
         async with AsyncExitStack() as stack:
-            config, client, tools = await setup_batch(args, stack)
+            secrets = []
+            config, client, tools = await setup_batch(args, stack, secrets=secrets)
             with recording():
                 async with asyncio.TaskGroup() as batch:
                     for key, path in pending:
