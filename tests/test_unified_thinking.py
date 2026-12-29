@@ -14,6 +14,7 @@ from box_agent.llm import SessionBoundLLM
 from box_agent.llm.reasoning import RACCOON_THINKING_LEVELS
 from box_agent.kernel.context_engine import _create_summary
 from box_agent.schema import Message
+from tests.test_acp_org_billing import new, prompt, wire_agent
 from tests.test_reasoning_disabled_policy import wire_client
 from tests.test_anthropic_image_request_preflight import _client as anthropic_wire
 
@@ -168,6 +169,54 @@ async def test_anthropic_model_specific_wire(model, effort, stream):
             assert 1024 <= body["thinking"]["budget_tokens"] <= 6144
     finally:
         await client.client.close()
+
+@pytest.mark.parametrize("auto,fast_window", [(False, 96000), (True, 96000), (True, 48000)])
+async def test_cloud_thinking_without_local_catalog(tmp_path, monkeypatch, auto, fast_window):
+    monkeypatch.setenv("BOX_AGENT_RUNTIME_LOCATION", "cloud")
+    base = "https://code-test.xiaohuanxiong.com/api/web/llm/v2"
+    async with wire_agent(tmp_path, api_base=base) as (rpc, host, requests, _):
+        binding = {"source": "builtin", "model": "fast", "contextWindow": fast_window, "maxTokens": 4000}
+        if auto:
+            binding["autoRouting"] = {"models": [
+                {"model": "fast", "tags": ["auto", "chat"], "abilityLevel": 1},
+                {"model": "advanced", "tags": ["auto", "vision"], "abilityLevel": 3},
+            ]}
+        routed = {**binding, "model": "advanced", "contextWindow": 96000} if auto else binding
+        sid = await new(rpc, tmp_path, llmBinding=binding, raccoonThinkingLevel="level_3")
+        for index, level in enumerate(("level_3", "off", "level_5", None)):
+            if index:
+                meta = {"llmBinding": binding, "raccoonThinkingLevel": level} if level else {}
+                await rpc("session/resume", {"sessionId": sid, "cwd": str(tmp_path), "mcpServers": [], "_meta": meta})
+            requests.clear()
+            # Cloud sends the actual task model on prompt, without repeating the level.
+            assert (await prompt(rpc, sid, turnId=f"turn-{index}", llmBinding=routed))["_meta"]["ok"]
+            main, = [json.loads(r.content) for r in requests if json.loads(r.content).get("stream")
+                     and not r.headers.get("X-RACCOON-Call-Kind")]
+            assert main["model"] == routed["model"]
+            assert main.get("raccoon_thinking_level") == level
+            assert "reasoning_effort" not in main
+            if level:
+                await host._sessions[sid].session_llm.generate(
+                    [Message(role="user", content="title")], thinking_enabled=True, call_kind="utility",
+                )
+                assert "raccoon_thinking_level" not in json.loads(requests[-1].content)
+
+
+@pytest.mark.parametrize("runtime,endpoint", [
+    ("local", "https://code-test.xiaohuanxiong.com/api/web/llm/v2"),
+    ("cloud", "https://inference.example/api/web/llm/v2"),
+])
+async def test_cloud_thinking_requires_cloud_gateway(tmp_path, monkeypatch, runtime, endpoint):
+    from acp import RequestError
+
+    monkeypatch.setenv("BOX_AGENT_RUNTIME_LOCATION", runtime)
+    async with wire_agent(tmp_path, api_base=endpoint) as (rpc, _, requests, _):
+        with pytest.raises(RequestError) as exc:
+            await new(rpc, tmp_path, llmBinding={"source": "builtin", "model": "fast"},
+                      raccoonThinkingLevel="level_3")
+        assert exc.value.code == -32602
+        assert not requests
+
 
 async def test_new_field_cannot_enable_unified_protocol_on_a_native_profile(tmp_path):
     async with wire_client(model="gpt-4.1") as (base, calls), protocol(tmp_path, base) as (request, _):
