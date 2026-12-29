@@ -25,7 +25,7 @@ keywords: [dashboard, 数据看板, 经营看板, 看板, 仪表盘, 交互式�
 
 ## 2. 交付方式
 
-- 默认交付单文件，内联 CSS、数据和脚本，无需后端。离线时避免外链、在线字体与 CDN。简单图用语义 HTML、CSS 或内联 SVG，保留可直接读取的数值。复杂交互图优先 ECharts 5.x，离线时使用已有的可分发本地库并内联，保留许可。没有本地库时用原生图表或表格表达可交付部分，说明未满足项。不要全盘搜索、临时安装或用静态截图顶替交互。
+- 默认交付单文件，内联 CSS、数据和脚本，无需后端。简单图用语义 HTML、CSS 或内联 SVG，保留可直接读取的数值。复杂交互图优先使用随包 ECharts 6.0.0，由打包器内联源码和许可。禁止引用 CDN、在线字体或容器路径。不要全盘搜索、临时安装或用静态截图顶替交互。
 - 使用项目字体、随包字体或系统中文字体。桌面、平板、手机均可读。不要直接输出 pandas 默认表格。
 
 ### 2.1 大文件落盘契约
@@ -43,7 +43,23 @@ keywords: [dashboard, 数据看板, 经营看板, 看板, 仪表盘, 交互式�
 
 单页直接写紧凑的 HTML，按内容组织标题、比较和明细，不要求侧栏、概览图、固定数量的指标或独立总结区。
 
-多页可复用 `assets/template.html` 的导航、格式化工具、按页渲染与图表缓存。每页只读 `D[id]`、写自己的 `#page-{id}`。模板含在线 ECharts 示例，仅适用于允许联网的成品。离线合并前先在模板副本内替换为本地内联脚本；不用 ECharts 时去掉外链和示例图，保留合并标记。合并时传入处理好的模板路径。
+多页可复用 `assets/template.html` 的导航、格式化工具、按页渲染与图表缓存。每页只读 `D[id]`、写自己的 `#page-{id}`。切页和窗口缩放时只对可见图表调用 `resize()`。
+
+**不使用 ECharts 的独立单页**无需引入图表库或占位符。将数据、样式、图片和脚本内嵌，交付前执行 `"$BOX_AGENT_PYTHON" "<Skill Root Directory>/scripts/check_resources.py" < dashboard.html`，修正外部依赖后再验收。
+
+**使用 ECharts 或分片合并时**，在草稿或模板 head 中保留唯一的 `<!-- DASHBOARD_RUNTIME:ECHARTS -->`，不要手写库源码。模板自带此标记。
+
+**单页使用 ECharts 时**，将草稿写入 `drafts/dashboard.html`，再执行以下命令生成最终文件。多页 fragment 模式使用下文合并命令，已包含相同的打包步骤，无需二次处理。
+
+```bash
+DATA_DASHBOARD_SKILL_DIR="${BOX_AGENT_DATA_DASHBOARD_SKILL_DIR:-${DATA_DASHBOARD_SKILL_DIR:-{skill_dir}}}"
+"${BOX_AGENT_NODE:-node}" "$DATA_DASHBOARD_SKILL_DIR/scripts/merge_dashboard_fragments.js" \
+  --standalone drafts/dashboard.html --out dashboard.html
+```
+
+对于上述打包流程，只验收和发布打包成功的 `dashboard.html`。修改时编辑草稿或 fragment 后重新打包。打包失败时保留草稿并反馈错误，不要交付缺少图表库的文件。
+
+打包器会检查 HTML 与 CSS 的资源引用。图片、字体、样式和脚本必须内嵌，不能依赖相邻文件、远程地址或 CSS @import。允许普通资料来源链接、正文 URL 和页内锚点。不要用 fetch、动态脚本或 JS 拼接外部资源绕过检查。断网验收时确认切换筛选项后也无额外请求。
 
 ### 3.1 大看板分片模式（5+ 页时启用）
 

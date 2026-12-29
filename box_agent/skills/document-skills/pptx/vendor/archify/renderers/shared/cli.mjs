@@ -13,6 +13,32 @@ installRendererDiagnosticBoundary();
 
 const outputPathGuards = new Map();
 
+// Standalone Archify can still use the system monospace stack without Box-Agent.
+function diagramFonts(skillRoot) {
+  const assets = process.env.BOX_AGENT_PROJECT_FONTS
+    ? path.dirname(process.env.BOX_AGENT_PROJECT_FONTS)
+    : path.resolve(skillRoot, '../../../../../assets');
+  const standard = path.join(assets, 'fonts');
+  const extra = path.join(assets, 'offline/fonts');
+  const notice = path.join(standard, 'JetBrainsMono-OFL.txt');
+  if (!fs.existsSync(notice)) return '';
+  const css = [];
+  try {
+    const license = fs.readFileSync(notice, 'utf8');
+    css.push('/* ' + license.replaceAll('*/', '* /').replaceAll('</', '< /') + ' */');
+    for (const [weight, face] of [[400, 'Regular'], [500, 'Medium'], [600, 'SemiBold'], [700, 'Bold']]) {
+      const root = weight === 500 || weight === 600 ? extra : standard;
+      const file = path.join(root, 'JetBrainsMono-' + face + '.ttf');
+      if (!fs.existsSync(file)) continue;
+      const data = fs.readFileSync(file, 'base64');
+      css.push(`@font-face{font-family:'JetBrains Mono';font-weight:${weight};src:url(data:font/ttf;base64,${data}) format('truetype')}`);
+    }
+  } catch (error) {
+    console.warn('Could not embed diagram fonts:', error.message);
+  }
+  return css.join('\n');
+}
+
 // Common CLI head: node render-<type>.mjs [input.json] [output.html]
 // Keep this synchronous because callers also use it to establish the guarded
 // output path before testing a last-moment filesystem alias change.
@@ -25,7 +51,8 @@ export function loadDiagram({ rendererDir, diagramType, defaultExample, argv = p
   validateRelationshipIds(diagramType, diagram);
   validateEngineeringProfile(diagramType, diagram);
   const sourceEvidence = verifyRepositoryEvidence(diagramType, diagram, process.env.ARCHIFY_REPO_ROOT);
-  const template = fs.readFileSync(path.join(skillRoot, 'assets/template.html'), 'utf8');
+  const template = fs.readFileSync(path.join(skillRoot, 'assets/template.html'), 'utf8')
+    .replace('<style id="diagram-fonts"></style>', () => `<style id="diagram-fonts">${diagramFonts(skillRoot)}</style>`);
   const outputRequest = {
     requestedOutput: argv[3],
     authoredOutput: diagram.meta?.output,

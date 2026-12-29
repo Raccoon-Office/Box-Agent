@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title><!-- FILL: 报告标题 --></title>
-<script src="https://cdn.jsdelivr.net/npm/echarts@5/dist/echarts.min.js"></script>
+<!-- DASHBOARD_RUNTIME:ECHARTS -->
 <style>
 /* ========== Design Tokens (translate from references/design-spec.md) ========== */
 :root{
@@ -195,7 +195,13 @@ function chart(id, option){
   charts[id] = charts[id] || echarts.init(dom, 'app');
   charts[id].setOption(option);
 }
-window.addEventListener('resize', () => Object.values(charts).forEach(c => c.resize()));
+function resizeVisibleCharts(){
+  for(const instance of Object.values(charts)){
+    const dom = instance.getDom();
+    if(dom.clientWidth && dom.clientHeight) instance.resize();
+  }
+}
+window.addEventListener('resize', resizeVisibleCharts);
 
 /* ========== 6. Renderers (one per page, pure) ========== */
 const renderers = {
@@ -224,7 +230,8 @@ function showPage(id){
   document.querySelectorAll('.sidebar nav a').forEach(a => a.classList.remove('active'));
   document.getElementById('page-' + id)?.classList.add('active');
   document.querySelector(`.sidebar nav a[data-page="${id}"]`)?.classList.add('active');
-  if(!rendered[id] && renderers[id]){ renderers[id](); rendered[id] = true; }
+  if(rendered[id]) resizeVisibleCharts();
+  else if(renderers[id]){ renderers[id](); rendered[id] = true; }
   window.scrollTo(0, 0);
 }
 document.querySelectorAll('.sidebar nav a[data-page]').forEach(a => {

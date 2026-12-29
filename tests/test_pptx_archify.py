@@ -51,6 +51,10 @@ def test_bundled_archify_delivers_and_preserves_last_good_output(tmp_path, diagr
     assert result.returncode == 0, result.stdout + result.stderr
     good_output = target.read_bytes()
     assert b"<svg" in good_output
+    assert b"fonts.googleapis.com" not in good_output
+    assert b"fonts.gstatic.com" not in good_output
+    assert good_output.count(b"data:font/ttf;base64,") >= 2
+    assert b"The JetBrains Mono Project Authors" in good_output
     source.write_text('{"diagram_type": "architecture"}')
     failure = subprocess.run(command, capture_output=True, text=True, timeout=60)
     assert failure.returncode != 0

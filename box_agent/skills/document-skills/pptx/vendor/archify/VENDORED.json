@@ -14,7 +14,7 @@
     "LICENSE": "b799ab081703e7821ae5096d2c1abdf14bbdc75e8ea1c4045998c36ed6db9706",
     "THIRD_PARTY_NOTICES.md": "f8dec2a3a8c977069f07a370b5580757191202a805c19d3cad2c5bcaf9e3a8b3",
     "UPSTREAM_SKILL.md": "10094272d6d1b4ad0f2c2e0880cb646fe4991454a2dc3d854aecb27e7407ee1f",
-    "assets/template.html": "35b2210b120c56a6c58d953ffe0cf815c2e67d0a5ff3e8b9518c45b737dd3fc3",
+    "assets/template.html": "7dccdc67d53b0ac619a809c9a65fd4f22a4de285cf86ce5b329cadc286563bdf",
     "bin/archify.mjs": "304fc9aa27d069b724dfd57f8df50e3aac574760199b20652dad987b3ca20594",
     "bin/open-artifact.mjs": "add1722186683c12770c575585bbb8774919c15b87361e10d2fe834623223159",
     "bin/preview.mjs": "6d41e491d42070c05b5e278548714da1fcef6e6adfd84a0391ab2bf12f47373c",
@@ -57,7 +57,7 @@
     "renderers/sequence/README.md": "a442335dcf44b1587d3ad88809e31b001a4fafdf7a134040e8b1927455af4206",
     "renderers/sequence/render-sequence.mjs": "230c0fb79775badb4beb6fd74f45ed1ffbb70e932c3641a24bedcc61f912bddf",
     "renderers/shared/brand-marks.mjs": "4557b7f3eec25a3dba66a0f5da1c5dca6ec607e2a68e9be51cd697cefe9e6425",
-    "renderers/shared/cli.mjs": "2a6b8fa11234451627a70bca71985d80362a4c52401a90a21840d6e2ae3012d9",
+    "renderers/shared/cli.mjs": "e91cab52f925dddbd6911a7d954c00a03fa9f68b5e7af24b82a8bf6631046d6f",
     "renderers/shared/desktop-readability.mjs": "b36203a11df348706e541f309266a0f9b914dac6a7eb8ba804e3abe8f8d6c710",
     "renderers/shared/diagnostics.mjs": "855fea15daf2beb5be7fad0d54b72a63a4af8595f227facf845ba1852b3b365a",
     "renderers/shared/engineering-profiles.mjs": "7e99f9d5423f66cc9ab6224da56dc2d5aa6c6faec29178034794e9db6b5b2889",
@@ -90,5 +90,8 @@
     "scripts/render-examples.mjs": "a173a053fb26c0ac3cd72eb9b4e50411e67ca8c50bec57f05d4ca8ba79db2c0b",
     "scripts/update-contract.mjs": "7c5d34c5fa2e08fcd0b42e33a0f3b4685fcecf3ac88f1ed820528df8fdc46cbc",
     "skill-release.json": "269772492c38663b5d19730a54e5d7ad973ef04e47eb4f75b6dfa2e249614097"
-  }
+  },
+  "localChanges": [
+    "Embed Box-Agent's licensed JetBrains Mono fonts for the viewer and SVG-based exports."
+  ]
 }

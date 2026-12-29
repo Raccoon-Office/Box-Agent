@@ -47,6 +47,11 @@ def bundled_font_dir() -> Path:
     return Path(__file__).resolve().parent / "fonts"
 
 
+def _offline_fonts() -> Path:
+    # The standard tree may itself be a symlink in slim runtimes.
+    return bundled_font_dir().parent / "offline" / "fonts"
+
+
 def _root(project: str | Path | None) -> Path:
     return Path(project or os.environ.get("BOX_AGENT_WORKSPACE_DIR") or Path.cwd()).resolve()
 
@@ -199,6 +204,10 @@ def _catalog_file(face: dict | None, *, portable: bool) -> Path | None:
         parsed = urlsplit(url)
         if parsed.scheme != "https" or not parsed.hostname or parsed.username is not None:
             return None
+        offline = _offline_fonts()
+        packaged = offline / Path(parsed.path).name
+        if packaged.is_file() and (font_family(packaged) or "").casefold() in names:
+            return packaged.resolve()
         digest = face.get("sha256", "")
         key = hashlib.sha256(f"{url}\0{digest}".encode()).hexdigest()
         directory = _cache_root() / key
@@ -206,6 +215,9 @@ def _catalog_file(face: dict | None, *, portable: bool) -> Path | None:
             cached = directory / ("font" + suffix)
             if cached.is_file() and (font_family(cached) or "").casefold() in names:
                 return cached
+        # Installing the supplemental tree opts this runtime into local fonts only.
+        if offline.is_dir() or offline.is_symlink():
+            return None
         with urlopen(url, timeout=8) as response:
             data = response.read(_MAX_DOWNLOAD + 1)
             expected = response.headers.get("Content-Length")
@@ -282,6 +294,7 @@ def font_path(
     bundled = bundled_font_dir()
     if family:
         runtime = {path: _metadata(path) for path in _candidates(bundled, recursive=True)}
+        runtime.update((path, _metadata(path)) for path in _candidates(_offline_fonts()))
         chosen = _match(runtime, names, weight, style, text)
         if chosen:
             return chosen
@@ -378,7 +391,9 @@ def web_css(path: Path, *, role: str = "body", text: str | None = None) -> str:
     stack.append("serif" if role == "serif" else "sans-serif")
     variable = "--font-serif" if role == "serif" else "--font-title" if role == "title" else "--font-sans"
     licenses = set()
-    if path.is_relative_to(bundled):
+    if path.is_relative_to(_offline_fonts().resolve()):
+        licenses.add(_offline_fonts() / "LICENSE")
+    elif path.is_relative_to(bundled.resolve()) or path.is_relative_to(bundled):
         stem = path.stem.removeprefix("canvas-").split("-", 1)[0]
         notices = (
             path.with_name(f"{stem}-OFL.txt"),

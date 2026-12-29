@@ -90,6 +90,37 @@ def _response(data):
     return response
 
 
+@pytest.mark.parametrize("slim", [False, True])
+def test_offline_font_pack_resolves_alias_and_keeps_fallback_local(tmp_path, catalog, monkeypatch, slim):
+    runtime, _, data = catalog
+    assets = tmp_path / "assets"
+    assets.mkdir()
+    if slim:
+        (assets / "fonts").symlink_to(runtime, target_is_directory=True)
+    else:
+        shutil.copytree(runtime, assets / "fonts")
+    monkeypatch.setattr(project_fonts, "bundled_font_dir", lambda: assets / "fonts")
+    monkeypatch.setattr(project_fonts, "urlopen", lambda *a, **kw: pytest.fail("unexpected download"))
+    metadata = assets / "fonts/catalog.json"
+    fonts = json.loads(metadata.read_text())
+    fonts["fonts"]["Arsenal SC"][1].update(aliases=["本地字体"], license="OFL-1.1")
+    metadata.write_text(json.dumps(fonts))
+    pack = tmp_path / "pack"
+    pack.mkdir()
+    (assets / "offline").mkdir()
+    (assets / "offline/fonts").symlink_to(pack, target_is_directory=True)
+    assert project_fonts.font_path(tmp_path, family="本地字体", exact=True) is None
+    assert project_fonts.font_path(tmp_path, family="本地字体").name == "NotoSansSC.ttf"
+    path = pack / "ArsenalSC.ttf"
+    path.write_bytes(data)
+    (pack / "LICENSE").write_text("Offline copyright")
+    assert project_fonts.catalog_font_path("本地字体", portable=True) == path.resolve()
+    selected = project_fonts.font_path(tmp_path, family="本地字体", portable=True, exact=True)
+    assert selected == path.resolve()
+    assert "Offline copyright" in project_fonts.web_css(selected, text="Demo")
+    assert not (tmp_path / "home").exists()
+
+
 def test_catalog_downloads_only_requested_face_and_reuses_cache(tmp_path, catalog, monkeypatch):
     runtime, url, data = catalog
     calls = []

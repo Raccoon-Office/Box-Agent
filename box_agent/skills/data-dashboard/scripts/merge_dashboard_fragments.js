@@ -7,6 +7,7 @@
 const fs = require("fs");
 const path = require("path");
 const vm = require("vm");
+const { spawnSync } = require("child_process");
 
 const PAGE_ID = /^P[1-9]\d*$/;
 const FORBIDDEN_HTML = /<\/?\s*(?:html|head|body|style|script|link|meta|title|base|iframe|object|embed)\b/i;
@@ -14,18 +15,22 @@ const FORBIDDEN_CSS = /(?:^|[,{])\s*(?::root|html|body|\.sidebar|\.main)\b|@(?:i
 
 function usage(exitCode = 2) {
   console.error(
-    "Usage: merge_dashboard_fragments.js --template assets/template.html --contract drafts/contract.json --out dashboard.html fragment-P1.json [fragment-P2.json ...]",
+    "Usage: merge_dashboard_fragments.js --template assets/template.html --contract drafts/contract.json --out dashboard.html fragment-P1.json [fragment-P2.json ...]\n" +
+    "       merge_dashboard_fragments.js --standalone drafts/dashboard.html --out dashboard.html",
   );
   process.exit(exitCode);
 }
 
 function parseArgs(argv) {
-  const options = { template: null, contract: null, out: null, fragments: [] };
+  const options = { standalone: null, template: null, contract: null, out: null, fragments: [] };
   for (let index = 0; index < argv.length; index += 1) {
     const arg = argv[index];
     const value = argv[index + 1];
     if (arg === "--template" && value) {
       options.template = value;
+      index += 1;
+    } else if (arg === "--standalone" && value) {
+      options.standalone = value;
       index += 1;
     } else if (arg === "--contract" && value) {
       options.contract = value;
@@ -41,7 +46,10 @@ function parseArgs(argv) {
       options.fragments.push(arg);
     }
   }
-  if (!options.template || !options.contract || !options.out || options.fragments.length === 0) {
+  if (!options.out) usage();
+  if (options.standalone) {
+    if (options.template || options.contract || options.fragments.length) usage();
+  } else if (!options.template || !options.contract || !options.fragments.length) {
     usage();
   }
   return options;
@@ -99,7 +107,7 @@ function jsonForScript(value) {
 function replaceSingle(text, marker, replacement) {
   const occurrences = text.split(marker).length - 1;
   if (occurrences !== 1) throw new Error(`Template must contain exactly one ${marker} marker`);
-  return text.replace(marker, replacement);
+  return text.replace(marker, () => replacement);
 }
 
 function replaceBetween(text, startMarker, endMarker, replacement) {
@@ -227,8 +235,7 @@ function merge(template, contract, fragments) {
     .replace("showPage('P1');", "");
 }
 
-function main() {
-  const options = parseArgs(process.argv.slice(2));
+function mergeFragments(options) {
   const contract = validateContract(readJson(options.contract), options.contract);
   const pageIds = new Set(contract.pages.map(page => page.id));
   const fragments = options.fragments.map(filePath => validateFragment(readJson(filePath), filePath, pageIds));
@@ -240,7 +247,32 @@ function main() {
   if (fragments.length !== contract.pages.length) {
     throw new Error(`Expected ${contract.pages.length} fragments, received ${fragments.length}`);
   }
-  let output = merge(readText(options.template), contract, fragments);
+  return merge(readText(options.template), contract, fragments);
+}
+
+function inlineECharts(html) {
+  // Resolve the shipped distribution relative to this Skill, never the user's cwd.
+  const vendor = path.resolve(__dirname, "../assets/vendor/echarts");
+  const read = name => readText(path.join(vendor, name));
+  const notices = [read("NOTICE"), read("LICENSE")].join("\n").replaceAll("*/", "* /");
+  const source = `/*\n${notices}\n*/\n${read("echarts.min.js")}`.replace(/<\/script/gi, "<\\/script");
+  return replaceSingle(html, "<!-- DASHBOARD_RUNTIME:ECHARTS -->",
+    `<script data-dashboard-runtime="echarts">\n${source}\n</script>`);
+}
+
+function checkOfflineResources(html) {
+  const checker = path.resolve(__dirname, "check_resources.py");
+  const python = process.env.BOX_AGENT_PYTHON || (process.platform === "win32" ? "python" : "python3");
+  const result = spawnSync(python, ["-B", checker], {
+    input: html, encoding: "utf8", timeout: 15000, windowsHide: true,
+  });
+  if (result.error) throw result.error;
+  if (result.status !== 0) throw new Error(result.stderr.trim() || "Dashboard resource check failed");
+}
+
+function main() {
+  const options = parseArgs(process.argv.slice(2));
+  let output = options.standalone ? readText(options.standalone) : mergeFragments(options);
   const fontHelper = process.env.BOX_AGENT_PROJECT_FONTS;
   const nodeHelper = fontHelper && path.join(path.dirname(fontHelper), "project_fonts.cjs");
   if (nodeHelper && fs.existsSync(nodeHelper) && output.includes('<style id="project-fonts"></style>')) {
@@ -248,12 +280,16 @@ function main() {
     const css = projectFontCss(output);
     output = output.replace('<style id="project-fonts"></style>', () => '<style id="project-fonts">' + css + '</style>');
   }
+  // Keep the library out of the font subset input.
+  output = inlineECharts(output);
   for (const [index, match] of Array.from(output.matchAll(/<script\b[^>]*>([\s\S]*?)<\/script\s*>/gi)).entries()) {
     validateJavaScript(match[1], `${options.out}.script-${index + 1}`);
   }
+  checkOfflineResources(output);
   fs.mkdirSync(path.dirname(path.resolve(options.out)), { recursive: true });
   fs.writeFileSync(options.out, output, "utf8");
-  console.log(`Merged ${fragments.length} dashboard page(s) into ${options.out}`);
+  console.log(options.standalone ? `Packaged dashboard into ${options.out}`
+    : `Merged ${options.fragments.length} dashboard page(s) into ${options.out}`);
 }
 
 try {

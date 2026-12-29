@@ -35,6 +35,7 @@ def _run_merger(
     fragments: list[dict],
     *,
     template: Path = TEMPLATE,
+    script: Path = MERGER,
 ) -> subprocess.CompletedProcess[str]:
     if NODE is None:
         pytest.skip("Node.js is required to test the dashboard fragment merger")
@@ -50,7 +51,7 @@ def _run_merger(
     return subprocess.run(
         [
             str(NODE),
-            str(MERGER),
+            str(script),
             "--template",
             str(template),
             "--contract",
@@ -97,6 +98,7 @@ def test_dashboard_fragments_merge_in_contract_order(tmp_path: Path) -> None:
 
     assert result.returncode == 0, result.stderr
     output = (tmp_path / "dashboard.html").read_text(encoding="utf-8")
+    _assert_offline_runtime(output)
     assert "<title>经营总览</title>" in output
     assert "<div class=\"logo\">Northstar" in output
     assert output.index('id="page-P1"') < output.index('id="page-P2"')
@@ -274,3 +276,152 @@ def test_dashboard_template_keeps_metrics_and_insights_unboxed() -> None:
         assert rule, selector
         assert not re.search(r"border|background|box-shadow", rule.group(1))
     assert "font-size:0;" not in template
+
+
+def _package_draft(draft: Path, output: Path, script: Path = MERGER) -> subprocess.CompletedProcess[str]:
+    if NODE is None:
+        pytest.skip("Node.js is required to package dashboards")
+    return subprocess.run(
+        [str(NODE), str(script), "--standalone", str(draft), "--out", str(output)],
+        cwd=draft.parent, capture_output=True, text=True, check=False,
+    )
+
+
+def _assert_offline_runtime(html: str) -> None:
+    vendor = SKILL_DIR / "assets/vendor/echarts"
+    assert "cdn.jsdelivr.net" not in html
+    assert "<script src=" not in html
+    assert "DASHBOARD_RUNTIME:ECHARTS" not in html
+    assert html.count('<script data-dashboard-runtime="echarts">') == 1
+    for name in ("NOTICE", "LICENSE", "echarts.min.js"):
+        assert (vendor / name).read_text(encoding="utf-8").replace("</script", r"<\/script") in html
+
+
+def test_dashboard_standalone_embeds_shipped_runtime(tmp_path: Path) -> None:
+    draft = tmp_path / "草稿.html"
+    draft.write_text(TEMPLATE.read_text(encoding="utf-8"), encoding="utf-8")
+    output = tmp_path / "export" / "看板.html"
+    isolated = shutil.copytree(SKILL_DIR, tmp_path / "isolated")
+    result = _package_draft(draft, output, isolated / "scripts" / MERGER.name)
+    assert result.returncode == 0, result.stderr
+    _assert_offline_runtime(output.read_text(encoding="utf-8"))
+    assert draft.read_bytes() == TEMPLATE.read_bytes()
+
+
+@pytest.mark.parametrize("failure", ["missing-marker", "duplicate-marker", "missing-library"])
+def test_dashboard_packaging_error_preserves_output(tmp_path: Path, failure: str) -> None:
+    marker = "<!-- DASHBOARD_RUNTIME:ECHARTS -->"
+    draft = tmp_path / "draft.html"
+    source = TEMPLATE.read_text(encoding="utf-8")
+    script = MERGER
+    if failure == "missing-library":
+        script = tmp_path / "skills/data-dashboard/scripts" / MERGER.name
+        script.parent.mkdir(parents=True)
+        shutil.copyfile(MERGER, script)
+    else:
+        source = source.replace(marker, "" if failure == "missing-marker" else marker * 2)
+    draft.write_text(source, encoding="utf-8")
+    output = tmp_path / "dashboard.html"
+    output.write_text("previous dashboard", encoding="utf-8")
+    result = _package_draft(draft, output, script)
+    assert result.returncode == 1
+    assert ("File not found" if failure == "missing-library" else "exactly one") in result.stderr
+    assert output.read_text(encoding="utf-8") == "previous dashboard"
+
+
+@pytest.mark.skipif(os.getenv("DASHBOARD_BROWSER_TESTS") != "1", reason="requires Node Playwright and Chromium")
+def test_dashboard_offline_navigation_and_resize(tmp_path: Path) -> None:
+    pages = [{"id": "P1", "label": "Overview"}, {"id": "P2", "label": "Detail"}]
+    fragments = [
+        {
+            "pageId": key,
+            "html": f'<section class="page" id="page-{key}"><div class="chart" id="{key}-chart"></div></section>',
+            "data": {"xAxis": {"data": ["A", "B"]}, "yAxis": {}, "series": [{"type": "bar", "data": [3, 5]}]},
+            "renderer": f"() => chart('{key}-chart', D.{key})",
+        }
+        for key in ("P1", "P2")
+    ]
+    isolated = shutil.copytree(SKILL_DIR, tmp_path / "isolated")
+    result = _run_merger(
+        tmp_path, {"title": "Offline", "pages": pages}, fragments,
+        template=isolated / "assets/template.html", script=isolated / "scripts" / MERGER.name,
+    )
+    assert result.returncode == 0, result.stderr
+    subprocess.run(
+        [str(NODE), "-e", """
+const {chromium} = require("playwright");
+const assert = require("node:assert/strict");
+(async () => {
+  const browser = await chromium.launch();
+  try {
+    const page = await browser.newPage({offline: true});
+    const errors = [];
+    page.on("pageerror", error => errors.push(error.message));
+    page.on("request", request => {
+      if (request.resourceType() !== "document") errors.push(request.url());
+    });
+    await page.goto(process.argv[1]);
+    await page.waitForSelector("#P1-chart canvas");
+    assert.equal(await page.evaluate(() => echarts.version), "6.0.0");
+    await page.click("[data-page=P2]");
+    await page.setViewportSize({width: 768, height: 800});
+    const fits = id => charts[id].getWidth() === document.getElementById(id).clientWidth;
+    await page.waitForFunction(fits, "P2-chart");
+    await page.click("[data-page=P1]");
+    await page.waitForFunction(fits, "P1-chart");
+    assert.deepEqual(errors, []);
+  } finally {
+    await browser.close();
+  }
+})().catch(error => { console.error(error); process.exitCode = 1; });
+""", (tmp_path / "dashboard.html").as_uri()],
+        check=True, timeout=60,
+    )
+
+
+@pytest.mark.parametrize("asset", [
+    '<img src="https://example.org/logo.png">',
+    '<img srcset="data:image/png;base64,AA== 1x, //example.org/logo.png 2x">',
+    '<script src="./chart.js"></script>',
+    '<link rel="stylesheet" href="/styles.css">',
+    '<svg><use xlink:href="icons.svg#sales"></use></svg>',
+    '<style>body{background:url("https://example.org/tile.png")}</style>',
+    '<style>@import "theme.css";</style>',
+    '<div style="background:url(file:///tmp/chart.png)"></div>',
+])
+def test_dashboard_rejects_non_embedded_assets_before_writing(tmp_path: Path, asset: str) -> None:
+    draft = tmp_path / "draft.html"
+    draft.write_text(TEMPLATE.read_text(encoding="utf-8").replace("<body>", "<body>" + asset), encoding="utf-8")
+    output = tmp_path / "dashboard.html"
+    output.write_text("previous dashboard", encoding="utf-8")
+    result = _package_draft(draft, output)
+    assert result.returncode == 1
+    assert "Inline linked resources" in result.stderr
+    assert output.read_text(encoding="utf-8") == "previous dashboard"
+
+
+def test_dashboard_fragment_allows_sources_but_not_linked_backgrounds(tmp_path: Path) -> None:
+    contract = {"title": "Revenue", "pages": [{"id": "P1", "label": "Sales"}]}
+    source = "https://example.org/report"
+    fragment = {
+        "pageId": "P1",
+        "html": (
+            f'<section class="page" id="page-P1"><a href="{source}">来源</a>{source}'
+            '<a href="#page-P1">回到首页</a><svg><use href="#icon"></use></svg>'
+            '<img src="data:image/png;base64,AA=="></section>'
+        ),
+        "css": """#page-P1 {background:url(data:image/png;base64,AA==);filter:url(#shadow)}
+                  /* url(example.png) */ #page-P1::before {content:"url(example)"}""",
+        "data": {"source": source},
+        "renderer": "() => {}",
+    }
+    result = _run_merger(tmp_path, contract, [fragment])
+    assert result.returncode == 0, result.stderr
+    output = tmp_path / "dashboard.html"
+    original = output.read_text(encoding="utf-8")
+    assert f'<a href="{source}">来源</a>' in original
+    fragment["css"] = "#page-P1 {background:url(//example.org/banner.png)}"
+    result = _run_merger(tmp_path, contract, [fragment])
+    assert result.returncode == 1
+    assert "Inline linked resources" in result.stderr
+    assert output.read_text(encoding="utf-8") == original
