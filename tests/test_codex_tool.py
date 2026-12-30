@@ -465,3 +465,200 @@ async def test_partial_result_and_failure_visible_to_host_and_parent(tmp_path, a
         assert (tmp_path / "methods").read_bytes() == calls
     finally:
         await host.aclose()
+
+
+@pytest.mark.parametrize("reopen", [False, True])
+async def test_retry_after_lost_update_reuses_original_reply(tmp_path, adapter, reopen):
+    approvals = []
+    completions = []
+
+    class Host(ApprovingConn):
+        async def request_permission(self, session_id, tool_call, options):
+            approvals.append(tool_call.raw_input["command"])
+            return await super().request_permission(session_id, tool_call, options)
+
+        async def session_update(self, session_id, update, **meta):
+            if getattr(update, "status", None) == "completed" and "answer read-only" in str(update.content):
+                completions.append(update.tool_call_id)
+                if len(completions) == 1:
+                    raise ConnectionError("lost completion")
+            await super().session_update(session_id, update, **meta)
+
+    host = BoxACPAgent(Host(), config(tmp_path, adapter), DummyLLM(), [], "system")
+    mode = dict(sessionMode="code_agent", permissionMode="full_access")
+    try:
+        session = await host.new_session(str(tmp_path), **mode)
+        turn = dict(session_id=session.session_id, prompt=[text_block("read")], turnId="retry")
+        with pytest.raises(ConnectionError, match="lost completion"):
+            await host.prompt(**turn, codeAssistant="codex")
+        before = (tmp_path / "methods").read_bytes()
+        assert before.count(b"session/prompt") == 1
+        if reopen:
+            await host.aclose()
+            host = BoxACPAgent(Host(), config(tmp_path, adapter), DummyLLM(), [], "system")
+            await host.load_session(str(tmp_path), session.session_id, **mode)
+        response = await host.prompt(**turn, codeAssistant=" codex ")
+        assert response.stop_reason == "end_turn"
+        assert approvals == ["read"]
+        assert (tmp_path / "methods").read_bytes() == before
+        assert len(completions) == 2 and completions[0] == completions[1]
+        messages = host._sessions[session.session_id].agent.messages
+        saved = next(m.input_facts for m in messages if m.role == "user")
+        assert saved["code_assistant_tool"]["content"] == "answer read-only"
+        with pytest.raises(ValueError, match="TURN_ALREADY_ACCEPTED"):
+            await host.prompt(**turn, codeAssistant="codex")
+    finally:
+        await host.aclose()
+
+
+async def test_turn_id_binds_assistant_choice(tmp_path, adapter):
+    host = BoxACPAgent(ApprovingConn(), config(tmp_path, adapter), DummyLLM(), [], "system")
+    try:
+        session = await host.new_session(str(tmp_path), sessionMode="code_agent", permissionMode="full_access")
+        turn = dict(session_id=session.session_id, prompt=[text_block("read")], turnId="chosen")
+        await host.prompt(**turn, codeAssistant="codex")
+        for changed in ({}, {"codeAssistant": "other"}):
+            with pytest.raises(ValueError, match="TURN_IDEMPOTENCY_CONFLICT"):
+                await host.prompt(**turn, **changed)
+        turn["turnId"] = "ordinary"
+        await host.prompt(**turn)
+        with pytest.raises(ValueError, match="TURN_IDEMPOTENCY_CONFLICT"):
+            await host.prompt(**turn, codeAssistant="codex")
+        assert (tmp_path / "methods").read_text().count("session/prompt") == 1
+    finally:
+        await host.aclose()
+
+
+async def test_approval_rejects_hidden_controls_and_displays_multiline_task(tmp_path, adapter, monkeypatch, capsys):
+    from box_agent import cli_permissions
+
+    prompts = []
+
+    async def approve():
+        prompts.append(True)
+        return "1"
+
+    monkeypatch.setattr(cli_permissions, "_prompt_choice", approve)
+    tool = CodeAssistantTool(tmp_path, adapter)
+    negotiator = cli_permissions.CLIPermissionNegotiator(cli_permissions.GrantStore())
+    ctx = ToolInvocationContext(permission_negotiator=negotiator)
+    for hidden in ("\r", "\x1b", "\x7f", "\x85", "\u202b", "\u2066"):
+        result = await tool.invoke({"assistant": "codex", "task": f"private{hidden}visible"}, context=ctx)
+        assert not result.success
+    assert not prompts and not (tmp_path / "methods").exists()
+    task = "分析 a.py\n\t说明 'total' 和字面量 \\n"
+    assert (await tool.invoke({"assistant": "codex", "task": task}, context=ctx)).success
+    assert (tmp_path / "task").read_text() == task
+    assert repr(task) in capsys.readouterr().out
+    assert len(prompts) == 1
+    assert (await tool.invoke({"assistant": "codex", "task": "a\r\nb"}, context=ctx)).success
+    assert repr("a\nb") in capsys.readouterr().out
+    assert (tmp_path / "task").read_text() == "a\nb"
+
+
+def test_discarded_assistant_reply_cannot_be_recovered_into_edited_history(tmp_path):
+    from box_agent.session_log import SessionLog
+
+    store = SessionLog.create(tmp_path, session_id="edited", cwd=tmp_path)
+    try:
+        store.append("turn/binding", {"turn_id": "old"})
+        store.append("input/code_assistant", {"turn_id": "old", "toolCallId": "call",
+                                              "success": True, "content": "old reply"}, ignorable=True)
+        store.flush()
+        assert store.code_assistant_receipt("old")["content"] == "old reply"
+        store.append("history/revise", {"revision_id": "edit", "previous_revision_id": "initial",
+                                        "turn_id": "new", "restore_through_seq": -1})
+        store.flush()
+        with pytest.raises(ValueError, match="TURN_ALREADY_ACCEPTED"):
+            store.code_assistant_receipt("old")
+        assert store.code_assistant_receipt("new") is None
+    finally:
+        store.close()
+
+
+@pytest.mark.parametrize("interruption", ["cancel", "receipt_write", "dispatch_write"])
+async def test_interrupted_dispatch_is_never_silently_repeated(tmp_path, adapter, interruption, monkeypatch):
+    from acp import RequestError
+    from box_agent.session_log import SessionLogDurabilityError
+
+    approvals = []
+
+    class Host(ApprovingConn):
+        async def request_permission(self, session_id, tool_call, options):
+            approvals.append(tool_call.raw_input["command"])
+            if len(approvals) > 1:
+                return schema.RequestPermissionResponse(outcome=schema.DeniedOutcome(outcome="cancelled"))
+            return await super().request_permission(session_id, tool_call, options)
+
+    mode = dict(sessionMode="code_agent", permissionMode="full_access")
+    host = BoxACPAgent(Host(), config(tmp_path, adapter), DummyLLM(), [], "system")
+    try:
+        session = await host.new_session(str(tmp_path), **mode)
+        prompt = "wait" if interruption == "cancel" else "read"
+        turn = dict(session_id=session.session_id, prompt=[text_block(prompt)], turnId="interrupted",
+                    codeAssistant="codex")
+        if interruption == "cancel":
+            async def started():
+                while not (tmp_path / "started").is_file():
+                    await asyncio.sleep(0.01)
+
+            request = asyncio.create_task(host.prompt(**turn))
+            await asyncio.wait_for(started(), 5)
+            await host.cancel(session.session_id, cancelReason="user", turnId="interrupted")
+            assert (await asyncio.wait_for(request, 5)).stop_reason == "cancelled"
+        else:
+            store = host._sessions[session.session_id].agent.session_log
+            append = store.append
+
+            def fail_write(kind, data, **kwargs):
+                if kind == "input/code_assistant" and ("success" in data) == (interruption == "receipt_write"):
+                    raise SessionLogDurabilityError("storage unavailable")
+                return append(kind, data, **kwargs)
+
+            monkeypatch.setattr(store, "append", fail_write)
+            with pytest.raises(RequestError, match="SESSION_STORAGE_UNAVAILABLE"):
+                await host.prompt(**turn)
+            if interruption == "dispatch_write":
+                assert not approvals and not (tmp_path / "methods").exists()
+                return
+        await host.aclose()
+        host = BoxACPAgent(Host(), config(tmp_path, adapter), DummyLLM(), [], "system")
+        await host.load_session(str(tmp_path), session.session_id, **mode)
+        assert (await host.prompt(**turn)).stop_reason == "end_turn"
+        assert approvals == [prompt]
+        assert (tmp_path / "methods").read_text().count("session/prompt") == 1
+        messages = host._sessions[session.session_id].agent.messages
+        result = next(m.input_facts for m in messages if m.role == "user")["code_assistant_tool"]
+        assert not result["success"] and "未知" in result["content"] and "未再次委托" in result["content"]
+    finally:
+        await host.aclose()
+
+
+async def test_refusal_survives_new_negotiator_until_the_next_user_input(tmp_path, adapter, monkeypatch):
+    from box_agent import cli_permissions
+    from box_agent.acp import _PermissionNegotiator
+
+    decisions = []
+
+    async def reject():
+        decisions.append("cli")
+        return "2"
+
+    class Host(DummyConn):
+        async def request_permission(self, session_id, tool_call, options):
+            decisions.append("acp")
+            return schema.RequestPermissionResponse(outcome=schema.DeniedOutcome(outcome="cancelled"))
+
+    monkeypatch.setattr(cli_permissions, "_prompt_choice", reject)
+    tool = CodeAssistantTool(tmp_path, adapter)
+    for kind in ("acp", "cli"):
+        store = cli_permissions.GrantStore()
+        for i in range(3):
+            if i == 2:
+                store.clear_prompt_grants()
+            negotiator = (_PermissionNegotiator(Host(), "same", store) if kind == "acp"
+                          else cli_permissions.CLIPermissionNegotiator(store))
+            ctx = ToolInvocationContext(permission_negotiator=negotiator)
+            assert not (await tool.invoke({"assistant": "codex", "task": f"task {i}"}, context=ctx)).success
+            assert decisions.count(kind) == (2 if i == 2 else 1)
+    assert not (tmp_path / "methods").exists()

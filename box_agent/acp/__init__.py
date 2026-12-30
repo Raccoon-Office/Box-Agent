@@ -4046,28 +4046,48 @@ class BoxACPAgent:
         from box_agent.tools.base import ToolInvocationContext, ToolResult
         from box_agent.tools.code_assistant_tool import CodeAssistantTool
 
-        call_id = f"code-assistant-{uuid4().hex}"
+        store = state.agent.session_log
+        saved = await run_session_write(store, store.code_assistant_receipt, turn_id) if store is not None else None
+        call_id = saved["toolCallId"] if saved else f"code-assistant-{uuid4().hex}"
         name = CodeAssistantTool.name
         args = {"assistant": assistant, "task": task}
+
+        def record(**outcome):
+            # Older readers can ignore these preparation receipts. The writer
+            # must flush both barriers before dispatch and before notification.
+            store.append("input/code_assistant", {"turn_id": turn_id, "toolCallId": call_id, **outcome},
+                         ignorable=True)
+            store.flush()
+
         await self._send(session_id, turn_id, start_tool_call(call_id, name, kind="execute", raw_input=args))
         tool = state.agent.tools.get(name)
-        if not isinstance(tool, CodeAssistantTool):
-            result = ToolResult(success=False, error="外部代码助手不可用。请检查代码模式、完整权限和本机适配器。")
+        if saved:
+            success = saved.get("success", False)
+            detail = saved.get("content", "上次委托中断，发送或完成状态未知。为避免重复发送，本次未再次委托。")
+            raw_output = saved.get("rawOutput")
         else:
-            negotiator = _PermissionNegotiator(self._conn, session_id, state.grant_store)
-            try:
-                result = await tool.invoke(args, context=ToolInvocationContext(permission_negotiator=negotiator))
-            except Exception as exc:
-                # The optional adapter must not abort the user's main turn.
-                log.warn("code_assistant/failed", error_type=type(exc).__name__)
-                result = ToolResult(success=False, error="代码助手调用失败，请检查本机安装和登录状态。")
-        detail = "\n".join(filter(None, (result.content, result.error)))
+            if store is None or state.grant_store is None:
+                result = ToolResult(success=False, error="无法安全记录本次委托，未发送任务。")
+            elif not isinstance(tool, CodeAssistantTool):
+                result = ToolResult(success=False, error="外部代码助手不可用。请检查代码模式、完整权限和本机适配器。")
+            else:
+                await run_session_write(store, record)
+                negotiator = _PermissionNegotiator(self._conn, session_id, state.grant_store)
+                try:
+                    result = await tool.invoke(args, context=ToolInvocationContext(permission_negotiator=negotiator))
+                except Exception as exc:
+                    log.warn("code_assistant/failed", error_type=type(exc).__name__)
+                    result = ToolResult(success=False, error="代码助手调用失败，请检查本机安装和登录状态。")
+            success, raw_output = result.success, result.raw_output
+            detail = "\n".join(filter(None, (result.content, result.error)))
+            if store is not None:
+                await run_session_write(store, record, success=success, content=detail, rawOutput=raw_output)
         await self._send(session_id, turn_id, update_tool_call(
-            call_id, status="completed" if result.success else "failed",
-            content=[tool_content(text_block(detail))], raw_output=result.raw_output,
+            call_id, status="completed" if success else "failed",
+            content=[tool_content(text_block(detail))], raw_output=raw_output,
         ))
         return {"toolCallId": call_id, "name": name, "arguments": args,
-                "success": result.success, "content": detail}
+                "success": success, "content": detail}
 
     async def _run_image_attachment_tool(
         self, *, state: SessionState, session_id: str, turn_id: str,
@@ -4285,6 +4305,10 @@ class BoxACPAgent:
         requested_turn_id = requested_turn_id or new_turn_id()
         input_value = UserInput(tuple(params.prompt), context, requested_turn_id)
         input_fingerprint = input_value.fingerprint()
+        assistant = _meta_string(meta, "code_assistant")
+        if assistant:
+            payload = _json.dumps([input_fingerprint, {"codeAssistant": assistant}])
+            input_fingerprint = sha256(payload.encode()).hexdigest()
         if provenance is not None:
             input_fingerprint = sha256(
                 _json.dumps(
@@ -4317,8 +4341,8 @@ class BoxACPAgent:
             attachment_grants=preview or state.grant_store,
             allow_full_access=getattr(state.agent, "_input_allow_full_access", False),
         )
-        if provenance is not None:
-            prepared_input.update(provenance, fingerprint=input_fingerprint)
+        if provenance is not None or assistant:
+            prepared_input.update(provenance or {}, fingerprint=input_fingerprint)
         context = prepared_input["context"]
         if edit is not None:
             try:
@@ -5494,6 +5518,8 @@ class BoxACPAgent:
             prepared_input["code_assistant_tool"] = await self._run_code_assistant(
                 state, session_id, turn_id, assistant, request_text,
             )
+            if state.grant_store:
+                state.grant_store.code_assistant_blocked = True
         if state.device_delegations is not None:
             source_device = _meta_string(prompt_meta, "sourceDeviceId")
             interactive = (not runtime_input and input_kind not in _DEVICE_INPUT_KINDS
@@ -5617,7 +5643,6 @@ class BoxACPAgent:
                         initial_context_transition=initial_context_transition,
                         max_tool_calls=0 if cloud_handoff else None,
                         completion_checks_enabled=not cloud_handoff,
-                        code_assistant_requested="code_assistant_tool" in prepared_input,
                     )
                     while (
                         auto_enabled
@@ -5652,7 +5677,6 @@ class BoxACPAgent:
                             billing_session_id=billing_session_id,
                             plan_start_text=plan_detection_text,
                             clear_prompt_grants=False,
-                            code_assistant_requested="code_assistant_tool" in prepared_input,
                         )
                         after_signature = goal_autopilot_progress_signature(state.agent.goal)
                         if should_continue_goal_autopilot(state.agent, stop_reason):
@@ -7117,7 +7141,6 @@ class BoxACPAgent:
         initial_context_transition: InitialContextTransition | None = None,
         max_tool_calls: int | None = None,
         completion_checks_enabled: bool = True,
-        code_assistant_requested: bool = False,
     ) -> str:
         """Consume the shared execution core and translate events to ACP updates."""
         message_display = message_display or MessageDisplay()
@@ -7150,7 +7173,6 @@ class BoxACPAgent:
                 conn=self._conn,
                 session_id=session_id,
                 grant_store=state.grant_store,
-                code_assistant_requested=code_assistant_requested,
             )
 
         if state.expert_context:
@@ -8446,10 +8468,7 @@ class _PermissionNegotiator:
         conn: AgentSideConnection,
         session_id: str,
         grant_store: GrantStore,
-        *,
-        code_assistant_requested: bool = False,
     ) -> None:
-        self._code_assistant_blocked = code_assistant_requested
         self._conn = conn
         self._session_id = session_id
         self._store = grant_store
@@ -8465,10 +8484,11 @@ class _PermissionNegotiator:
                 if permission_request.get("requested_scope") == "code_assistant":
                     # A composer choice (including a refusal) consumes this turn.
                     # Do not let the model re-prompt after a rejected request either.
-                    if self._code_assistant_blocked:
+                    if self._store.code_assistant_blocked:
                         return False
+                    self._store.code_assistant_blocked = True
                     allowed = await self._negotiate_once(permission_request.copy())
-                    self._code_assistant_blocked = not allowed
+                    self._store.code_assistant_blocked = not allowed
                     return allowed
                 return await self._negotiate_once(permission_request.copy())
 

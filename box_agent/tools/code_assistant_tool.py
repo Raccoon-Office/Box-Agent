@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import os
+import unicodedata
 from pathlib import Path
 
 from .acp_assistant import AcpAdapter, run_assistant
@@ -84,7 +85,11 @@ class CodeAssistantTool(Tool):
     async def execute(self, assistant: str, task: str, *, _negotiator=None) -> ToolResult:
         if not task.strip() or task.lstrip().startswith("/") or len(task) > 32000 or assistant not in _PROVIDERS:
             return ToolResult(success=False, error="请选择可用助手并提供普通文本任务，不支持斜杠命令。")
-        if any((ord(c) < 32 and c not in "\n\t\r") or c in "\u009b\u202d\u202e" for c in task):
+        # Windows newlines are safe after normalization. Never show one string
+        # for approval and then send another, including a bare carriage return.
+        task = task.replace("\r\n", "\n")
+        if any(c not in "\n\t\u200c\u200d" and unicodedata.category(c) in {"Cc", "Cf", "Cs", "Zl", "Zp"}
+               for c in task):
             return ToolResult(success=False, error="任务含有无法安全显示的控制字符，未发送任务。")
         if _negotiator is None:
             return ToolResult(success=False, error="当前无法确认外部委托，未发送任务。")

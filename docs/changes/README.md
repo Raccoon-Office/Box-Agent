@@ -12,6 +12,9 @@ of every commit.
 `codeAssistantVersions` and a one-message `codeAssistant` selection.
 Older hosts can omit both. Explicit selections store `code_assistant_tool`
 with the original input so history can replay results without resending tasks.
+Bind the selected assistant to the turn ID. Flush an `input/code_assistant`
+receipt before a possible dispatch and its outcome before notifying the host.
+A retry with an unfinished receipt reports an unknown outcome without resending.
 Require a trusted host adapter or `tools.codex_acp_path`, full-access code
 mode and one-time approval. Codex uses its own credentials and quota.
 Only the parent applies requested edits under existing file policies.

@@ -31,6 +31,12 @@ class CLIPermissionNegotiator:
         path = permission_request.get("path", "")
         command = permission_request.get("command", "")
         is_safety_request = scope == "safety"
+        code_assistant = requested_scope == "code_assistant"
+        if code_assistant:
+            if not is_safety_request or self._store.code_assistant_blocked or not command or not path:
+                return False
+            # Block concurrent prompts and keep a denial until the next user input.
+            self._store.code_assistant_blocked = True
 
         # Dedup: filesystem requests look up directory grants; other
         # capabilities use the legacy (scope, requested_scope) table.
@@ -46,15 +52,15 @@ class CLIPermissionNegotiator:
 
         reason = permission_request.get("reason", "")
         temporary_supported = permission_request.get("temporary_supported", True) is not False
-        persistent_supported = permission_request.get("persistent_supported", True) is not False
+        persistent_supported = not code_assistant and permission_request.get("persistent_supported", True) is not False
 
         print()
         print("\033[1m\033[33m🔒 权限申请\033[0m")
         if path:
-            print(f"   路径: \033[36m{path}\033[0m")
+            print(f"   路径: \033[36m{repr(path) if code_assistant else path}\033[0m")
         if command:
-            label = "将要发送的任务" if requested_scope == "code_assistant" else "命令"
-            print(f"   {label}: \033[36m{command}\033[0m")
+            label = "将要发送的任务" if code_assistant else "命令"
+            print(f"   {label}: \033[36m{repr(command) if code_assistant else command}\033[0m")
         print(f"   原因: {reason}")
         print()
         choices: dict[str, str] = {}
@@ -77,6 +83,8 @@ class CLIPermissionNegotiator:
         selected = choices.get(choice, "reject")
 
         if selected in ("prompt", "session"):
+            if code_assistant:
+                self._store.code_assistant_blocked = False
             grant_lifetime = selected
             label = "仅本次" if selected == "prompt" else "本次会话"
             if scope == "filesystem" and path:

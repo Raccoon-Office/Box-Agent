@@ -67,14 +67,17 @@ SDK 0.12.1 与配套 Lab 的接口、生命周期约束和回归矩阵见
 3. 在输入框选择「代码助手」中的 Codex，点击「仅本次使用」。发送后，核对确认卡里的项目和任务。每次单独确认，拒绝或超时均不启动助手。此选择只对本条消息生效。
 4. Codex 使用本机账号、配置和额度。它可以读取本机文件，任务和相关代码可能发送到外部服务。只读模式仍可运行读取命令，使用前请检查 Codex 自身配置的工具和服务。不要在任务中包含密钥。
 
-单独运行 Box-Agent 时，可显式指定可信的适配器可执行文件。以下命令适用于 macOS 和 Linux。确保启动进程能找到 Node.js 和 Codex，重启后在已开启完整权限的代码会话里明确要求使用 Codex。
+单独运行 Box-Agent 时，可显式指定可信的适配器可执行文件。以下命令适用于 macOS 和 Linux。先切换到信任的项目目录，确保当前环境能找到 Node.js 和 Codex。最后一行把当前项目登记为代码工作区，以完整权限启动交互式会话。请在会话里明确要求使用 Codex。非交互式 `--task` 无法完成逐次确认。
 
 ```sh
 npm install -g @agentclientprotocol/codex-acp@2.18.0
 codex login status
 box-agent config --set tools.codex_acp_path "$(command -v codex-acp)"
 box-agent config --get tools.codex_acp_path
+box-agent --workspace "$PWD" --workspace-type code --permission-mode full_access
 ```
+
+显式配置的 `tools.codex_acp_path` 优先，值必须是可执行文件的绝对路径。未配置时，桌面宿主通过 `BOX_AGENT_CODEX_ACP_JS` 传入内置适配器脚本，通过 `BOX_AGENT_NODE` 传入运行它的 Node.js 路径。仅在宿主未提供 Node.js 路径时才查找本机安装。这些启动信息都不接受模型参数。
 
 **宿主与执行流程**
 
@@ -83,6 +86,7 @@ box-agent config --get tools.codex_acp_path
 - 助手名仅匹配本地登记的适配器。工作目录固定为当前项目，每次建立独立的临时 ACP 会话，确认只读模式后才发出任务。不会自动转发聊天历史、剪贴板、Box-Agent 的模型密钥或 MCP 列表。助手额外申请的权限一律拒绝。
 - `session/update` 通过普通工具事件显示执行情况。等待回复上限 15 分钟，收集最后一条文本回复，最多 10 万字符。完成事件的 `rawOutput` 包含 `stopReason`、`permissionDenied` 和 `truncated`。主模型把回复作为外部参考资料，按用户要求通过原有文件工具核对和修改，再执行测试。助手的建议不能代替用户授权或实际测试。
 - 失败返回原因和已有文本。取消只停止本次执行。重新打开会话仅重放已保存的结果。独立部署可用 `box-agent config --set tools.codex_acp_path null` 清除手动配置并重启。宿主提供内置适配器时，还需停用宿主入口和 `BOX_AGENT_CODEX_ACP_JS` 才会撤下工具。
+- 通知中断时，宿主应保留原 `turnId`、助手选择和输入。已有助手回复会被复用，状态未知时明确提示且不重发。已提交的消息沿用 `TURN_ALREADY_ACCEPTED`，可通过 `session/load` 查看。若要重新委托，请发送一条新消息并再次确认。命令行会将换行等字符转义显示，拒绝可覆盖或重排文字的控制字符。
 
 ### 宿主产品身份
 
