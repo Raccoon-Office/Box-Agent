@@ -4120,8 +4120,14 @@ class BoxACPAgent:
             raise RequestError(-32602, str(exc), {"code": "INVALID_SELF_EVOLVE"}) from exc
         params = PromptRequest(session_id=session_id, prompt=prompt, field_meta=meta or None)
         context = normalize_input_context(meta)
-        if session_id in self._waking_prompts:
-            raise _session_busy_error(session_id, rebinding=True)
+        waking = self._waking_prompts.get(session_id)
+        if waking is not None:
+            busy = _session_busy_error(session_id, rebinding=True)
+            if waking[1].is_set():
+                # The cancelled prompt left its initializer running. This new
+                # request never acquired the session or started any writes.
+                busy.data["promptAccepted"] = False
+            raise busy
         current = self._sessions.get(session_id)
         next_turn = _meta_string(meta, "turn_id", "turnId")
         broker = current.device_delegations if current is not None else None

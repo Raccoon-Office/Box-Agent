@@ -46,8 +46,9 @@ async def test_cancel_during_runtime_recovery_returns_without_waiting_or_sending
             host._start_cancelled_retirement(a.session_id, old)
         running = asyncio.create_task(prompt(host, a, "must never reach the model", "new-turn"))
         assert await asyncio.to_thread(closing.wait, 2)
-        with pytest.raises(RequestError):
+        with pytest.raises(RequestError) as active:
             await prompt(host, a, "duplicate", "duplicate-turn")
+        assert "promptAccepted" not in active.value.data
         await host.cancel(a.session_id, cancelReason="user", turnId="old-turn")
         await asyncio.sleep(0)
         assert not running.done(), "A late stop for the old turn must not stop the new prompt"
@@ -61,8 +62,12 @@ async def test_cancel_during_runtime_recovery_returns_without_waiting_or_sending
         assert not close_release.is_set()
         # The adapter owns the ongoing restore; a duplicate cannot start a
         # second initializer or become a replacement for the stopped request.
-        with pytest.raises(RequestError):
+        with pytest.raises(RequestError) as rejected:
             await prompt(host, a, "duplicate", "duplicate-turn")
+        assert rejected.value.code == -32010
+        assert rejected.value.data == {
+            "code": "SESSION_BUSY", "sessionId": a.session_id, "promptAccepted": False,
+        }
         assert (await prompt(host, b, "peer while A restores", "peer-turn")).stop_reason == "end_turn"
 
         close_release.set()
