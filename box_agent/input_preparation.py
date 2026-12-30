@@ -8,8 +8,6 @@ from hashlib import sha256
 from pathlib import Path
 from typing import Any
 from uuid import uuid4
-from urllib.parse import urlsplit
-from urllib.request import url2pathname
 
 from .api.input import UserInput
 from .input_images import MAX_INPUT_IMAGES
@@ -31,8 +29,10 @@ def prepare_user_input(
         record["fingerprint"] = value.fingerprint()
         record["policy"]["local_reply"] = local_reply
         return record, images
+    resolved_paths: dict[str, str] = {}
     files = normalize_file_inputs(list(value.blocks), workspace_dir, permission_engine,
-                                 allow_full_access=allow_full_access, attachment_grants=attachment_grants)
+                                 allow_full_access=allow_full_access, attachment_grants=attachment_grants,
+                                 resolved_paths=resolved_paths)
     if sum(block["type"] == "image" for block in value.blocks) + sum(
         item.get("mimeType", "").startswith("image/") for item in files
     ) > MAX_INPUT_IMAGES:
@@ -59,9 +59,7 @@ def prepare_user_input(
         context["files"] = files
     image_files = [item for item in files if item.get("mimeType", "").startswith("image/")]
     positions = {item["path"]: len(images) + index for index, item in enumerate(image_files)}
-    resource_images = {block["uri"]: positions[str(Path(url2pathname(urlsplit(block["uri"]).path)).resolve())]
-                       for block in blocks if block["type"] == "resource_link"
-                       and str(Path(url2pathname(urlsplit(block["uri"]).path)).resolve()) in positions}
+    resource_images = {uri: positions[path] for uri, path in resolved_paths.items() if path in positions}
     return {"schemaVersion": 1, "id": value.input_id or uuid4().hex,
             "fingerprint": value.fingerprint(), "blocks": blocks, "context": context,
             "workspace": str(Path(workspace_dir).resolve()), "policy": {},

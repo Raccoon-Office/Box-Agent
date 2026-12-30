@@ -15,6 +15,7 @@ from .tools.safety import validate_path_in_workspace
 def normalize_file_inputs(
     prompt: list[Any], workspace_dir: str | Path, permission_engine=None,
     *, allow_full_access: bool = False, attachment_grants=None,
+    resolved_paths: dict[str, str] | None = None,
 ) -> list[dict[str, Any]]:
     """Validate all links before accepting input; tools recheck access when reading.
 
@@ -38,17 +39,32 @@ def normalize_file_inputs(
             raise ValueError("INVALID_INPUT_RESOURCE:invalid_uri_or_name")
         try:
             parts = urlsplit(uri)
-            if (parts.scheme != "file" or parts.netloc not in {"", "localhost"}
-                    or parts.query or parts.fragment):
+            if parts.scheme != "file" or parts.query or parts.fragment:
                 raise ValueError("unsupported_uri")
             decoded = unquote(parts.path, encoding="utf-8", errors="strict")
-            if "\x00" in decoded or "\\" in decoded:
+            if "\x00" in decoded or "\\" in decoded or (os.name == "nt" and decoded.startswith("//")):
                 raise ValueError("invalid_path")
-            if os.name == "nt" and re.match(r"^/[a-zA-Z]:/", decoded):
+            unc = parts.netloc not in {"", "localhost"}
+            if unc:
+                host = unquote(parts.netloc, encoding="utf-8", errors="strict")
+                if (os.name != "nt" or host in {".", ".."} or re.search(r"[:@/\\?#\x00]", host)
+                        or not re.match(r"^/(?!\.{1,2}/)[^/]+/.+", decoded)):
+                    raise ValueError("unsupported_uri")
+                if host.lower().startswith("xn--"):
+                    host = host.encode("ascii").decode("idna")
+                decoded = f"//{host}{decoded}"
+            elif os.name == "nt" and re.match(r"^/[a-zA-Z]:/", decoded):
                 decoded = decoded[1:]
             path = Path(decoded)
-            if not path.is_absolute() or ".." in path.parts:
+            if not path.is_absolute() or ".." in path.parts or (unc and not path.name):
                 raise ValueError("invalid_path")
+            if unc:
+                # Do not contact an arbitrary host just to decide whether it is allowed.
+                registered = attachment_grants.match_unc_attachment(path) if attachment_grants else None
+                if registered is not None:
+                    path = registered
+                elif not allow_full_access and not path.is_relative_to(workspace_dir):
+                    raise ValueError("permission_denied")
             if (permission_engine is None and not allow_full_access
                     and validate_path_in_workspace(path, Path(workspace_dir))):
                 raise ValueError("outside_session_workspace")
@@ -96,6 +112,8 @@ def normalize_file_inputs(
                 )
         except (OSError, ValueError, RuntimeError) as exc:
             raise ValueError(f"INVALID_INPUT_RESOURCE:{exc}") from exc
+        if resolved_paths is not None:
+            resolved_paths[uri] = str(path)
         if str(path) in seen:
             continue
         seen.add(str(path))

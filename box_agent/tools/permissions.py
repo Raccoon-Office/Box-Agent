@@ -813,6 +813,18 @@ class GrantStore:
         self._attachment_files = frozenset(checked)
         self.attachment_versions.replace(checked)
 
+    def match_unc_attachment(self, target: Path) -> Path | None:
+        """Recover the registered spelling before any network I/O. URLs fold only the host."""
+        if str(target) in self._attachment_files:
+            return target
+        host, _, rest = str(target)[2:].partition("\\")
+        for registered in self._attachment_files:
+            if registered.startswith("\\\\"):
+                server, _, suffix = registered[2:].partition("\\")
+                if server.lower() == host.lower() and suffix == rest:
+                    return Path(registered)
+        return None
+
     def has_attachment_file_grant(self, target: Path) -> bool:
         # PermissionEngine resolves user spelling before this check; compare the
         # resulting canonical spelling without WindowsPath's case folding.

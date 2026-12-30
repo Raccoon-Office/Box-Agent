@@ -42,6 +42,8 @@ def test_all_files_keep_names_and_encoded_paths_without_duplicate_entries(tmp_pa
 
 @pytest.mark.parametrize("uri", [
     "https://example.com/file.csv", "file://remote-host/file.csv", "file:relative.csv",
+    "file://user:pass@server/share/file.csv", "file://server:123/share/file.csv",
+    "file://./share/file.csv", "file://server/../file.csv", "file://server/share/../file.csv",
     "file:///tmp/../file.csv", "file:///tmp/%2e%2e/file.csv", "file:///tmp/%FF.csv",
     "file:///tmp/%ZZ.csv", "file:///tmp/%00.csv", "file:///tmp/a.csv?query=1",
     "file:///tmp/a.csv#fragment", "file:///tmp/a%5cb.csv", "file:///tmp/a\nb.csv",
@@ -49,6 +51,56 @@ def test_all_files_keep_names_and_encoded_paths_without_duplicate_entries(tmp_pa
 def test_invalid_or_remote_uris_are_explicitly_rejected(tmp_path, uri):
     with pytest.raises(ValueError, match="INVALID_INPUT_RESOURCE"):
         normalize_file_inputs([link(tmp_path / "x", uri=uri)], tmp_path)
+
+
+@pytest.mark.skipif(os.name == "nt", reason="Non-Windows hosts reject UNC authorities")
+def test_unc_host_is_not_a_local_path_even_with_full_access(tmp_path):
+    with pytest.raises(ValueError, match="unsupported_uri"):
+        normalize_file_inputs([link(tmp_path / "x", uri="file://nas/share/a.docx")],
+                              tmp_path, allow_full_access=True)
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows UNC paths")
+@pytest.mark.parametrize("full_access", [False, True])
+def test_unc_original_round_trip_and_session_scope(tmp_path, monkeypatch, full_access):
+    from box_agent.api.input import UserInput
+    from box_agent.input_preparation import prepare_user_input
+
+    source = Path(r"\\NAS\法务部\合同 % #.docx")
+    uri = source.as_uri().replace("NAS", "nas")
+    sample = tmp_path / "sample.docx"
+    sample.write_bytes(b"original")
+    grants = GrantStore()
+    engine = None if full_access else PermissionEngine(CapabilityPolicy(), tmp_path, grant_store=grants)
+    if not full_access:
+        grants.replace_attachment_files([str(source)])
+    options = dict(attachment_grants=grants, allow_full_access=full_access)
+    # Exercise the native path and grant logic, substituting only SMB filesystem I/O.
+    resolve, stat, op = Path.resolve, Path.stat, Path.open
+    def local(path):
+        if path.drive.startswith("\\\\"):
+            assert path == source
+            return sample
+        return path
+    monkeypatch.setattr(Path, "resolve", lambda path, **kw: path if local(path) == sample else resolve(path, **kw))
+    monkeypatch.setattr(Path, "stat", lambda path, **kw: stat(local(path), **kw))
+    monkeypatch.setattr(Path, "open", lambda path, *a, **kw: op(local(path), *a, **kw))
+    block = link(source, uri=uri, mimeType="application/vnd.openxmlformats-officedocument.wordprocessingml.document")
+    record, _ = prepare_user_input(UserInput((block,)), tmp_path, engine, **options)
+    files = record["context"]["files"]
+    assert files[0]["path"] == (str(source).replace("NAS", "nas") if full_access else str(source))
+    assert verify_input_versions(files, tmp_path, engine, **options) == []
+    assert record["resourceImages"] == {}
+    image, _ = prepare_user_input(UserInput(({**block, "mimeType": "image/png"},)), tmp_path, engine, **options)
+    assert image["resourceImages"] == {uri: 0}
+    with pytest.raises(ValueError, match="invalid_path"):
+        normalize_file_inputs([link(source, uri="file:////nas/share/a.docx")], tmp_path, engine, **options)
+    if not full_access:
+        with pytest.raises(ValueError, match="permission_denied"):
+            normalize_file_inputs([link(source.with_name("other.docx"))], tmp_path, engine, **options)
+        grants.replace_attachment_files([])
+        with pytest.raises(ValueError, match="permission_denied"):
+            normalize_file_inputs([block], tmp_path, engine, **options)
 
 
 def test_other_session_symlink_hardlink_and_directory_are_rejected(tmp_path):
