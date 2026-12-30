@@ -340,7 +340,7 @@ uv run python -m box_agent.trace_viewer.server --port 8766
 
 主聊天请求收到小浣熊网关返回的 HTTP 429 时，`200103`、`200108`、`200109`、`200110` 四个业务码使用服务端提供的展示文案。ACP 轮次结果的 `_meta.error` 携带同一文案。收到 `200109` 时，当前轮次立即结束，`_meta.errorDetails.retryable` 为 `false`。
 
-Box Agent 支持 [Agent Communication Protocol](https://github.com/nichochar/agent-client-protocol)，可嵌入编辑器和应用。
+Box Agent 支持 [Agent Client Protocol](https://agentclientprotocol.com/)，可嵌入编辑器和应用。
 
 **Zed Editor** — 在 `settings.json` 中添加：
 
@@ -356,17 +356,11 @@ Box Agent 支持 [Agent Communication Protocol](https://github.com/nichochar/age
 
 **Alma（macOS）**
 
-如果 Alma 把进度或用量通知显示成没有返回结果的工具，可用 [Alma 启动脚本](examples/alma_acp.py)。
-脚本只过滤五类小浣熊专用的显示通知，保留正文、工具结果、错误和权限请求。其他客户端仍可直接启动 `box-agent-acp`。
+使用支持[展示事件协商](docs/integration/acp-sdk-0.12.md#展示事件协商)的 Box-Agent 版本即可直连。普通 ACP 客户端能收到正文和真实工具结果，不会把模型输出、用量等额外通知显示成工具卡片。
 
-1. 将商汤小浣熊安装在 `/Applications` 并登录。确认 `/usr/bin/python3` 可用，在仓库根目录运行以下命令，复制输出的两个绝对路径。
-
-   ```sh
-   printf '%s\n' "$PWD/examples/alma_acp.py" "$HOME/Library/Application Support/office-raccoon/agent"
-   ```
-
-2. 在 Alma 的服务提供商设置中添加自定义 ACP，命名为 `Box-Agent (ACP)`。命令填第一个路径，参数留空。把该服务的环境变量 `BOX_AGENT_HOME` 设为第二个路径。这样启动的 Agent 会共用小浣熊的登录状态、模型配置和本地会话存储，无需向 Alma 复制密钥。
-3. 重新获取模型并启用 `default`。新建对话选中这个服务，让它执行一次 `pwd`，检查是否显示了真实的工具结果和回复。
+1. 在本仓库根目录运行 `uv sync --frozen --extra runtime`，再用 `printf '%s\n' "$PWD/.venv/bin/box-agent-acp"` 查看命令路径。使用此路径时需保留仓库和虚拟环境。也可以填写已安装且支持该能力的程序绝对路径。
+2. 在 Alma 添加自定义 ACP 服务提供商，命令填上述路径，参数留空。若已登录商汤小浣熊，可将该服务的 `BOX_AGENT_HOME` 设为 `printf '%s\n' "$HOME/Library/Application Support/office-raccoon/agent"` 输出的绝对路径。这样会共用小浣熊的登录状态、模型配置和本地会话存储。留空则使用 Box-Agent 自己的配置。
+3. 重新获取模型并启用 `default`。新建对话选中该服务，先让它直接回复一句话，再让它执行一次 `pwd`。应当只有第二轮显示工具结果。
 
 **独立运行时** — 用于 Electron 应用和其他宿主：
 

@@ -1,5 +1,5 @@
 
-from tests.acp_helpers import acp_params
+from tests.acp_helpers import acp_params, initialize_display_host
 from acp.schema import SessionNotification
 from types import SimpleNamespace
 
@@ -418,6 +418,7 @@ async def test_acp_prompt_emits_expert_team_progress_without_internal_rules(tmp_
     conn = DummyConn()
     agent = BoxACPAgent(conn, config, DoneLLM(), [], "base system")
 
+    await initialize_display_host(agent)
     session = await agent.new_session(
         **acp_params(SimpleNamespace(
             cwd=str(tmp_path),

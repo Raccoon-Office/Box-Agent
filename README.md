@@ -505,7 +505,7 @@ shared runtime or cancel other sessions. Tool execution retains its existing
 cooperative cancellation behavior; cancelling a turn does not roll back tool
 side effects that have already occurred.
 
-Box Agent supports the [Agent Communication Protocol](https://github.com/nichochar/agent-client-protocol) for embedding in editors and apps.
+Box Agent supports the [Agent Client Protocol](https://agentclientprotocol.com/) for embedding in editors and apps.
 
 Hosts can explicitly inspect one standard package with `box-agent-acp --inspect-standard-plugin <selected-directory>` in source or frozen runtimes. This prints a JSON resource plan; it does not install, authorize, or start anything. See the [host contract and portable echo fixture](examples/standard-plugins/standard-echo/README.md).
 
@@ -523,24 +523,11 @@ Hosts can explicitly inspect one standard package with `box-agent-acp --inspect-
 
 **Alma on macOS**
 
-If Alma reports missing tool results for progress or usage notifications, use
-the [Alma launcher](examples/alma_acp.py). It filters five Box-Agent display
-notifications and preserves messages, tool results, errors and permission
-requests. Other clients can keep launching `box-agent-acp` directly.
+Start a build that supports [display update negotiation](docs/integration/host-progress-events.md#display-update-negotiation) directly. Standard ACP hosts receive chat text and real tool results without extra tool cards for model output or usage.
 
-1. Install `商汤小浣熊.app` in `/Applications`, sign in and check that
-   `/usr/bin/python3` works. Run this command from the repository root to print both absolute paths.
-
-   ```sh
-   printf '%s\n' "$PWD/examples/alma_acp.py" "$HOME/Library/Application Support/office-raccoon/agent"
-   ```
-
-2. In Alma's provider settings, add a custom ACP provider named `Box-Agent (ACP)`.
-   Use the first path as the command and leave arguments empty. Set the provider's
-   `BOX_AGENT_HOME` environment variable to the second path. This shares the desktop
-   app's sign-in, model settings and local session storage without copying keys into Alma.
-3. Refresh models and enable `default`. Select this provider in a new chat and
-   ask it to run `pwd` once. Check for the tool result and the reply.
+1. From this checkout, run `uv sync --frozen --extra runtime` and print the command path with `printf '%s\n' "$PWD/.venv/bin/box-agent-acp"`. Keep this checkout available, or use the absolute path of an installed build with the same capability.
+2. Add a custom ACP provider in Alma. Set the command to that path and leave arguments empty. If you already signed in to 商汤小浣熊, you can set the provider's `BOX_AGENT_HOME` to the absolute path printed by `printf '%s\n' "$HOME/Library/Application Support/office-raccoon/agent"`. This shares the desktop sign-in, model configuration and local session storage. Leave it unset to use Box-Agent's own profile.
+3. Refresh models and enable `default`. Start a new chat with this provider. Ask a plain question, then ask it to run `pwd` once. Only the second turn should show a tool result.
 
 **Standalone Runtime** — for Electron apps and other hosts:
 

@@ -2,6 +2,7 @@ import asyncio
 import json
 import re
 import socket
+from contextlib import asynccontextmanager
 from pathlib import Path
 from unittest.mock import AsyncMock
 from uuid import UUID
@@ -37,8 +38,8 @@ def test_expert_handoff_examples_use_canonical_metadata_and_returned_session_id(
     assert all(request["params"]["sessionId"] == created["sessionId"] for request in followups)
 
 
-@pytest.mark.asyncio
-async def test_expert_wire_contract_rejects_old_team_field_without_disrupting_peer_session(tmp_path):
+@asynccontextmanager
+async def _wire_host(tmp_path):
     from acp.connection import Connection
     from box_agent.acp.stdio_compat import StdioTransport
 
@@ -60,6 +61,146 @@ async def test_expert_wire_contract_rejects_old_team_field_without_disrupting_pe
         return await asyncio.wait_for(client.send_request(method, params), 10)
 
     try:
+        yield host, call, updates
+    finally:
+        await host.aclose()
+        await client.close()
+        await server.close()
+        client_writer.close()
+        agent_writer.close()
+        await asyncio.gather(client_writer.wait_closed(), agent_writer.wait_closed())
+
+
+_DESKTOP = {
+    "clientInfo": {"name": "@raccoon/office-desktop", "version": "1.3.8"},
+    "clientCapabilities": {"fs": {"readTextFile": False, "writeTextFile": False}, "terminal": False},
+    "_meta": {
+        "hostClientInfo": {"name": "@raccoon/office-desktop", "platform": "desktop-macos-arm64",
+                           "version": "v1.3.8", "channel": "official"},
+        "deviceDelegationReceiver": {"version": 1},
+    },
+}
+_CLOUD = {
+    "clientInfo": {"name": "raccoon-work-desktop", "version": "1.3.8"},
+    "clientCapabilities": {},
+    "_meta": {"deviceApprovalRelay": True},
+}
+
+
+def _display_capability(value):
+    return {"clientCapabilities": {"_meta": {"boxAgentDisplayUpdates": value}}}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("params, enabled", [
+    ({}, False),
+    ({"clientCapabilities": {}}, False),
+    ({"clientInfo": _DESKTOP["clientInfo"], "clientCapabilities": {"terminal": True}}, False),
+    ({"_meta": {"deviceApprovalRelay": True, "hostClientInfo": {"platform": "web"}}}, False),
+    ({"_meta": {"hostClientInfo": {"platform": "desktop-macos-arm64"}}}, False),
+    (_DESKTOP, True),
+    ({"clientInfo": {"name": "custom-enterprise", "version": "1.3.8"},
+      "_meta": {"hostClientInfo": {"name": "custom-enterprise", "platform": "desktop-windows-x64",
+                                   "channel": "official"}}}, True),
+    (_CLOUD, True),
+    (_display_capability({"version": 1}), True),
+    (_DESKTOP | _display_capability(False), False),
+    (_DESKTOP | _display_capability({"version": 1, "enabled": False}), False),
+    (_CLOUD | _display_capability({"version": 2}), False),
+    (_DESKTOP | _display_capability({"version": True}), False),
+    (_display_capability({"version": 1.0}), False),
+    (_display_capability({"version": "1"}), False),
+    (_display_capability(None), False),
+])
+async def test_display_updates_are_negotiated_during_initialize(tmp_path, params, enabled):
+    async with _wire_host(tmp_path) as (host, call, updates):
+        response = await call("initialize", {"protocolVersion": 1, **params})
+        assert response["agentCapabilities"]["_meta"]["boxAgentDisplayUpdates"] == {
+            "version": 1, "enabled": enabled,
+        }
+        session = await call("session/new", {
+            "cwd": str(tmp_path), "mcpServers": [],
+            "_meta": {"followUpSuggestions": not enabled},
+        })
+        # A session flag cannot enable unnegotiated background model requests.
+        assert not host._sessions[session["sessionId"]].follow_up_suggestions_enabled
+        result = await call("session/prompt", {
+            "sessionId": session["sessionId"], "prompt": [{"type": "text", "text": "hello"}],
+        })
+        assert result["stopReason"] == "end_turn"
+        messages = [item["update"] for item in updates]
+        assert "".join(u["content"]["text"] for u in messages
+                       if u["sessionUpdate"] == "agent_message_chunk") == "generated-answer"
+        notices = [u for u in messages if u["sessionUpdate"] == "tool_call_update"]
+        if enabled:
+            assert {"llm_output", "turn_usage"} <= {u["rawOutput"]["type"] for u in notices}
+        else:
+            assert notices == []
+
+
+@pytest.mark.asyncio
+async def test_display_negotiation_is_connection_local_for_embedded_callers(tmp_path):
+    first = adapter(tmp_path, CaptureLLM())
+    second = adapter(tmp_path, CaptureLLM())
+    try:
+        opted_in = await first.initialize(1, client_capabilities=_display_capability({"version": 1})["clientCapabilities"])
+        standard = await second.initialize(1, client_capabilities={})
+        assert opted_in.agent_capabilities.field_meta["boxAgentDisplayUpdates"]["enabled"] is True
+        assert standard.agent_capabilities.field_meta["boxAgentDisplayUpdates"]["enabled"] is False
+        assert first._display_updates_enabled and not second._display_updates_enabled
+    finally:
+        await asyncio.gather(first.aclose(), second.aclose())
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("enabled", [False, True])
+async def test_display_capability_never_filters_real_tool_results(tmp_path, monkeypatch, enabled):
+    from box_agent.agent import Agent
+    from box_agent.events import (
+        ContentEvent, DoneEvent, LLMActivityEvent, ProgressEvent, StopReason, SubAgentEvent,
+        SummarizationEvent, ToolCallResult, ToolCallStart, WebSearchEvent,
+    )
+
+    async def run(self, **kwargs):
+        yield LLMActivityEvent(step=1, payload={"phase": "provider_stream"})
+        yield ProgressEvent(step=1, content="working")
+        yield SummarizationEvent(estimated_tokens=100, api_tokens=100, token_limit=90)
+        # IDs and third-party results may look exactly like display payloads.
+        yield ToolCallStart("agent-progress-1", "echo", {"text": "ping"})
+        yield SubAgentEvent("agent-progress-1", "nested", ProgressEvent(step=1, content="child"))
+        yield WebSearchEvent("agent-progress-1", {"results": []})
+        yield ToolCallResult("agent-progress-1", "echo", True, "pong", raw_output={"type": "turn_usage"})
+        yield ToolCallStart("error", "echo", {})
+        yield ToolCallResult("error", "echo", False, "", error="tool failed")
+        yield ContentEvent(content="done")
+        yield DoneEvent(stop_reason=StopReason.END_TURN, final_content="done")
+
+    monkeypatch.setattr(Agent, "run_events", run)
+    async with _wire_host(tmp_path) as (_, call, updates):
+        await call("initialize", {"protocolVersion": 1, **(_DESKTOP if enabled else {})})
+        session = await call("session/new", {"cwd": str(tmp_path), "mcpServers": []})
+        reply = await call("session/prompt", {
+            "sessionId": session["sessionId"], "prompt": [{"type": "text", "text": "start"}],
+        })
+        assert reply["stopReason"] == "end_turn"
+        messages = [item["update"] for item in updates]
+        assert [u["toolCallId"] for u in messages if u["sessionUpdate"] == "tool_call"] == ["agent-progress-1", "error"]
+        results = [u for u in messages if u["sessionUpdate"] == "tool_call_update"]
+        if enabled:
+            types = {u["rawOutput"]["type"] for u in results if not u.get("content")}
+            assert {"agent_activity_v1", "agent_progress", "context_compaction",
+                    "sub_agent_progress", "web_search", "turn_usage"} <= types
+            results = [u for u in results if u.get("content")]
+        assert [(u["toolCallId"], u["status"]) for u in results] == [
+            ("agent-progress-1", "completed"), ("error", "failed"),
+        ]
+        assert results[0]["rawOutput"]["type"] == "turn_usage"
+        assert "tool failed" in results[1]["content"][0]["content"]["text"]
+
+
+@pytest.mark.asyncio
+async def test_expert_wire_contract_rejects_old_team_field_without_disrupting_peer_session(tmp_path):
+    async with _wire_host(tmp_path) as (host, call, updates):
         initialized = await call("initialize", {"protocolVersion": 1, "clientCapabilities": {}})
         assert initialized["_meta"]["expertPackageDownload"] == 1
         assert "expert_package_download" not in initialized["_meta"]
@@ -95,13 +236,6 @@ async def test_expert_wire_contract_rejects_old_team_field_without_disrupting_pe
             "_meta": {"expertTeam": team},
         })
         assert resumed["_meta"]["expertContext"]["expertTeam"]["id"] == team["id"]
-    finally:
-        await host.aclose()
-        await client.close()
-        await server.close()
-        client_writer.close()
-        agent_writer.close()
-        await asyncio.gather(client_writer.wait_closed(), agent_writer.wait_closed())
 
 
 @pytest.mark.asyncio

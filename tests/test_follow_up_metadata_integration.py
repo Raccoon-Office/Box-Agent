@@ -13,7 +13,7 @@ from box_agent.acp import (
 )
 from box_agent.config import AgentConfig, Config, LLMConfig, ToolsConfig
 from box_agent.schema import LLMResponse, StreamEvent
-from tests.acp_helpers import acp_params
+from tests.acp_helpers import acp_params, initialize_display_host
 
 
 _SUGGESTIONS = ["比较代码里的 ``` 与 </follow_up_suggestions> 字符", "生成风险清单"]
@@ -85,6 +85,7 @@ async def test_metadata_is_structured_without_polluting_reply_or_session_log(
     )
     expected = before.replace("\r", "").replace("\n", "") + "补充说明。"
     try:
+        await initialize_display_host(agent)
         session = await agent.new_session(**acp_params(SimpleNamespace(
             cwd=str(tmp_path),
             field_meta={"follow_up_suggestions": True, "session_id": "follow-up-history"},
@@ -136,6 +137,7 @@ async def test_inline_code_example_stays_in_acp_reply_and_session_log(tmp_path, 
     conn = _RecordingConnection()
     agent = _new_agent(conn, _ReplyModel(reply, character_chunks=character_chunks), tmp_path)
     try:
+        await initialize_display_host(agent)
         session = await agent.new_session(**acp_params(SimpleNamespace(
             cwd=str(tmp_path), field_meta={"follow_up_suggestions": True},
         )))
@@ -200,6 +202,7 @@ async def test_cancel_during_metadata_does_not_leak_or_reuse_suggestions(tmp_pat
     agent = _new_agent(conn, StallingModel(""), tmp_path)
     pending = None
     try:
+        await initialize_display_host(agent)
         session = await agent.new_session(**acp_params(SimpleNamespace(
             cwd=str(tmp_path), field_meta={"follow_up_suggestions": True},
         )))

@@ -70,7 +70,10 @@ async def test_desktop_progress_timeout_preserves_the_turn_and_peer_session(faul
                     responses[frame["id"]] = frame
 
         try:
-            await probe.initialize()
+            await probe.request("initialize", {
+                "protocolVersion": 1,
+                "clientCapabilities": {"_meta": {"boxAgentDisplayUpdates": {"version": 1}}},
+            })
             first = await probe.session_new(cwd=str(root / "profile/workspaces/first"))
             peer = await probe.session_new(cwd=str(root / "profile/workspaces/peer"))
             await send_prompt(900, first, "progress_wait" if fault == "notification" else "progress_pipe")

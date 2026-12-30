@@ -28,6 +28,27 @@ SDK 包版本与 ACP 线协议版本是两回事：`initialize.protocolVersion` 
   当界面与 Agent 不在同一机器时，本地 `file://` 不会自动成为云电脑可读文件；
   下一阶段须先准备 Agent 可读资源，再发送引用。
 
+## 展示事件协商
+
+每个 ACP 连接在 `initialize` 时协商一次。普通客户端可直接启动 `box-agent-acp`。正文、思考、真实工具的开始与成功或失败结果、权限请求、取消和历史回放沿用原协议。额外的展示通知也借用 `tool_call_update`，但可能没有对应的工具开始事件，或在真实工具完成后追加。只向支持该约定的客户端发送这些通知。
+
+需要展示通知的客户端按 [ACP 自定义能力约定](https://agentclientprotocol.com/protocol/v1/extensibility) 发送以下参数。
+
+```json
+{"protocolVersion":1,"clientCapabilities":{"_meta":{"boxAgentDisplayUpdates":{"version":1}}}}
+```
+
+在响应的 `agentCapabilities` 中读取结果。这里的 `version` 是展示扩展版本，`enabled` 表示本连接是否启用。
+
+```json
+{"_meta":{"boxAgentDisplayUpdates":{"version":1,"enabled":true}}}
+```
+
+- 仅接受整数版本 1。显式传 `false`、`{"version":1,"enabled":false}`、未知版本或错误类型都会关闭扩展，连接仍可正常对话。
+- 未声明时默认关闭。兼容现有小浣熊桌面端的两种握手。直连时 `_meta.hostClientInfo` 中的 `platform` 以 `desktop-` 开头且 `channel` 为 `official`。云端会话使用 `clientInfo.name = raccoon-work-desktop` 并携带 `_meta.deviceApprovalRelay = true`。显式声明优先。识别结果只决定展示通知，不授予工具权限。
+- 扩展涵盖模型活动、进度、完整输出、用量、上下文压缩、建议追问、专家团和子代理进度、产物与搜索的附加通知。真实工具结果按原样发送，即使其 `rawOutput.type` 与展示事件同名。建议追问还需开启会话选项 `_meta.followUpSuggestions`。未协商时不会为建议追问额外请求模型。
+- 需要读取 `turn_usage` 等结构化通知的宿主应显式声明。客户端连接旧版 Agent 时若响应缺少该能力，仍按旧版实际发送的事件处理。切换程序后重建 ACP 连接即可，无需迁移会话。详见[事件格式](host-progress-events.md#display-update-negotiation)。
+
 ## Skill 自进化开关
 
 支持此扩展的 Box-Agent 在 `initialize` 响应的 `_meta.selfEvolve` 中返回协议版本与当前配置的默认值。宿主可据此初始化两个独立开关。旧运行时或插件配置无效时可能缺少该字段，宿主可隐藏开关并继续正常对话。
@@ -361,7 +382,7 @@ Windows 模拟与 Windows 原生进程检查分别报告；正式平台验证需
 ## Context compaction display notice (2026-11-27)
 
 After `SummarizationEvent` confirms that the compacted surface was committed,
-ACP sends a display-only `tool_call_update` with a stable per-event `toolCallId`
+ACP sends hosts with display updates enabled a `tool_call_update` with a stable per-event `toolCallId`
 (`context-compaction-<run event ID>`), `status: "completed"`, and this `rawOutput`:
 
 ```json

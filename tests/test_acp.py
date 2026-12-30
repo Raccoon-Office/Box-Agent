@@ -1,6 +1,6 @@
 """Integration tests for the Box ACP adapter."""
 
-from tests.acp_helpers import acp_params, resume_created_session
+from tests.acp_helpers import acp_params, initialize_display_host, resume_created_session
 from acp.schema import SessionNotification
 
 import ast
@@ -3844,6 +3844,7 @@ async def test_acp_skill_selection_is_ordinary_reference_not_automatic_system_bo
         tools=ToolsConfig(enable_todo=False, enable_sub_agent=False),
     ), llm, [GetSkillTool(loader)] if with_skill_tool else [],
         f"system\n{SKILL_SLOT_SENTINEL}", skill_loader=loader)
+    await initialize_display_host(adapter)
     session = await adapter.new_session(**acp_params(SimpleNamespace(cwd=None, field_meta={"session_mode": "general"})))
     original = "/pptx explain this method" if selection == "slash" else "what is pptx?"
     meta = {selection: ["pptx", "pptx", "missing"]} if selection not in (None, "slash") else {}
@@ -3945,6 +3946,7 @@ async def test_acp_explicit_parent_and_real_dependency_reads_keep_wire_attributi
         agent=AgentConfig(max_steps=4, workspace_dir=str(tmp_path)),
         tools=ToolsConfig(enable_sub_agent=False, enable_todo=False)), llm,
         [GetSkillTool(loader)], f"system\n{SKILL_SLOT_SENTINEL}", skill_loader=loader)
+    await initialize_display_host(adapter)
     session = await adapter.new_session(**acp_params(SimpleNamespace(cwd=None, field_meta={"session_mode": "general"})))
     names = ["parent", "support"] if select_dependency else ["parent"]
     await adapter.prompt(**acp_params(SimpleNamespace(sessionId=session.sessionId, prompt=[{"text": "Proceed"}],
@@ -4091,6 +4093,7 @@ async def test_acp_expert_selection_leaves_disabled_dependencies_unreadable(tmp_
         tools=ToolsConfig(enable_sub_agent=False, enable_todo=False)), llm,
         [GetSkillTool(loader), ListSkillsTool(loader)],
         f"system\n{SKILL_SLOT_SENTINEL}", skill_loader=loader)
+    await initialize_display_host(adapter)
     initial = await adapter.new_session(**acp_params(SimpleNamespace(cwd=None, field_meta={
         "session_mode": "general",
         "expert": {"id": "expert-a", "name": "Expert", "required_skills": [
@@ -5573,6 +5576,7 @@ async def test_progress_activity_keeps_fallback_and_nested_metadata(acp_agent, m
 
     monkeypatch.setattr(Agent, "run_events", run)
     agent, conn = acp_agent
+    await initialize_display_host(agent)
     session = await agent.new_session(**acp_params(SimpleNamespace(cwd=None)))
     response = await agent.prompt(**acp_params(SimpleNamespace(
         sessionId=session.sessionId, prompt=[{"text": "hello"}],
@@ -5593,6 +5597,7 @@ async def test_acp_turn_executes_tool(acp_agent):
     agent, conn = acp_agent
     # Explicit session_mode is consumed at session creation; DummyLLM's first
     # response is consumed by the main agent loop as designed.
+    await initialize_display_host(agent)
     session = await agent.new_session(
         **acp_params(SimpleNamespace(cwd=None, field_meta={"session_mode": "general"}))
     )
@@ -5889,6 +5894,7 @@ async def test_acp_emits_skills_usage_raw_output(tmp_path):
     conn = DummyConn()
     agent = BoxACPAgent(conn, config, SkillUsageLLM(), [SkillTool()], "system")
 
+    await initialize_display_host(agent)
     session = await agent.new_session(
         **acp_params(SimpleNamespace(cwd=None, field_meta={"session_mode": "general"}))
     )
@@ -5987,6 +5993,7 @@ async def test_acp_emits_skill_usage_for_explicit_slash_but_not_semantic_preload
         f"system\n\n{SKILL_SLOT_SENTINEL}",
         skill_loader=skill_loader,
     )
+    await initialize_display_host(agent)
     session = await agent.new_session(
         **acp_params(SimpleNamespace(cwd=None, field_meta={"session_mode": "general"}))
     )
@@ -6072,6 +6079,7 @@ async def test_acp_skill_invocations_are_idempotent_and_keep_context(
         skill_loader=skill_loader,
     )
 
+    await initialize_display_host(agent)
     session = await agent.new_session(
         **acp_params(SimpleNamespace(
             cwd=None,
@@ -6142,6 +6150,7 @@ async def test_acp_emits_turn_usage_for_tools_mcp_and_tokens(tmp_path, monkeypat
         "system",
     )
 
+    await initialize_display_host(agent)
     session = await agent.new_session(
         **acp_params(SimpleNamespace(
             cwd=None,
@@ -6742,6 +6751,7 @@ async def test_acp_project_artifact_mode_publishes_generated_artifact(tmp_path):
         f"system\n\n{SKILL_SLOT_SENTINEL}",
         skill_loader=skill_loader,
     )
+    await initialize_display_host(agent)
     session = await agent.new_session(
         **acp_params(SimpleNamespace(cwd=str(tmp_path), field_meta={"artifact_mode": "project"}))
     )
@@ -7069,6 +7079,7 @@ async def test_acp_sends_published_artifacts_without_final_selection(tmp_path, m
         ),
         DoneLLM(), [], "system",
     )
+    await initialize_display_host(agent)
     session = await agent.new_session(
         **acp_params(SimpleNamespace(cwd=str(tmp_path), field_meta={"session_mode": "general"}))
     )
@@ -7131,6 +7142,7 @@ async def test_acp_normalizes_action_hint_chunks_across_activity(tmp_path):
     conn = DummyConn()
     agent = BoxACPAgent(conn, config, MalformedActionHintLLM(), [], "system")
 
+    await initialize_display_host(agent)
     session = await agent.new_session(
         **acp_params(SimpleNamespace(cwd=None, field_meta={"session_mode": "general"}))
     )
@@ -8299,6 +8311,7 @@ async def test_acp_available_hyperframes_only_supplies_status_and_catalog_metada
         skill_loader=skill_loader,
     )
 
+    await initialize_display_host(agent)
     session = await agent.new_session(
         **acp_params(SimpleNamespace(
             cwd=None,
@@ -8460,6 +8473,7 @@ async def test_acp_document_match_does_not_bill_root_or_dependency(tmp_path):
         skill_loader=skill_loader,
     )
 
+    await initialize_display_host(agent)
     session = await agent.new_session(
         **acp_params(SimpleNamespace(cwd=None, field_meta={"session_mode": "general"}))
     )
@@ -8536,6 +8550,7 @@ async def test_acp_filtered_document_candidate_does_not_trigger_fulltext(tmp_pat
         skill_loader=skill_loader,
     )
 
+    await initialize_display_host(agent)
     session = await agent.new_session(
         **acp_params(SimpleNamespace(cwd=None, field_meta={"session_mode": "general"}))
     )
@@ -10150,6 +10165,7 @@ async def test_acp_sub_agent_progress_has_stable_grouping_fields(tmp_path):
     llm = SubAgentLLM()
     agent = BoxACPAgent(conn, config, llm, [EchoTool()], "system")
 
+    await initialize_display_host(agent)
     session = await agent.new_session(**acp_params(SimpleNamespace(cwd=None, field_meta={"session_mode": "general"})))
     response = await agent.prompt(**acp_params(SimpleNamespace(sessionId=session.sessionId, prompt=[{"text": "delegate"}])))
 
@@ -10231,6 +10247,7 @@ async def test_acp_registry_failure_preserves_successful_turn(tmp_path, monkeypa
     )
     conn = DummyConn()
     agent = BoxACPAgent(conn, config, DoneLLM(), [], "system")
+    await initialize_display_host(agent)
     session = await agent.new_session(
         **acp_params(SimpleNamespace(cwd=str(tmp_path), field_meta={"session_mode": "general"}))
     )
@@ -10272,6 +10289,7 @@ async def test_acp_turn_token_total_includes_structured_image_inspection(tmp_pat
         [EchoTool(), MeteredImageInspectionTool()],
         "system",
     )
+    await initialize_display_host(agent)
     session = await agent.new_session(
         **acp_params(SimpleNamespace(cwd=None, field_meta={"session_mode": "general"}))
     )
@@ -10795,6 +10813,7 @@ async def test_acp_committed_compaction_emits_scoped_display_notice(acp_agent, m
 
     monkeypatch.setattr(Agent, "run_events", compacted)
     agent, conn = acp_agent
+    await initialize_display_host(agent)
     session = await agent.new_session(**acp_params(SimpleNamespace(cwd=None, field_meta={"session_mode": "general"})))
     response = await agent.prompt(**acp_params(SimpleNamespace(sessionId=session.sessionId, prompt=[{"text": "hello"}])))
     notices = [u for u in conn.updates if isinstance(getattr(u.update, "rawOutput", None), dict)
@@ -10821,6 +10840,7 @@ async def test_acp_compaction_notice_timeout_does_not_block_other_session_or_ans
 
     monkeypatch.setattr(Agent, "run_events", compacted)
     agent, conn = acp_agent
+    await initialize_display_host(agent)
     first = await agent.new_session(**acp_params(SimpleNamespace(cwd=None, field_meta={"session_mode": "general"})))
     second = await agent.new_session(**acp_params(SimpleNamespace(cwd=None, field_meta={"session_mode": "general"})))
     blocked = asyncio.Event()

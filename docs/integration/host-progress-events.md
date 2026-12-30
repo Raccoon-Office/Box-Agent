@@ -2,6 +2,24 @@
 
 Box-Agent emits agent text, tool calls, and structured tool progress through ACP session updates. Host UIs should treat `rawOutput.type` as the discriminator for structured execution state. Do not infer sub-agent state from generic fields such as `rawInput.task`; other tools can also carry task descriptions.
 
+## Display update negotiation
+
+For each connection, declare `clientCapabilities._meta.boxAgentDisplayUpdates` as
+`{"version":1}` in `initialize`. Read `agentCapabilities._meta.boxAgentDisplayUpdates`
+in the response. It reports `{"version":1,"enabled":true}` when active. An older
+agent may omit this field and send the original notifications unconditionally.
+
+The extension carries additional `tool_call_update` records for activity, progress,
+model snapshots, usage, compaction, follow-up suggestions, teams, sub-agents,
+artifacts and search. Some have no matching tool start. Others supplement a
+completed tool. Real tool starts, results and errors are independent of this
+setting. Do not discard a tool result based on its ID or `rawOutput.type`.
+
+Omission defaults to off except for the existing Raccoon desktop handshakes.
+Explicit `false`, disabled or invalid declarations and unsupported versions override
+that fallback. See the [handshake examples](acp-sdk-0.12.md#展示事件协商).
+The structured display examples below assume the extension is enabled.
+
 ## Rendering model
 
 Recommended host layout:
