@@ -379,6 +379,74 @@ def measured(tmp_path, example, verifier, monkeypatch):
     return path, options, values
 
 
+@requires_calc
+@pytest.mark.asyncio
+async def test_summary_reference_hint_reaches_agent_and_clears_after_repair(tmp_path, example):
+    tool = _tool(tmp_path)
+    path = tmp_path / example["path"]
+    book = load_workbook(path)
+    book["销售"].title = "Store's data"
+    example["sheet"] = "Store's data"
+    summary = book["By team"]
+    for row in (3, 4):
+        summary[f"B{row}"] = f"=SUMIF('Store''s data'!$B$2:$B$3,A{row},'Store''s data'!$H$2:$H$3)"
+    book.save(path)
+    original = path.read_bytes()
+    result = await tool.invoke(example)
+    assert not result.success
+    issue = json.loads(result.content)["issues"][0]
+    assert issue["cell"] == "B4" and issue["code"] == "cell_mismatch"
+    assert "'Store''s data'!H（无表头）" in issue["reference_hint"]
+    assert "'Store''s data'!G（amount）" in issue["reference_hint"]
+    assert path.read_bytes() == original
+
+    for row in (3, 4):
+        cell = summary[f"B{row}"]
+        cell.value = cell.value.replace("$H$", "$G$")
+    book.save(path)
+    repaired = await tool.invoke(example)
+    assert repaired.success and "reference_hint" not in repaired.content
+
+
+@pytest.mark.parametrize("formula, expected", [
+    ("=SUMIF('销售'!$B$2:$B$3, A4, '销售'!$H$2:$H$3)", ["'销售'!H（无表头）", "'销售'!G（金额）"]),
+    ("=sumifs(销售!$F:$F,销售!$B:$B,A4)", ["'销售'!F（available）", "'销售'!G（金额）"]),
+    ("=SUMIF(销售!C2:C3,A4,销售!G2:G3)", ["'销售'!C（qty）", "'销售'!B（team）"]),
+    ("=SUMIF(B2:B3,A4,G2:G3)", ["'By team'!B（amount）", "'销售'!B（team）", "'By team'!G（无表头）", "'销售'!G（金额）"]),
+])
+def test_summary_mismatch_names_actual_and_expected_columns(measured, verifier, formula, expected):
+    path, options, values = measured
+    book = load_workbook(path)
+    book["销售"]["G1"] = "金额"
+    options["header_map"] = {"amount": "金额"}
+    book["By team"]["B4"] = formula
+    book.save(path)
+    values["By team"]["B4"] = 0
+    report = verifier.verify(options)
+    assert report["status"] == "invalid"
+    issue, = report["issues"]
+    assert issue["code"] == "cell_mismatch" and issue["expected"] == 10 and issue["actual"] == 0
+    assert all(text in issue["reference_hint"] for text in expected)
+    assert issue["formula_sample"]["formula"] == formula
+
+
+@pytest.mark.parametrize("formula", [
+    "=SUMIF(销售!B2:B3,A4,销售!G2:G3)",
+    "=SUMIF(销售!B2:B3,A4,other_range)",
+    "=SUMIF(销售!B2:B3,A4,销售!F2:G3)",
+    "=ROUND(SUMIF(销售!B2:B3,A4,销售!F2:F3),2)",
+    "=SUMIFS(销售!F2:F3,销售!B2:B3,A4,销售!C2:C3,1)",
+])
+def test_summary_mismatch_does_not_guess_for_matching_or_ambiguous_references(measured, verifier, formula):
+    path, options, values = measured
+    book = load_workbook(path)
+    book["By team"]["B4"] = formula
+    book.save(path)
+    values["By team"]["B4"] = 0
+    issue, = verifier.verify(options)["issues"]
+    assert issue["code"] == "cell_mismatch" and "reference_hint" not in issue
+
+
 def test_verification_reports_formula_counts_without_certifying_prose(measured, verifier):
     path, options, _ = measured
     book = load_workbook(path)
