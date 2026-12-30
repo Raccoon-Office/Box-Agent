@@ -327,6 +327,90 @@ async def test_waiting_script_does_not_claim_another_tasks_output(tmp_path, para
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("tool_name", ["bash", "execute_code"])
+async def test_script_output_prompts_one_review_without_approving_or_stopping_work(tmp_path, tool_name):
+    (tmp_path / "input.csv").write_text("source")
+    invoked = []
+
+    async def generate(version):
+        invoked.append(version)
+        if version == 0:
+            return ToolResult(success=True, content="[input.csv]")
+        if version == 2:
+            return ToolResult(success=False, error="wrong total")
+        (tmp_path / "summary.csv").write_text(f"total\n{version}\n")
+        return ToolResult(success=True, content="[summary.csv]")
+
+    llm = ScriptedLLM([call(tool_name, i, version=i) for i in range(4)] + ["Fixed."])
+    engine, _ = await run_with_engine(llm, {
+        tool_name: ScriptTool(tool_name, tmp_path, handler=generate),
+    }, tmp_path)
+    counts = [sum("脚本已写出文件" in str(m.content) for m in req) for req in llm.requests]
+    assert counts == [0, 0, 1, 1, 1]
+    assert invoked == [0, 1, 2, 3]
+    assert not engine._budget.execution_review.verified
+    assert (tmp_path / "summary.csv").read_text() == "total\n3\n"
+
+
+def test_presentation_does_not_trigger_or_consume_script_review_guidance(tmp_path):
+    state = budget()
+    state.observe_generated_files({tmp_path / "deck.pptx": (1, 2)}, workspace_dir=str(tmp_path))
+    for i in range(3):
+        state.observe_completed_call(
+            "execute_code", {"code": f"inspect_slide({i})"}, ToolResult(success=False, error=f"error {i}"),
+        )
+    assert not state.pending_deliverable_guidance
+    state.observe_generated_files({tmp_path / "result.xlsx": (2, 2)}, workspace_dir=str(tmp_path))
+    assert "脚本已写出文件" in state.pending_deliverable_guidance.pop()
+
+
+def test_script_output_review_skips_scratch_and_resets_for_new_user_request(tmp_path):
+    state = budget()
+    output = tmp_path / "result.xlsx"
+    state.observe_generated_files({tmp_path / "qa" / "copy.xlsx": (1, 2)}, workspace_dir=str(tmp_path))
+    assert not state.pending_deliverable_guidance
+    state.observe_generated_files({output: (2, 2)}, workspace_dir=str(tmp_path))
+    assert "脚本已写出文件" in state.pending_deliverable_guidance.pop()
+    messages = [Message(role="user", source="runtime", content="Check the preview.")]
+    state.sync_user_messages(messages)
+    state.observe_generated_files({output: (3, 2)}, workspace_dir=str(tmp_path))
+    assert not state.pending_deliverable_guidance
+    messages.append(Message(role="user", content="Update the report."))
+    state.sync_user_messages(messages)
+    state.observe_generated_files({output: (4, 2)}, workspace_dir=str(tmp_path))
+    assert "脚本已写出文件" in state.pending_deliverable_guidance.pop()
+
+
+def test_changing_scripts_failing_after_output_prompt_diagnosis_without_limiting_retries(tmp_path):
+    state = budget()
+    state.observe_generated_files({tmp_path / "result.csv": (1, 2)}, workspace_dir=str(tmp_path))
+    state.pending_deliverable_guidance.clear()
+
+    def probe(i, success=False):
+        args = {"code": f"compare({i})"}
+        state.observe_completed_call("execute_code", args, ToolResult(success=success, error=None if success else f"error {i}"))
+
+    probe(0)
+    probe(1)
+    probe(2, success=True)
+    probe(3)
+    probe(4)
+    assert not state.pending_deliverable_guidance
+    probe(5)
+    guidance = state.pending_deliverable_guidance.pop()
+    assert "连续三次脚本报错" in guidance and "预期值和实际值" in guidance
+    assert state.reserve("execute_code", {"code": "compare(6)"}) == (True, None)
+    assert not state.execution_review.verified
+    for i in range(6, 10):
+        probe(i)
+    assert not state.pending_deliverable_guidance
+    state.sync_user_messages([Message(role="user", content="Investigate a different input.")])
+    for i in range(10, 13):
+        probe(i)
+    assert not state.pending_deliverable_guidance
+
+
+@pytest.mark.asyncio
 async def test_repeated_readonly_script_results_do_not_count_as_repairs(tmp_path):
     write_generator(tmp_path)
     responses = []
