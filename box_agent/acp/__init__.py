@@ -1171,6 +1171,27 @@ def _session_storage_root(session_id: str) -> Path:
     return state_path("recovered-sessions")
 
 
+async def _save_usage_receipt(store, session_id: str, task: TaskContext, kind: str, fields: dict) -> None:
+    if store is None:
+        return
+
+    def commit() -> None:
+        data = {"turnId": task.turn_id, "taskId": task.task_id, **fields}
+        if kind == "turn/duration" and isinstance(store, SessionLog):
+            store.append_turn_duration(data)
+        else:
+            store.append(kind, data, ignorable=True)
+            store.flush()
+
+    # Failure of an optional receipt must not suppress DoneEvent or the final response.
+    # The Session Log fences its writer if durability cannot be established.
+    try:
+        await run_session_write(store, commit)
+    except Exception as exc:
+        log.warn("skills/receipt_write_failed" if kind == "turn/skill_usage" else "turn/receipt_write_failed",
+                 session_id=session_id, turn_id=task.turn_id, error_type=type(exc).__name__)
+
+
 @dataclass
 class _SessionBinding:
     handles: tuple[str, ...]
@@ -4212,7 +4233,7 @@ class BoxACPAgent:
             session_log = state.agent.session_log
             events = session_log._active_events(checkpoint=checkpoint)
             history = session_log.history_messages(events=events, checkpoint=checkpoint)
-            replay_status, anchors, hidden_inputs, receipts = replay_anchors(
+            replay_status, anchors, hidden_inputs, receipts, durations = replay_anchors(
                 session_id, events, history, replay_device_inputs, checkpoint,
             )
             if replay_from_turn_id is not None:
@@ -4225,10 +4246,10 @@ class BoxACPAgent:
                 history = [item for item in history if item[0] >= starts[0]]
             skill_usage = replay_skill_usage(session_id, receipts, anchors, hidden_inputs, checkpoint)
             identities = replay_tool_identities(events, history, checkpoint)
-            return history, replay_status, sorted(anchors.items()), skill_usage, identities
+            return history, replay_status, sorted(anchors.items()), skill_usage, identities, durations
 
         try:
-            history, replay_status, turn_anchors, skill_usage, identities = await run_session_write(
+            history, replay_status, turn_anchors, skill_usage, identities, durations = await run_session_write(
                 state.agent.session_log, prepare_history,
             )
             log.info("session/replay", session_id=session_id, request_id=request_id,
@@ -4243,7 +4264,8 @@ class BoxACPAgent:
                     anchor = next(anchors, None)
                 assert replay_turn_id is not None
                 args = (seq, message, saved_data, replay_device_inputs, replay_turn_id, replay_status, request_id)
-                metadata = dict(skill_usage=skill_usage.get(seq), tool_identities=identities)
+                metadata = dict(skill_usage=skill_usage.get(seq), tool_identities=identities,
+                                duration_ms=durations.get(seq))
                 if (message.input_facts or {}).get("images"):
                     updates = await run_session_io(history_updates, *args, image_store=state.agent.image_context.store,
                                                    **metadata)
@@ -6145,6 +6167,10 @@ class BoxACPAgent:
             await state.finish_execution(execution_status)
         turn_total_tokens = turn_meter.total_tokens if turn_meter else 0
         duration_ms = int((perf_counter() - prompt_start) * 1000)
+        if not cancelled_during_preparation:
+            # Capture the outer prompt once, after continuations and cleanup.
+            await _save_usage_receipt(state.agent.session_log, session_id, task_context,
+                                      "turn/duration", {"durationMs": duration_ms})
 
         if state.trace_writer is not None:
             usage = {
@@ -7678,27 +7704,8 @@ class BoxACPAgent:
             return value or None
 
         async def _save_skill_usage(invocations: list[dict[str, Any]]) -> None:
-            # Commit each new receipt before publishing it. The producer may
-            # already have written turn/end while ACP drains queued events.
-            store = agent.session_log
-            if store is None:
-                return
-
-            def commit() -> None:
-                store.append("turn/skill_usage", {
-                    "turnId": turn_id, "taskId": task_context.task_id,
-                    "skillInvocations": invocations,
-                }, ignorable=True)
-                store.flush()
-
-            # A missing optional receipt must not skip the enclosing event
-            # (especially plan approval and final usage on DoneEvent).
-            # SessionLog still fences the writer on actual I/O failures.
-            try:
-                await run_session_write(store, commit)
-            except Exception as exc:
-                log.warn("skills/receipt_write_failed", session_id=session_id,
-                         turn_id=turn_id, error_type=type(exc).__name__)
+            await _save_usage_receipt(agent.session_log, session_id, task_context, "turn/skill_usage",
+                                      {"skillInvocations": invocations})
 
         async def _record_skill_invocation(
             skill_name: str,

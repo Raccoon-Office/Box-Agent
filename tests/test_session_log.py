@@ -1507,3 +1507,51 @@ def test_read_snapshot_excludes_records_appended_during_decode(tmp_path, monkeyp
         assert second[-1]["data"]["content"] == "after"
     finally:
         log.close()
+
+
+def test_duration_failed_rollback_keeps_writer_fenced(tmp_path, monkeypatch):
+    log = SessionLog.create(tmp_path, session_id="duration-failure", cwd=tmp_path)
+    try:
+        def fail(fd):
+            raise OSError(errno.EIO, "unavailable")
+
+        monkeypatch.setattr(session_log_module, "_timed_fsync", fail)
+        with pytest.raises(OSError):
+            log.append_turn_duration({"turnId": "T1", "durationMs": 10})
+        assert log.failed
+        with pytest.raises(SessionLogDurabilityError):
+            log.append("turn/start", {})
+    finally:
+        log.close()
+
+
+def test_duration_failure_preserves_staged_facts(tmp_path, monkeypatch):
+    log = SessionLog.create(tmp_path, session_id="duration-staged", cwd=tmp_path)
+    try:
+        log.append_turn_duration({"turnId": "T1", "durationMs": 10})
+        prior = log.stage_event("job/registered", {"id": "prior"})
+        write = log._handle.write
+        pending = []
+
+        def partial(data):
+            if b'turn/duration' not in data:
+                return write(data)
+            pending.append(log.stage_event("job/registered", {"id": "pending"}))
+            write(data[:10])
+            raise OSError(errno.ENOSPC, "disk full")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(log._handle, "write", partial)
+            with pytest.raises(SessionLogDurabilityError):
+                log.append_turn_duration({"turnId": "T2", "durationMs": 20})
+        ready, = pending
+        assert not log.failed and not ready.done()
+        assert prior.result(timeout=1) is None
+        assert json.loads(log.path.read_bytes().splitlines()[-1])["data"] == {"id": "prior"}
+        assert log.has_event_type("turn/duration")
+        assert [e["data"]["turnId"] for e in log.events_of_type("turn/duration")] == ["T1"]
+        log.flush()
+        assert ready.result(timeout=1) is None
+        assert log.events[-1]["type"] == "job/registered" and log.events[-1]["seq"] == 2
+    finally:
+        log.close()

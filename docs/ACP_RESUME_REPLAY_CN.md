@@ -171,6 +171,9 @@ Session Log JSONL
 | assistant/message 的 tool_calls | tool_call | `id → toolCallId`，标题优先使用同批次工具执行记录中的真实名称，缺失时沿用 `function.name`。可选身份字段为 `_meta.toolName/toolId/serverName`，参数对象 `function.arguments → rawInput` |
 | tool/result | tool_call_update | 关联原 toolCallId，MCP 结果可附带 `_meta.tool_name` 和 `_meta.server_name`。结果转换为文本内容；保存的 error 或 `result.success=false` 对应 failed，否则 completed |
 | turn/skill_usage | tool_call_update | 原始输入之后附加一条 `rawOutput.type = "turn_usage"` 的 v3 技能明细。同轮补充输入不增加回执或页边界。 |
+| turn/duration | user_message_chunk | 每轮首个用户消息块的 `update._meta.durationMs` 为可选非负整数，单位毫秒。与实时 `session/prompt` 最终响应的 `result._meta.messageDisplay.durationMs` 相同。 |
+
+前端按 `sessionId` 和 `turnId` 关联耗时。多块输入仅在首块携带耗时，后续块和补充输入不覆盖已有值。运行中、旧日志或回执不可用时省略该字段，不能按 0 处理。回放不会额外发送计时通知，也不累加各次工具或模型调用时间。
 
 技能明细用于展示。按原 `turnId` 合并有效日志中的成功回执，以 `invocationId` 去重。返回 `acpSessionId`、`turnId`、`skills`、`skillInvocations` 和可用的 `taskId`。回放沿用历史 `eventId` 规则，传入的 `replayRequestId` 随通知返回。客户端按轮替换历史快照。不要再次执行工具、累计用量或触发结算。
 

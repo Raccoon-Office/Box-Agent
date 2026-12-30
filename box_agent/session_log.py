@@ -157,6 +157,7 @@ KNOWN_EVENT_TYPES = frozenset(
         "turn/start",
         "turn/binding",
         "turn/skill_usage",
+        "turn/duration",
         "history/revise",
         "turn/end",
         "step/start",
@@ -547,6 +548,8 @@ def _retain_display_data(event: dict[str, Any], summary: bool) -> None:
     elif not summary and kind == "turn/skill_usage":
         # Keep the same optional facts as full load. Lists only need message boundaries.
         event["data"] = {key: data[key] for key in ("turnId", "taskId", "skillInvocations") if key in data}
+    elif not summary and kind == "turn/duration":
+        event["data"] = {key: data[key] for key in ("turnId", "durationMs") if key in data}
     elif not summary and kind == "tool/call":
         # Replay needs the resolved identity, never the execution arguments.
         event["data"] = {key: data[key] for key in ("callId", "name", "tool_id", "server_name") if key in data}
@@ -1241,6 +1244,40 @@ class SessionLog:
             self._restore_browser_target()
         return dict(event)
 
+    def append_turn_duration(self, data: dict[str, Any]) -> None:
+        """Write an isolated display receipt under the session write lock."""
+        if self._closed or self._failed:
+            raise SessionLogDurabilityError("session log unavailable")
+        with self._staging_lock:
+            pending = bool(self._staged)
+        if pending or len(self._events) != self._durable_event_count:
+            # Never roll back required records alongside an optional receipt.
+            self.flush()
+        offset = self._handle.tell()
+        had_duration = "turn/duration" in self._event_types
+        try:
+            self.append("turn/duration", data, ignorable=True)
+            # Leave concurrently staged facts for their own normal barrier.
+            self._sync_events()
+        except OSError:
+            # A short write or failed sync can leave an uncertain tail. Keep
+            # the writer fenced unless the exact durable prefix is restored.
+            self._failed = True
+            self._handle.seek(offset)
+            self._handle.truncate(offset)
+            _timed_fsync(self._handle.fileno())
+            del self._events[self._durable_event_count:]
+            if not had_duration:
+                self._event_types.discard("turn/duration")
+            self._failed = False
+            raise
+
+    def _sync_events(self) -> None:
+        event_count = len(self._events)
+        self._handle.flush()
+        _timed_fsync(self._handle.fileno())
+        self._durable_event_count = event_count
+
     def flush(self) -> None:
         if self._closed:
             raise RuntimeError("session log is closed")
@@ -1256,10 +1293,7 @@ class SessionLog:
                     # Encoding a malformed optional record has not touched the
                     # file. Required conversation records can still be flushed.
                     ready.set_exception(exc)
-            event_count = len(self._events)
-            self._handle.flush()
-            _timed_fsync(self._handle.fileno())
-            self._durable_event_count = event_count
+            self._sync_events()
         except Exception as exc:
             for _, _, ready, _ in staged:
                 if not ready.done():

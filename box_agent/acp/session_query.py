@@ -57,6 +57,7 @@ def _merge_skill_usage(
 
 def replay_anchors(session_id, events, history, replay_device_inputs, checkpoint=None):
     replay_status = {}
+    durations = {}
     receipts = []
     anchors = {}
     seen_wakes = set()
@@ -70,6 +71,7 @@ def replay_anchors(session_id, events, history, replay_device_inputs, checkpoint
             anchors.clear()
             seen_wakes.clear()
             replay_status.clear()
+            durations.clear()
             receipts.clear()
         elif (wake_id := device_wake_turn_id(kind, data)) is not None:
             # Legacy compaction copies may repeat the original input facts.
@@ -79,6 +81,10 @@ def replay_anchors(session_id, events, history, replay_device_inputs, checkpoint
                 anchors[event["seq"]] = wake_id
         elif kind == "turn/binding":
             bound_turn = data.get("turn_id")
+        elif kind == "turn/duration" and isinstance(bound_turn, str) and data.get("turnId") == bound_turn:
+            elapsed = data.get("durationMs")
+            if type(elapsed) is int and elapsed >= 0:
+                durations[bound_turn] = elapsed
         elif kind == "turn/skill_usage" and isinstance(bound_turn, str) and data.get("turnId") == bound_turn:
             # Retain references only. Pagination hasn't selected the visible turns yet.
             receipts.append(data)
@@ -88,6 +94,7 @@ def replay_anchors(session_id, events, history, replay_device_inputs, checkpoint
     # Derive cursors only from the effective display history. Older logs
     # may have no input facts; a stable cursor keeps load and resume aligned.
     hidden_inputs = set()
+    elapsed_by_seq = {}
     for seq, message, _ in history:
         if checkpoint is not None:
             checkpoint()
@@ -100,10 +107,12 @@ def replay_anchors(session_id, events, history, replay_device_inputs, checkpoint
             if delegated and not replay_device_inputs and message.source != "user":
                 # Replies retain their turn identity even if this host hides the runtime input.
                 hidden_inputs.add(seq)
+            elif anchors[seq] in durations:
+                elapsed_by_seq[seq] = durations.pop(anchors[seq])
     if history and (not anchors or history[0][0] < min(anchors)):
         seq = history[0][0]
         anchors[seq] = str(uuid5(NAMESPACE_URL, f"box-agent:{session_id}:{seq}"))
-    return replay_status, anchors, hidden_inputs, receipts
+    return replay_status, anchors, hidden_inputs, receipts, elapsed_by_seq
 
 
 def replay_skill_usage(session_id, receipts, anchors, hidden_inputs, checkpoint, *, page=None):
@@ -203,7 +212,8 @@ def replay_tool_identities(events, history, checkpoint):
 
 
 def history_updates(seq, message, saved_data, replay_device_inputs, replay_turn_id, replay_status,
-                    request_id=None, image_store=None, *, checkpoint=None, skill_usage=None, tool_identities=None):
+                    request_id=None, image_store=None, *, checkpoint=None, skill_usage=None, tool_identities=None,
+                    duration_ms=None):
     updates = []
     record = message.input_facts or {}
     origin_kind = record.get("kind") if replay_device_inputs else None
@@ -269,6 +279,8 @@ def history_updates(seq, message, saved_data, replay_device_inputs, replay_turn_
             "replay": True, "eventId": f"{seq}:{index}",
             "turnStatus": replay_status.get(replay_turn_id, "interrupted"),
         }
+        if index == 0 and duration_ms is not None and isinstance(update, UserMessageChunk):
+            update.field_meta["durationMs"] = duration_ms
         if request_id is not None:
             update.field_meta["replayRequestId"] = request_id
         tool_error = saved_data.get("error")
@@ -430,7 +442,7 @@ def history_page(
             "code": "HISTORY_REVISION_CONFLICT", "historyRevisionId": revision,
         })
     history = display_history(active, checkpoint=checkpoint)
-    statuses, anchors, hidden_inputs, receipts = replay_anchors(handle, active, history, False, checkpoint)
+    statuses, anchors, hidden_inputs, receipts, durations = replay_anchors(handle, active, history, False, checkpoint)
     starts = []
     cursor = source.get("cursor")
     cursor_index = None
@@ -469,7 +481,7 @@ def history_page(
             boundary = next(boundaries, None)
         for update in history_updates(
             seq, message, data, False, replay_id, statuses, request_id, image_store=images, checkpoint=checkpoint,
-            skill_usage=skill_usage.get(seq), tool_identities=tool_identities,
+            skill_usage=skill_usage.get(seq), tool_identities=tool_identities, duration_ms=durations.get(seq),
         ):
             # Only pagination defers the missing-end fallback until after I/O.
             # A persisted turn/end (including an explicit interruption) wins.

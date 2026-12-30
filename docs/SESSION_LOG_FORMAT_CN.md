@@ -77,6 +77,7 @@ replace 的 start/end 是**当前 Surface 中存在的消息节点 seq，首尾�
 | `turn/binding` | turn_id:string,prompt_fingerprint:string,input_fingerprint?:string | ACP 接受轮次前预留业务身份；旧记录可无 input_fingerprint。绑定存在不等于用户输入已提交。 |
 | `input/code_assistant` | turn_id:string,toolCallId:string,success?:bool,content?:string,rawOutput?:object或空 | 用户在本轮选择的外部代码助手。调用前和返回后分别写入并落盘，旧版本可忽略。 |
 | `turn/skill_usage` | turnId:string,taskId:string,skillInvocations:array | 可选事件，`ignorable=true`。ACP 确认显式技能交付或成功读取技能后，在发送进度前写入新增回执。终态无成功调用时写空数组。事件可能晚于 `turn/end`，按绑定轮次和 invocationId 去重，不进入模型消息或结算。 |
+| `turn/duration` | turnId:string,taskId:string,durationMs:int | 可选事件，`ignorable=true`。ACP 在外层 Prompt 收尾时保存与实时响应一致的耗时（毫秒），含同次请求内的自动续跑。仅供历史展示，按有效历史的轮次绑定读取，不进入模型上下文或结算。 |
 | `history/revise` | revision_id,previous_revision_id,target_turn_id,turn_id,prompt_fingerprint:string; restore_through_seq:int | 恢复到有效时间线上的指定 seq，撤销其后旧未来；物理日志不删除。cutoff=-1 表示清空有效前缀。 |
 | `turn/end` | turn:int,reason:{kind:string,message?:string} | 标记运行终结，不等于用户目标成功。主 Agent：end_turn→completed；cancelled→aborted+message:cancelled；其他见下表。 |
 | `step/start` | turn:int,step:int | 一次模型调用及工具执行周期开始。 |

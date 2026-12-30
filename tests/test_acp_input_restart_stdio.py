@@ -78,9 +78,10 @@ async def test_sdk_restart_restores_history_with_method_specific_replay(method, 
             initialized = await first.initialize()
             assert initialized['agentCapabilities']['loadSession'] is True
             identifier = await first.session_new(cwd=str(cwd), meta=session_meta)
-            await first.session_prompt(identifier, 'earlier turn', meta={'turnId': 'earlier-turn'})
-            await first.session_prompt(identifier, [{'type': 'text', 'text': 'fixture:file_inputs'},
+            earlier = await first.session_prompt(identifier, 'earlier turn', meta={'turnId': 'earlier-turn'})
+            original = await first.session_prompt(identifier, [{'type': 'text', 'text': 'fixture:file_inputs'},
                 {'type': 'resource_link', 'uri': file.as_uri(), 'name': file.name}], meta={'turnId': 'original-turn'})
+            duration = original["_meta"]["messageDisplay"]["durationMs"]
             lifecycle = [json.loads(line) for line in (root / 'lifecycle.jsonl').read_text().splitlines()]
             result = next(event for event in lifecycle if event['event'] == 'file_read_result')
             assert result['tokens'] == ['SDK-719'] and result['sum'] == 719
@@ -114,6 +115,9 @@ async def test_sdk_restart_restores_history_with_method_specific_replay(method, 
                 assert update["_meta"].pop("replayRequestId") == "after-restart"
                 replayed.append(update)
             assert {u["_meta"]["turnId"] for u in replayed} == {"original-turn"}
+            assert replayed[0]["sessionUpdate"] == "user_message_chunk"
+            assert replayed[0]["_meta"]["durationMs"] == duration
+            assert all("durationMs" not in u["_meta"] for u in replayed[1:])
             assert {"user_message_chunk", "tool_call", "tool_call_update"} <= {u["sessionUpdate"] for u in replayed}
             assert any(u.get("content", {}).get("uri") == file.as_uri() for u in replayed)
             older = await second.request("session/resume", {
@@ -125,6 +129,7 @@ async def test_sdk_restart_restores_history_with_method_specific_replay(method, 
             assert older["_meta"]["replayPage"] == {"count": 1, "hasMore": False, "historyRevisionId": "initial"}
             prior = [n["params"]["update"]["_meta"] for n in second.drain_notifications()]
             assert prior and all(u["turnId"] == "earlier-turn" and u["replayRequestId"] == "older" for u in prior)
+            assert prior[0]["durationMs"] == earlier["_meta"]["messageDisplay"]["durationMs"]
             assert calls() == before
             for _ in range(2):
                 result = await second.request(method, {
@@ -143,6 +148,8 @@ async def test_sdk_restart_restores_history_with_method_specific_replay(method, 
                     assert calls() == before
                     continue
                 assert updates and all(update['_meta']['replay'] for update in updates)
+                assert [u["_meta"]["durationMs"] for u in updates
+                        if u["_meta"]["turnId"] == "original-turn" and "durationMs" in u["_meta"]] == [duration]
                 assert result['_meta']['replayed'] is True
                 if replay_meta:
                     assert result['_meta']['replayFromTurnId'] == 'original-turn'

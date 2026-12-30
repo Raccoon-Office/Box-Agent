@@ -312,6 +312,39 @@ async def test_page_merges_only_selected_skill_receipts(tmp_path, monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_duration_receipt_failure_is_optional_and_independent_of_skills(tmp_path, monkeypatch):
+    host = adapter(tmp_path, CaptureLLM())
+    try:
+        session = await host.new_session(str(tmp_path))
+        sid = session.session_id
+        store = host._sessions[sid].agent.session_log
+        append = store.append
+
+        def fail(kind, data, **kwargs):
+            if (kind, data.get("turnId")) in {("turn/duration", "T1"), ("turn/skill_usage", "T2")}:
+                raise ValueError("optional receipt unavailable")
+            return append(kind, data, **kwargs)
+
+        monkeypatch.setattr(store, "append", fail)
+        first = await host.prompt(**acp_params(request(session, "first", "T1")))
+        second = await host.prompt(**acp_params(request(session, "second", "T2")))
+        assert first.stop_reason == second.stop_reason == "end_turn"
+        assert first.field_meta["messageDisplay"]["durationMs"] >= 0
+        duration = second.field_meta["messageDisplay"]["durationMs"]
+        receipt, = store.events_of_type("turn/duration")
+        assert receipt["ignorable"] and receipt["data"]["turnId"] == "T2"
+        for tid, value in [("T1", 99), ("T2", -1), ("T2", True)]:
+            append("turn/duration", {"turnId": tid, "durationMs": value}, ignorable=True)
+        store.flush()
+        _, updates = await page(host, tmp_path, sid)
+        assert [(u["_meta"]["turnId"], u["_meta"]["durationMs"]) for u in updates
+                if "durationMs" in u["_meta"]] == [("T2", duration)]
+        assert [u["_meta"]["turnId"] for u in updates if "rawOutput" in u] == ["T1"]
+    finally:
+        await host.aclose()
+
+
+@pytest.mark.asyncio
 async def test_replay_rejects_unbound_skill_facts_and_drops_revised_turns(tmp_path):
     host = adapter(tmp_path, CaptureLLM())
     try:
@@ -331,6 +364,7 @@ async def test_replay_rejects_unbound_skill_facts_and_drops_revised_turns(tmp_pa
         await host.prompt(**acp_params(request(session, "replace", "T3", edit("T2"))))
         _, updates = await page(host, tmp_path, sid)
         assert [u["_meta"]["turnId"] for u in updates if "rawOutput" in u] == ["T1", "T3"]
+        assert [u["_meta"]["turnId"] for u in updates if "durationMs" in u["_meta"]] == ["T1", "T3"]
         assert "example" not in json.dumps(updates)
     finally:
         await host.aclose()
@@ -1054,6 +1088,7 @@ async def test_history_wire_is_read_only_during_prompt_and_rejection_is_local(tm
         assert replay["sessionId"] == first and replay["_meta"]["turnId"] == "test-turn"
         assert replay["update"]["_meta"]["replayRequestId"] == "wire"
         assert replay["update"]["_meta"]["turnStatus"] == "running"
+        assert "durationMs" not in replay["update"]["_meta"]
         # A deeply nested header or event must fail only its own replay on this connection.
         broken = (await call("session/new", params))["sessionId"]
         path = host._sessions[broken].agent.session_log.path
@@ -1529,6 +1564,39 @@ async def test_overlapping_pages_and_failed_send_preserve_running_model_ids(tmp_
         release.set()
         proceed.set()
         await asyncio.gather(*tasks, return_exceptions=True)
+        await host.aclose()
+
+
+@pytest.mark.asyncio
+async def test_duration_sync_failure_allows_next_prompt(tmp_path, monkeypatch):
+    from box_agent import session_log
+
+    host = adapter(tmp_path, CaptureLLM())
+    try:
+        session = await host.new_session(str(tmp_path))
+        sid = session.session_id
+        store = host._sessions[sid].agent.session_log
+        sync = session_log._timed_fsync
+        failed = False
+
+        def fail_once(fd):
+            nonlocal failed
+            if not failed and fd == store._handle.fileno() and store.has_event_type("turn/duration"):
+                failed = True
+                raise OSError("transient sync failure")
+            sync(fd)
+
+        monkeypatch.setattr(session_log, "_timed_fsync", fail_once)
+        first = await host.prompt(**acp_params(request(session, "first", "T1")))
+        assert failed and not store.failed and not store.has_event_type("turn/duration")
+        assert first.field_meta["messageDisplay"]["durationMs"] >= 0
+        second = await host.prompt(**acp_params(request(session, "second", "T2")))
+        assert first.stop_reason == second.stop_reason == "end_turn"
+        _, updates = await page(host, tmp_path, sid)
+        assert [u["_meta"]["turnId"] for u in updates
+                if u["sessionUpdate"] == "user_message_chunk"] == ["T1", "T2"]
+        assert [u["_meta"]["turnId"] for u in updates if "durationMs" in u["_meta"]] == ["T2"]
+    finally:
         await host.aclose()
 
 
