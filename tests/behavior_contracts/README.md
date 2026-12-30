@@ -19,7 +19,8 @@ uv run --no-sync pytest tests/behavior_contracts -q \
 | permission_controls_real_external_write × allow/deny | 文件位于模拟 HOME 内、会话工作区外；收到真实权限 RPC 后才回答；批准后真实写，拒绝不写 |
 | cancel_waiting_for_permission_does_not_write | 审批等待中取消，收到 cancelled 终态后晚到批准不能复活；下一轮仍可运行 |
 | cancel_before_model_tool_delivery_has_no_side_effect | 模型请求到达同步屏障后取消，未返回工具调用不产生写入 |
-| published_artifact_is_real_and_delivered × standard/display | 真实 write_file + publish_artifact，两种连接都检查工具结果、路径和会话归属。仅开启展示扩展时额外检查主交付事件、文件大小及 SHA256 |
+| published_artifact_is_real_and_delivered × standard/display | 真实 write_file + publish_artifact，两种连接都检查工具结果、路径和会话归属、主交付事件、文件大小及 SHA256 |
+| script_artifact_is_delivered_without_publish × standard/display | 真实 execute_code 写文件并输出路径，不调用 publish_artifact，检查同一工具的完成通知、文件路径和 SHA256 |
 | completed_session_survives_process_restart | 写入完成后 kill 真实进程，启动新 PID 并 session/load，再用真实 read_file 读回 |
 | two_concurrent_sessions_keep_workspaces_and_results_separate | 同进程两会话并发写同名文件；磁盘内容和各会话通知不串用 |
 | restore_rejects_wrong_workspace_without_mutating_files | 重启后用错误 cwd 恢复必须拒绝，再使用正确 cwd 恢复；不在错误目录创建业务文件 |

@@ -10262,7 +10262,8 @@ async def test_acp_prompt_response_reports_turn_token_total(tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_acp_registry_failure_preserves_successful_turn(tmp_path, monkeypatch):
+@pytest.mark.parametrize("display_updates", [False, True])
+async def test_acp_registry_failure_preserves_successful_turn(tmp_path, monkeypatch, display_updates):
     from box_agent.agent import Agent
     from box_agent.events import ArtifactEvent, SubAgentEvent
 
@@ -10290,7 +10291,8 @@ async def test_acp_registry_failure_preserves_successful_turn(tmp_path, monkeypa
     )
     conn = DummyConn()
     agent = BoxACPAgent(conn, config, DoneLLM(), [], "system")
-    await initialize_display_host(agent)
+    if display_updates:
+        await initialize_display_host(agent)
     session = await agent.new_session(
         **acp_params(SimpleNamespace(cwd=str(tmp_path), field_meta={"session_mode": "general"}))
     )

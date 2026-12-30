@@ -463,34 +463,43 @@ sys.exit(1)
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("standalone", [False, True])
 async def test_sandbox_python_uses_uv_when_ensurepip_is_unavailable(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
+    standalone: bool,
 ) -> None:
     python_path = tmp_path / "sandbox" / "venv" / "bin" / "python"
+    monkeypatch.setenv("EXPECT_STANDALONE", str(int(standalone)))
     _write_python_executable(python_path, """
-import sys
+import os, sys
 from pathlib import Path
 args = sys.argv[1:]
+if os.environ["EXPECT_STANDALONE"] == "1":
+    assert args.pop(0) == "-I"
 if args == ["-c", "import pip"]:
     sys.exit(0 if (Path(__file__).parent / "pip-ready").exists() else 1)
 print("No module named ensurepip", file=sys.stderr)
 sys.exit(1)
 """, monkeypatch)
-    uv_path = tmp_path / "bin" / "uv"
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    uv_path = tmp_path / ".local" / "bin" / ("uv.exe" if os.name == "nt" else "uv")
     _write_python_executable(uv_path, """
-import sys
+import os, sys
 from pathlib import Path
+if os.environ["EXPECT_STANDALONE"] == "1":
+    assert sys.argv.pop(1) == "--no-config"
 assert sys.argv[1:3] == ["pip", "install"]
 python = Path(sys.argv[sys.argv.index("--python") + 1])
 (python.parent / "pip-ready").touch()
 """, monkeypatch)
+    uv_path.chmod(uv_path.stat().st_mode | 0o111)
     monkeypatch.setattr(
         jupyter_tool.shutil,
         "which",
-        lambda *_args, **_kwargs: str(uv_path),
+        lambda *_args, **_kwargs: None if standalone else str(uv_path),
     )
-    env = SandboxEnvironment(base_dir=tmp_path / "sandbox")
+    env = SandboxEnvironment(base_dir=tmp_path / "sandbox", standalone=standalone)
     env.python_path = python_path
 
     await env._ensure_pip_available(None, None)
@@ -792,6 +801,54 @@ async def test_first_explicit_install_targets_only_the_standalone_venv(tmp_path,
     monkeypatch.setattr(SandboxEnvironment, "install_packages", install)
     result = await jupyter_tool.InstallPythonPackagesTool(tool).execute(["example"])
     assert result.success and installed == [["example"]]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("frozen", [False, True])
+async def test_standalone_explicit_install_bootstraps_missing_pip_offline(tmp_path, monkeypatch, frozen):
+    import venv
+    import zipfile
+
+    _clear_python_runtime_env(monkeypatch)
+    monkeypatch.setattr(jupyter_tool, "SANDBOX_BASE_DIR", tmp_path / "sandbox")
+    monkeypatch.setattr(jupyter_tool, "IS_FROZEN", frozen)
+    # A minimal candidate supplies the kernel entry point but no site-wide pip.
+    seed = SandboxEnvironment(tmp_path / "seed")
+    venv.EnvBuilder(with_pip=False, symlinks=os.name != "nt").create(seed.venv_dir)
+    packages = next(seed.venv_dir.rglob("site-packages"))
+    (packages / "ipykernel_launcher.py").touch()
+    monkeypatch.setattr(jupyter_tool, "standalone_python_candidates", lambda: [seed.python_path])
+    monkeypatch.setenv("PIP_NO_INDEX", "1")
+    monkeypatch.setenv("PIP_CONFIG_FILE", os.devnull)
+    monkeypatch.setenv("PIP_FIND_LINKS", str(tmp_path))
+    with zipfile.ZipFile(tmp_path / "tabulate-0.1-py3-none-any.whl", "w") as wheel:
+        wheel.writestr("tabulate.py", "marker = 42\n")
+        wheel.writestr("tabulate-0.1.dist-info/METADATA", "Metadata-Version: 2.1\nName: tabulate\nVersion: 0.1\n")
+        wheel.writestr("tabulate-0.1.dist-info/WHEEL", "Wheel-Version: 1.0\nRoot-Is-Purelib: true\nTag: py3-none-any\n")
+        wheel.writestr("tabulate-0.1.dist-info/RECORD", "")
+
+    tool = JupyterSandboxTool()
+    tool.auto_prepare_python = True
+    env = tool._get_sandbox_env()
+    await env.ensure_ready(provision=False)
+    initial = await jupyter_tool.probe_python(str(env.python_path), ["pip"], isolated=True)
+    assert initial["missing_modules"] == ["pip"]
+    installer = jupyter_tool.InstallPythonPackagesTool(tool)
+    if frozen:
+        denied = await installer.execute(["not-allowed"])
+        assert not denied.success and "PACKAGE_NOT_ALLOWED" in denied.error
+        assert not list(env.venv_dir.rglob("pip/__init__.py"))
+    else:
+        with monkeypatch.context() as patch:
+            patch.setattr(SandboxEnvironment, "_ensure_pip_available", AsyncMock(side_effect=RuntimeError("failed")))
+            failed = await installer.execute(["tabulate"])
+            assert not failed.success and "PIP_UNAVAILABLE" in failed.error
+    result = await installer.execute(["tabulate"])
+    assert result.success, result.error
+    installed = await jupyter_tool.probe_python(str(env.python_path), ["pip", "tabulate"], isolated=True)
+    original = await jupyter_tool.probe_python(str(seed.python_path), ["pip", "tabulate"], isolated=True)
+    assert installed["status"] == "ready"
+    assert original["missing_modules"] == ["pip", "tabulate"]
 
 
 @pytest.mark.asyncio

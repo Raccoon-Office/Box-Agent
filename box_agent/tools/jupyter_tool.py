@@ -1048,10 +1048,11 @@ class SandboxEnvironment:
         on_progress: Any,
         env: dict[str, str] | None,
     ) -> None:
+        python = [str(self.python_path)]
+        if self.standalone:
+            python.append("-I")
         proc = await _create_sandbox_process(
-            str(self.python_path),
-            "-c",
-            "import pip",
+            *python, "-c", "import pip",
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
             env=env,
@@ -1067,7 +1068,7 @@ class SandboxEnvironment:
         if on_progress:
             on_progress("Sandbox Python: bootstrapping pip...")
         proc = await _create_sandbox_process(
-            str(self.python_path), "-m", "ensurepip", "--upgrade",
+            *python, "-m", "ensurepip", "--upgrade",
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
             env=env,
@@ -1080,7 +1081,18 @@ class SandboxEnvironment:
         ensurepip_error = stderr.decode(errors="replace")[:500]
 
         if proc.returncode != 0:
-            uv_path = shutil.which("uv", path=(env or os.environ).get("PATH"))
+            if self.standalone:
+                # Do not launch a workspace shim from PATH during standalone setup.
+                dirs = [Path.home() / ".local" / "bin"]
+                if os.name != "nt":
+                    dirs.extend([Path("/opt/homebrew/bin"), Path("/usr/local/bin"), Path("/usr/bin")])
+                executable = "uv.exe" if os.name == "nt" else "uv"
+                paths = [d / executable for d in dirs]
+                uv_path = await asyncio.to_thread(
+                    lambda: next((p for p in paths if p.is_file() and os.access(p, os.X_OK)), None)
+                )
+            else:
+                uv_path = shutil.which("uv", path=(env or os.environ).get("PATH"))
             if uv_path is None:
                 raise RuntimeError(
                     "Failed to bootstrap pip for sandbox Python with ensurepip, "
@@ -1088,7 +1100,8 @@ class SandboxEnvironment:
                     f"{ensurepip_error}"
                 )
             proc = await _create_sandbox_process(
-                uv_path,
+                str(uv_path),
+                *(["--no-config"] if self.standalone else []),
                 "pip",
                 "install",
                 "--python",
@@ -1112,7 +1125,7 @@ class SandboxEnvironment:
                 )
 
         proc = await _create_sandbox_process(
-            str(self.python_path), "-c", "import pip",
+            *python, "-c", "import pip",
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
             env=env,
@@ -1179,7 +1192,18 @@ class SandboxEnvironment:
         if self._bundled_override and not self._explicit_python:
             return await self._runtime_python_install(packages, enforce_allowlist=IS_FROZEN)
 
-        if IS_FROZEN and not self._explicit_python:
+        if self.standalone:
+            if IS_FROZEN and (blocked := self._blocked_runtime_packages(packages)):
+                return False, self._package_not_allowed_message(blocked)
+            # A usable kernel need not have pip. Bootstrap only on an explicit install.
+            try:
+                await self._ensure_pip_available(None, None)
+            except (RuntimeError, OSError):
+                return False, (
+                    "PIP_UNAVAILABLE: Prepare pip in the standalone environment "
+                    "or configure BOX_AGENT_SANDBOX_PYTHON."
+                )
+        elif IS_FROZEN and not self._explicit_python:
             return await self._frozen_install(packages)
 
         proc = await _create_sandbox_process(
@@ -2885,6 +2909,8 @@ class InstallPythonPackagesTool(Tool):
                 return ToolResult(success=False, error=f"Python installation failed ({type(exc).__name__}).")
         names = ", ".join(packages)
         if not ok:
+            if detail.startswith(("PACKAGE_NOT_ALLOWED:", "PIP_UNAVAILABLE:")):
+                return ToolResult(success=False, error=detail)
             reason = "No matching distribution" if "No matching distribution" in detail else (
                 "pip timed out" if "timed out" in detail else "pip failed"
             )

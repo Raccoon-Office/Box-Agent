@@ -11,14 +11,17 @@ agent may omit this field and send the original notifications unconditionally.
 
 The extension carries additional `tool_call_update` records for activity, progress,
 model snapshots, usage, compaction, follow-up suggestions, teams, sub-agents,
-artifacts and search. Some have no matching tool start. Others supplement a
+and search. Some have no matching tool start. Others supplement a
 completed tool. Real tool starts, results and errors are independent of this
 setting. Do not discard a tool result based on its ID or `rawOutput.type`.
 
 Omission defaults to off except for the existing Raccoon desktop handshakes.
 Explicit `false`, disabled or invalid declarations and unsupported versions override
 that fallback. See the [handshake examples](acp-sdk-0.12.md#展示事件协商).
-The structured display examples below assume the extension is enabled.
+[File delivery](../ARTIFACT_PROTOCOL.md) is independent of this setting. Both
+modes receive `artifact` updates on the originating tool and child artifacts
+as `sub_agent_progress` with `event: "artifact"` on the parent tool. Other
+structured display examples below assume the extension is enabled.
 
 ## Rendering model
 

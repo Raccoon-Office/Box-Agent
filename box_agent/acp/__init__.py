@@ -7938,7 +7938,10 @@ class BoxACPAgent:
                             )
                             log.debug("artifact/payload", session_id=session_id, tool_call_id=art.tool_call_id, payload=artifact_meta)
                             try:
-                                await _send_display(art.tool_call_id, artifact_meta)
+                                # File delivery belongs to the real tool, independent of display preferences.
+                                await self._send(
+                                    session_id, turn_id, update_tool_call(art.tool_call_id, raw_output=artifact_meta),
+                                )
                             except Exception as exc:
                                 log.exception("artifact/send_error", exc, session_id=session_id, tool_call_id=art.tool_call_id, payload=artifact_meta)
 
@@ -8158,7 +8161,10 @@ class BoxACPAgent:
                                     progress["event"] = type(inner).__name__
                             log.debug("sub_agent/progress", session_id=session_id, tool_call_id=tid, progress=progress)
                             try:
-                                await _send_display(tid, progress)
+                                if isinstance(inner, ArtifactEvent):
+                                    await self._send(session_id, turn_id, update_tool_call(tid, raw_output=progress))
+                                else:
+                                    await _send_display(tid, progress)
                             except Exception as exc:
                                 log.exception("sub_agent/send_error", exc, session_id=session_id, tool_call_id=tid)
 

@@ -46,7 +46,7 @@ SDK 包版本与 ACP 线协议版本是两回事：`initialize.protocolVersion` 
 
 - 仅接受整数版本 1。显式传 `false`、`{"version":1,"enabled":false}`、未知版本或错误类型都会关闭扩展，连接仍可正常对话。
 - 未声明时默认关闭。兼容现有小浣熊桌面端的两种握手。直连时 `_meta.hostClientInfo` 中的 `platform` 以 `desktop-` 开头且 `channel` 为 `official`。云端会话使用 `clientInfo.name = raccoon-work-desktop` 并携带 `_meta.deviceApprovalRelay = true`。显式声明优先。识别结果只决定展示通知，不授予工具权限。
-- 扩展涵盖模型活动、进度、完整输出、用量、上下文压缩、建议追问、专家团和子代理进度、产物与搜索的附加通知。真实工具结果按原样发送，即使其 `rawOutput.type` 与展示事件同名。建议追问还需开启会话选项 `_meta.followUpSuggestions`。未协商时不会为建议追问额外请求模型。
+- 扩展涵盖模型活动、进度、完整输出、用量、上下文压缩、建议追问、专家团和子代理进度、搜索的附加通知。两种连接均保留[文件交付](../ARTIFACT_PROTOCOL.md)。主任务发送 `artifact`，子任务沿用父工具的 `sub_agent_progress`（`event=artifact`）。真实工具结果按原样发送，即使其 `rawOutput.type` 与展示事件同名。建议追问还需开启会话选项 `_meta.followUpSuggestions`。未协商时不会为建议追问额外请求模型。
 - 需要读取 `turn_usage` 等结构化通知的宿主应显式声明。客户端连接旧版 Agent 时若响应缺少该能力，仍按旧版实际发送的事件处理。切换程序后重建 ACP 连接即可，无需迁移会话。详见[事件格式](host-progress-events.md#display-update-negotiation)。
 
 ## Python 执行环境
@@ -59,7 +59,7 @@ SDK 包版本与 ACP 线协议版本是两回事：`initialize.protocolVersion` 
 
 1. 优先使用宿主指定的 `BOX_AGENT_SANDBOX_PYTHON`，兼容旧版 `BOX_AGENT_BUNDLED_PYTHON`。只要指定了路径，即使路径失效，也不会触发自动探测。未指定路径时优先使用已预装的 `$BOX_AGENT_HOME/sandbox/venv`。
 2. 复用 `$BOX_AGENT_HOME/sandbox/standalone/venv`。首次使用时，先在常见系统安装目录查找带有 `venv` 和 `ipykernel` 的 Python 3.10 至 3.14，再尝试运行 Box-Agent 的 Python。自动探测跳过工作区、虚拟环境变量和任意 `PATH` 条目。单设 `BOX_AGENT_PYTHON` 只用于 shell。
-3. 用找到的解释器创建专用虚拟环境，通过 `.pth` 文件复用本地已安装的依赖，验证内核可以导入后再开放使用。首次准备不联网、不安装软件包，也不改写系统或宿主环境。额外安装依赖仍需明确调用安装工具。已运行的内核继续使用原环境。
+3. 用找到的解释器创建专用虚拟环境，通过 `.pth` 文件复用本地已安装的依赖，验证内核可以导入后再开放使用。首次准备不联网、不安装软件包，也不改写系统或宿主环境。仅在明确调用 `install_python_packages` 时才检查安装器。缺少 pip 时，优先使用解释器自带的 `ensurepip`，再尝试常见安装目录中的 uv。打包版继续限制允许安装的包名。准备失败只影响本次安装。已运行的内核继续使用原环境。
 
 如果本机没有可用的内核，或专用目录不可写，本次工具会报告 `RUNTIME_NOT_READY`，会话仍可继续。[打包的 Agent](../PRODUCTION_GUIDE.md) 可执行文件本身不能作为 Python 解释器。仅有基础 Python 时，可选择以下部署方式。
 
