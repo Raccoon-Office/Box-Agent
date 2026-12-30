@@ -555,7 +555,8 @@ class McpAppsACP:
             if method == "mcp/apps/resource":
                 from box_agent.tools.mcp_apps import McpAppError
                 from box_agent.tools.mcp_loader import (
-                    is_mcp_app_resource_not_found, read_mcp_app_resource, resolve_mcp_app_tool,
+                    current_mcp_app_binding, is_mcp_app_resource_not_found,
+                    read_mcp_app_resource, resolve_mcp_app_tool,
                 )
                 uri = _string(params.get("uri"), limit=2048)
                 initial_ui = uri == snapshot["resourceUri"]
@@ -617,7 +618,13 @@ class McpAppsACP:
                     uri = tool.mcp_ui_resource_uri
                     result = await read(uri, fallback=True)
                 self._assert_current(session_id, state)
-                self._resolve(params)
+                # Delivery can use the original withdrawn connection. Recheck
+                # the exact saved grant and permissions, never admit another read.
+                _, _, current_snapshot = self._history(params)
+                if current_snapshot != snapshot or current_mcp_app_binding(
+                    snapshot["serverName"], allowed_connectors, returning_resource=True,
+                ) != binding:
+                    raise _error("APP_BINDING_EXPIRED")
                 if initial_ui:
                     # Host-owned metadata; never trust a server-supplied resolved URI.
                     return {**result, "resolvedResourceUri": uri}
@@ -690,7 +697,7 @@ class McpAppsACP:
             allowed_connector_ids=frozenset,
         )
         self._assert_current(session_id, state)
-        if current_mcp_app_binding(server, frozenset) != binding:
+        if current_mcp_app_binding(server, frozenset, returning_resource=True) != binding:
             raise _error("APP_BINDING_EXPIRED")
         return {**result, "headerBinding": lease}
 

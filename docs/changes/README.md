@@ -388,6 +388,13 @@ or host schema migration is required.
 - [Live updates](../integration/acp-sdk-0.12.md#标准插件运行时更新) protect admitted
   calls and reject stale writes. `busy` can accompany partial success; observe the
   actual resources before retrying. A failed read is not an empty source.
+- [PR #610](https://github.com/Raccoon-Office/Box-Agent/pull/610) extends this
+  protection to on-demand removal and replacement from the desktop host.
+  With local `installed.json`, each extension stdio connection owns a verified
+  program copy until it closes. Use `PLUGIN_DATA` for persistence. Withdrawal
+  hides tools immediately and preserves authorized replies without adding a
+  model turn. Ship the Agent before enabling in-task replacement or removal
+  in the desktop host. Roll the host back first to preserve in-flight reads.
 - See `tests/test_standard_plugin_import.py`, `tests/test_standard_plugin_projection.py`,
   `tests/test_standard_plugin_mcp_reconcile.py` and `tests/test_acp_standard_plugin.py`.
   Source tests do not establish packaged Windows or cloud deployment compatibility.

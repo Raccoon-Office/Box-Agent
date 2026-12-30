@@ -6,6 +6,7 @@ import hashlib
 import json
 import os
 import re
+from contextlib import AbstractAsyncContextManager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
@@ -18,7 +19,8 @@ from .mcp_bootstrap import (
     is_managed_search_default,
 )
 from .standard_plugin_projection import (
-    PluginFileReader, enabled_installations, standard_plugin_resource, standard_plugins_enabled,
+    PluginFileReader, enabled_installations, plugin_launch_snapshot,
+    standard_plugin_resource, standard_plugins_enabled,
 )
 
 
@@ -55,6 +57,10 @@ class ResolvedMcpServer:
     standard_cloud: dict | None = None
 
     @property
+    def installed_plugin(self) -> bool:
+        return self.owner == "standard-plugin" and Path(self.source_path).name == "installed.json"
+
+    @property
     def binds_standard_apps(self) -> bool:
         # Older hosts published just the activation. This restricts reuse of saved
         # calls; it does not confer package identity, slots or read-only access.
@@ -82,6 +88,7 @@ class ResolvedMcpSources:
 
 
 plugin_mcp_io = PluginFileReader(limit=4, timeout=1.0)
+_installed_launch_workers = PluginFileReader(limit=4, timeout=1.0)
 _legacy_cloud_io = PluginFileReader(limit=2, timeout=0.5)
 
 
@@ -391,6 +398,47 @@ def mcp_credential_key(owner: str, reference: str) -> str | tuple[str, str]:
     return (owner, reference) if owner == "user" else reference
 
 
+def _bind_installed_server(server: dict, root: Path, data: Path) -> dict:
+    variables = {"PLUGIN_ROOT": str(root), "PLUGIN_DATA": str(data)}
+
+    def bind(value: str) -> str:
+        # Substitute once, even if the user's profile path itself contains a token.
+        return re.sub(r"\$\{(PLUGIN_ROOT|PLUGIN_DATA)\}", lambda m: variables[m[1]], value)
+
+    return {
+        **server,
+        "command": str(Path(bind(server["command"]))),
+        "cwd": str(Path(bind(server.get("cwd", "${PLUGIN_ROOT}")))),
+        **({"args": [bind(arg) for arg in server["args"]]} if "args" in server else {}),
+        "env": {**{k: bind(v) for k, v in server.get("env", {}).items()}, **variables},
+    }
+
+
+def installed_stdio(definition: ResolvedMcpServer) -> AbstractAsyncContextManager[dict]:
+    """Bind only this stdio process to a private copy. Keep the catalog identity stable."""
+    from box_agent.plugins.installed import snapshot_extension
+
+    def prepare(directory: str) -> dict:
+        index = Path(definition.source_path)
+        package = definition.standard_package
+        if not definition.installed_plugin or not package or standard_plugin_resource("mcp.json") != index:
+            raise ValueError("Unavailable local plugin registration")
+        projected_stdio_cwd(definition)
+        activation = definition.config[_ACTIVATION_KEY]
+        root = Path(directory).resolve(strict=True) / "root"
+        plan = snapshot_extension(index.parent.parent, package["id"], activation, root)
+        server = plan["mcpServers"].get(definition.name)
+        original = index.parent / "packages" / package["id"]
+        data = original / "data"
+        if (not server or plan["version"] != package["version"]
+                or {**_bind_installed_server(server, original / "root", data), _ACTIVATION_KEY: activation}
+                != definition.config):
+            raise ValueError("Local plugin definition changed before launch")
+        return _bind_installed_server(server, root, data)
+
+    return plugin_launch_snapshot(_installed_launch_workers, "box-local-plugin-", prepare)
+
+
 def _installed_servers(
     index: Path, names: frozenset[str] | None, *, strict: bool,
 ) -> tuple[dict[str, dict], frozenset[str]]:
@@ -401,21 +449,11 @@ def _installed_servers(
     for row in rows:
         plan = row["plan"]
         directory = index.parent / "packages" / row["id"]
-        variables = {"PLUGIN_ROOT": str(directory / "root"), "PLUGIN_DATA": str(directory / "data")}
-
-        def bind(value: str) -> str:
-            # Substitute once, even if the user's profile path itself contains a token.
-            return re.sub(r"\$\{(PLUGIN_ROOT|PLUGIN_DATA)\}", lambda m: variables[m[1]], value)
-
         for name, server in plan["mcpServers"].items():
             if selected is not None and name.casefold() not in selected:
                 continue
             result[name] = {
-                **server,
-                "command": str(Path(bind(server["command"]))),
-                "cwd": str(Path(bind(server.get("cwd", "${PLUGIN_ROOT}")))),
-                **({"args": [bind(arg) for arg in server["args"]]} if "args" in server else {}),
-                "env": {**{k: bind(v) for k, v in server.get("env", {}).items()}, **variables},
+                **_bind_installed_server(server, directory / "root", directory / "data"),
                 _ACTIVATION_KEY: row["activation"],
                 _PACKAGE_KEY: {"id": row["id"], "version": row["version"], "slots": plan.get("slots", [])},
             }

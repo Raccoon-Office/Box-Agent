@@ -5,9 +5,11 @@ import asyncio
 import os
 import re
 import stat
+import tempfile
 import threading
-from collections.abc import Callable
-from concurrent.futures import Future, TimeoutError as FutureTimeout
+from collections.abc import AsyncIterator, Callable
+from concurrent.futures import Future, ThreadPoolExecutor, TimeoutError as FutureTimeout
+from contextlib import asynccontextmanager
 from pathlib import Path
 from time import monotonic
 from typing import Literal, TypeVar
@@ -70,6 +72,42 @@ class PluginFileReader:
             self._slots.release()
             raise OSError("standard-plugin: filesystem unavailable") from error
         return pending
+
+
+# Only private temporary copies reach this executor, never the program source.
+_cleanup_worker = ThreadPoolExecutor(max_workers=1, thread_name_prefix="plugin-cleanup")
+
+
+@asynccontextmanager
+async def plugin_launch_snapshot(
+    workers: PluginFileReader, prefix: str, prepare: Callable[[str], dict],
+) -> AsyncIterator[dict]:
+    """Own the copy until stdio closes, including cancellation during an off-loop copy."""
+    def build() -> tuple[tempfile.TemporaryDirectory, dict]:
+        directory = tempfile.TemporaryDirectory(prefix=prefix)
+        try:
+            return directory, prepare(directory.name)
+        except BaseException:
+            directory.cleanup()
+            raise
+
+    pending = await workers.submit(build)
+    try:
+        directory, spec = await asyncio.wrap_future(pending)
+    except asyncio.CancelledError:
+        # Cancel unstarted copies. A running writer owns cleanup until it finishes,
+        # even if the caller's event loop has already closed.
+        def discard(done: Future) -> None:
+            if not done.cancelled() and done.exception() is None:
+                _cleanup_worker.submit(done.result()[0].cleanup)
+
+        if not pending.cancel():
+            pending.add_done_callback(discard)
+        raise
+    try:
+        yield spec
+    finally:
+        await asyncio.shield(asyncio.get_running_loop().run_in_executor(_cleanup_worker, directory.cleanup))
 
 
 def standard_plugins_enabled() -> bool:

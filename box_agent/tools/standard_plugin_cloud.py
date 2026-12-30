@@ -1,11 +1,8 @@
 """Linux user-resource layout and launch boundary for standard cloud plugins."""
 from __future__ import annotations
 
-import asyncio
 from collections.abc import AsyncIterator, Callable
-from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import asynccontextmanager
-from functools import partial
 import hashlib
 import os
 from pathlib import Path
@@ -17,7 +14,7 @@ from typing import TYPE_CHECKING
 
 from box_agent.plugins.standard_package import inspect_standard_plugin, needs_cloud_version_retry
 
-from .standard_plugin_projection import PluginFileReader
+from .standard_plugin_projection import PluginFileReader, plugin_launch_snapshot
 
 if TYPE_CHECKING:
     from .mcp_sources import ResolvedMcpServer
@@ -26,8 +23,6 @@ if TYPE_CHECKING:
 # A stalled volume must not consume prompt workers. A running copy retains its
 # worker through the source recheck even if the caller has already timed out.
 _launch_workers = PluginFileReader(limit=4, timeout=1.0)
-# Only local temporary copies reach this executor, never the cloud volume.
-_cleanup_worker = ThreadPoolExecutor(max_workers=1, thread_name_prefix="cloud-cleanup")
 
 
 def cloud_layout(user: Path, system: Path) -> Path:
@@ -242,35 +237,13 @@ def _launch_spec(definition: ResolvedMcpServer, root: Path) -> dict:
     }
 
 
-def _prepare(definition: ResolvedMcpServer, still_published: Callable[[], bool]) -> tuple[tempfile.TemporaryDirectory, dict]:
-    directory = tempfile.TemporaryDirectory(prefix="box-cloud-plugin-")
-    try:
-        spec = _launch_spec(definition, _snapshot_root(directory.name))
-        if not still_published():
-            raise ValueError("Cloud plugin activation changed before launch")
-        return directory, spec
-    except BaseException:
-        directory.cleanup()
-        raise
-
-
 @asynccontextmanager
 async def cloud_stdio(definition: ResolvedMcpServer, still_published: Callable[[], bool]) -> AsyncIterator[dict]:
-    """Own the copy until stdio closes, including cancellation during an off-loop copy."""
-    pending = await _launch_workers.submit(partial(_prepare, definition, still_published))
-    try:
-        directory, spec = await asyncio.wrap_future(pending)
-    except asyncio.CancelledError:
-        # Cancel unstarted copies. A running writer owns cleanup until it finishes,
-        # even if the caller's event loop has already closed.
-        def discard(done: Future) -> None:
-            if not done.cancelled() and done.exception() is None:
-                _cleanup_worker.submit(done.result()[0].cleanup)
+    def prepare(directory: str) -> dict:
+        spec = _launch_spec(definition, _snapshot_root(directory))
+        if not still_published():
+            raise ValueError("Cloud plugin activation changed before launch")
+        return spec
 
-        if not pending.cancel():
-            pending.add_done_callback(discard)
-        raise
-    try:
+    async with plugin_launch_snapshot(_launch_workers, "box-cloud-plugin-", prepare) as spec:
         yield spec
-    finally:
-        await asyncio.shield(asyncio.get_running_loop().run_in_executor(_cleanup_worker, directory.cleanup))

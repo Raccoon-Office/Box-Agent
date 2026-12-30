@@ -6567,11 +6567,9 @@ class BoxACPAgent:
             injected = 0
             # Local settings edits only update discovery and the registry.
             # Enqueuing a status while the model is finishing would request another reply.
-            updates = result.get("results", [])
-            if (source == "standard-plugin"
-                    and Path(result.get("configPaths", {}).get(source, "")).name == "installed.json"):
-                updates = []
-            for item in updates:
+            for item in result.get("results", []):
+                if item.pop("_localPluginEdit", False):
+                    continue
                 name = item.get("name", "")
                 if not name:
                     continue
