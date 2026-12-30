@@ -548,7 +548,8 @@ def _retain_display_data(event: dict[str, Any], summary: bool) -> None:
         # Keep the same optional facts as full load. Lists only need message boundaries.
         event["data"] = {key: data[key] for key in ("turnId", "taskId", "skillInvocations") if key in data}
     elif not summary and kind == "tool/call":
-        event["data"] = {"callId": data.get("callId")}
+        # Replay needs the resolved identity, never the execution arguments.
+        event["data"] = {key: data[key] for key in ("callId", "name", "tool_id", "server_name") if key in data}
     elif not summary and kind == "mcp-app/snapshot":
         # Keep only public marker inputs. Never retain results, arguments or server bindings.
         public = {key: data[key] for key in ("toolCallId", "resourceUri", "auxPane", "preferredDisplayMode")

@@ -337,6 +337,100 @@ async def test_replay_rejects_unbound_skill_facts_and_drops_revised_turns(tmp_pa
 
 
 @pytest.mark.asyncio
+async def test_routed_mcp_identity_matches_live_across_replays(tmp_path, monkeypatch):
+    from tests.test_acp_mcp_apps import environment
+
+    def flight(updates):
+        return [u for u in updates if u.get("toolCallId") == "flights-original"
+                and (u["sessionUpdate"] == "tool_call" or u.get("status") == "completed")]
+
+    async with environment(tmp_path, monkeypatch, interface_version=2) as (host, conn, _, _, sid, record):
+        start, result = flight(conn.updates)
+        identity = {k: start["_meta"][k] for k in ("toolName", "toolId", "serverName") if k in start["_meta"]}
+        assert identity["toolName"] != "call_tool" and identity["serverName"] == "flight-fixture"
+        path = host._sessions[sid].agent.session_log.path
+        original, calls = path.read_bytes(), record.read_bytes()
+        _, updates = await page(host, tmp_path, sid)
+        assert path.read_bytes() == original and record.read_bytes() == calls
+        pages = [flight(updates)]
+        for method, meta in [(host.load_session, {}), (host.resume_session, {"replayFromTurnId": "initial-turn"})]:
+            conn.updates.clear()
+            await method(str(tmp_path), sid, **meta)
+            pages.append(flight(conn.updates))
+        for replay_start, replay_result in pages:
+            assert replay_start["title"] == identity["toolName"]
+            assert identity.items() <= replay_start["_meta"].items()
+            assert "tool_ref" in replay_start["rawInput"]
+            for key in ("tool_name", "server_name"):
+                assert replay_result["_meta"][key] == result["_meta"][key]
+            assert "rawOutput" not in replay_result
+            assert replay_result["_meta"]["mcpApp"] == result["_meta"]["mcpApp"]
+
+
+@pytest.mark.asyncio
+async def test_page_tool_identity_scoped_to_declaration_and_public_fields(tmp_path):
+    from box_agent.session_log import read_session_snapshot
+
+    host = adapter(tmp_path, CaptureLLM())
+    try:
+        sid = (await host.new_session(str(tmp_path))).session_id
+        log = host._sessions[sid].agent.session_log
+
+        def question(tid):
+            log.append("user/message", {"role": "user", "content": tid, "input_facts": {
+                "id": tid, "blocks": [{"type": "text", "text": tid}],
+            }}, surface_op="append")
+
+        def declare():
+            log.append("assistant/message", {"message": {"role": "assistant", "content": "", "tool_calls": [
+                {"id": "same", "type": "function", "function": {"name": "call_tool", "arguments": {"ref": "a"}}},
+            ]}}, surface_op="append")
+
+        def call(name):
+            log.append("tool/call", {"callId": "same", "name": name, "server_name": name + "-host",
+                                     "tool_id": name + "-id", "arguments": {"secret": "private-execution"}})
+
+        def finish(name):
+            log.append("tool/result", {
+                "message": {"role": "tool", "name": name, "content": "error", "tool_call_id": "same"},
+                "result": {"success": False, "server_name": "old", "rawOutput": "private-result"},
+            }, surface_op="append")
+
+        question("T1")
+        declare()
+        finish("fallback")
+        declare()
+        call("first")
+        finish("alias")
+        question("T2")
+        declare()
+        call("ambiguous")
+        call("other")
+        finish("ambiguous")
+        declare()
+        call("pending")
+        log.flush()
+
+        _, events = read_session_snapshot(log.path.parent)
+        assert "private-execution" not in json.dumps(events)
+        _, latest = await page(host, tmp_path, sid, count=1)
+        _, older = await page(host, tmp_path, sid, count=1, cursor="T2")
+        assert "private-" not in json.dumps(latest + older)
+        _, ambiguous, failed, pending = latest
+        assert ambiguous["title"] == "call_tool" and "toolName" not in ambiguous["_meta"]
+        assert failed["status"] == "failed" and "server_name" not in failed["_meta"]
+        assert pending["title"] == "pending" and pending["_meta"]["toolId"] == "pending-id"
+        assert pending["_meta"]["serverName"] == "pending-host"
+        _, fallback, failed, first, result = older
+        assert fallback["title"] == "fallback" and fallback["_meta"]["serverName"] == "old"
+        assert failed["status"] == "failed" and failed["_meta"]["tool_name"] == "fallback"
+        assert first["title"] == "first" and first["rawInput"] == {"ref": "a"}
+        assert result["_meta"]["server_name"] == "first-host"
+    finally:
+        await host.aclose()
+
+
+@pytest.mark.asyncio
 async def test_page_replays_public_app_markers_after_mcp_shutdown(tmp_path, monkeypatch):
     from tests.test_acp_mcp_apps import environment
     from box_agent.tools.mcp_loader import MCPServerConnection
@@ -1435,4 +1529,35 @@ async def test_overlapping_pages_and_failed_send_preserve_running_model_ids(tmp_
         release.set()
         proceed.set()
         await asyncio.gather(*tasks, return_exceptions=True)
+        await host.aclose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("call, expected", [
+    ({"name": "other"}, {"toolName": "other"}),
+    ({"name": "search", "tool_id": "different"}, {"toolName": "search", "toolId": "different"}),
+    ({"server_name": "other"}, {"serverName": "other"}),
+    ({"name": "search"}, {"toolName": "search", "serverName": "web", "toolId": "id"}),
+])
+async def test_replay_only_completes_consistent_tool_identities(tmp_path, call, expected):
+    host = adapter(tmp_path, CaptureLLM())
+    try:
+        sid = (await host.new_session(str(tmp_path))).session_id
+        log = host._sessions[sid].agent.session_log
+        log.append("user/message", {"role": "user", "content": "query", "input_facts": {
+            "id": "T1", "blocks": [{"type": "text", "text": "query"}],
+        }}, surface_op="append")
+        log.append("assistant/message", {"message": {"role": "assistant", "content": "", "tool_calls": [
+            {"id": "a", "type": "function", "function": {"name": "call_tool", "arguments": {}}},
+        ]}}, surface_op="append")
+        log.append("tool/call", {"callId": "a", **call})
+        log.append("tool/result", {
+            "message": {"role": "tool", "name": "search", "content": "ok", "tool_call_id": "a"},
+            "result": {"success": True, "server_name": "web", "tool_id": "id"},
+        }, surface_op="append")
+        log.flush()
+        _, (_, start, end) = await page(host, tmp_path, sid)
+        assert {k: v for k, v in start["_meta"].items() if k in {"toolName", "serverName", "toolId"}} == expected
+        assert ("server_name" in end["_meta"]) == ("serverName" in expected and "toolName" in expected)
+    finally:
         await host.aclose()

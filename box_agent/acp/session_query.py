@@ -3,6 +3,8 @@
 import base64
 import re
 import stat
+from bisect import bisect_right
+from collections import Counter
 from collections.abc import Callable
 from datetime import datetime, timezone
 from pathlib import Path
@@ -142,8 +144,66 @@ def replay_skill_usage(session_id, receipts, anchors, hidden_inputs, checkpoint,
     return skill_usage
 
 
+def _tool_identity(name, data):
+    fields = {"toolName": name, "toolId": data.get("tool_id"), "serverName": data.get("server_name")}
+    return {key: value for key, value in fields.items() if isinstance(value, str) and value.strip()}
+
+
+def replay_tool_identities(events, history, checkpoint):
+    """Join each displayed assistant batch to its own effective execution records."""
+    identities = {}
+    for seq, message, _ in history:
+        checkpoint()
+        if message.role != "assistant" or not message.tool_calls:
+            continue
+        counts = Counter(call.id for call in message.tool_calls)
+        calls, results = {}, {}
+        # Revisions can leave gaps in seq. Call IDs can recur even within a turn.
+        start = bisect_right(events, seq, key=lambda event: event["seq"])
+        for i in range(start, len(events)):
+            checkpoint()
+            event = events[i]
+            kind, data = event["type"], event["data"]
+            if kind in {"assistant/message", "turn/binding", "turn/start", "turn/end", "surface/reset"}:
+                break
+            if kind == "user/message" and (data.get("input_facts") or {}).get("kind") != "user_supplement":
+                break
+            if kind == "tool/call":
+                key = data.get("callId")
+                if isinstance(key, str) and key in counts:
+                    calls[key] = data if key not in calls else None
+            elif kind == "tool/result" and event.get("surfaceOp") == "append" and not data.get("surfaceDerived"):
+                key = data["message"].get("tool_call_id")
+                if isinstance(key, str) and key in counts:
+                    results[key] = event if key not in results else None
+
+        for key, count in counts.items():
+            checkpoint()
+            call = calls.get(key, {})
+            result = results.get(key, {})
+            if count != 1 or call is None or result is None:
+                continue
+            data = result.get("data", {})
+            fallback = data.get("result") or {}
+            primary = _tool_identity(call.get("name"), call)
+            secondary = _tool_identity(data.get("message", {}).get("name"), fallback)
+            # A reused call ID alone cannot establish that partial identities
+            # belong together. Only fill gaps when all shared fields agree.
+            shared = primary.keys() & secondary.keys()
+            identity = primary or secondary
+            if shared and all(primary[k] == secondary[k] for k in shared):
+                identity = secondary | primary
+            if identity:
+                identities[seq, key] = identity
+                if result and "serverName" in identity and "toolName" in identity:
+                    identities[result["seq"], key] = {
+                        "tool_name": identity["toolName"], "server_name": identity["serverName"],
+                    }
+    return identities
+
+
 def history_updates(seq, message, saved_data, replay_device_inputs, replay_turn_id, replay_status,
-                    request_id=None, image_store=None, *, checkpoint=None, skill_usage=None):
+                    request_id=None, image_store=None, *, checkpoint=None, skill_usage=None, tool_identities=None):
     updates = []
     record = message.input_facts or {}
     origin_kind = record.get("kind") if replay_device_inputs else None
@@ -186,7 +246,11 @@ def history_updates(seq, message, saved_data, replay_device_inputs, replay_turn_
         for call in message.tool_calls or []:
             if checkpoint is not None:
                 checkpoint()
-            updates.append(start_tool_call(call.id, call.function.name, raw_input=call.function.arguments))
+            identity = (tool_identities or {}).get((seq, call.id), {})
+            update = start_tool_call(call.id, identity.get("toolName", call.function.name),
+                                     raw_input=call.function.arguments)
+            update.field_meta = identity
+            updates.append(update)
     elif message.role == "tool":
         result = saved_data.get("result", {})
         failed = bool(saved_data.get("error")) or result.get("success") is False
@@ -194,12 +258,14 @@ def history_updates(seq, message, saved_data, replay_device_inputs, replay_turn_
                                         raw_output=(result.get("rawOutput")
                                                     if message.name == "delegate_to_code_agent" else None),
                                         content=[tool_content(text_block(str(message.content)))]))
+        updates[-1].field_meta = (tool_identities or {}).get((seq, message.tool_call_id))
     if skill_usage is not None:
         updates.append(update_tool_call(f"turn-usage-replay-{seq}", raw_output=skill_usage))
     for index, update in enumerate(updates):
         if checkpoint is not None:
             checkpoint()
         update.field_meta = {
+            **(update.field_meta or {}),
             "replay": True, "eventId": f"{seq}:{index}",
             "turnStatus": replay_status.get(replay_turn_id, "interrupted"),
         }
@@ -393,6 +459,7 @@ def history_page(
     first = starts[start][0] if start < end else len(history)
     stop = starts[end][0] if end < len(starts) else len(history)
     page = history[first:stop]
+    tool_identities = replay_tool_identities(active, page, checkpoint)
     skill_usage = replay_skill_usage(handle, receipts, anchors, hidden_inputs, checkpoint, page=page)
     for seq, message, data in page:
         checkpoint()
@@ -402,7 +469,7 @@ def history_page(
             boundary = next(boundaries, None)
         for update in history_updates(
             seq, message, data, False, replay_id, statuses, request_id, image_store=images, checkpoint=checkpoint,
-            skill_usage=skill_usage.get(seq),
+            skill_usage=skill_usage.get(seq), tool_identities=tool_identities,
         ):
             # Only pagination defers the missing-end fallback until after I/O.
             # A persisted turn/end (including an explicit interruption) wins.

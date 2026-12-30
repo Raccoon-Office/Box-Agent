@@ -86,7 +86,7 @@ from box_agent.acp.session_deletion import (
 )
 from box_agent.acp.session_query import (
     _DEVICE_INPUT_KINDS, _DEVICE_RUNTIME_INPUT_KINDS, _encoded_handle, _handle,
-    history_page, history_updates, list_saved, replay_anchors, replay_skill_usage,
+    history_page, history_updates, list_saved, replay_anchors, replay_skill_usage, replay_tool_identities,
 )
 from box_agent.acp.session_protocol import (
     TitleAgentCapabilities, TitleInitializeResponse, TitleSessionCapabilities, register_session_routes,
@@ -4224,10 +4224,11 @@ class BoxACPAgent:
                     })
                 history = [item for item in history if item[0] >= starts[0]]
             skill_usage = replay_skill_usage(session_id, receipts, anchors, hidden_inputs, checkpoint)
-            return history, replay_status, sorted(anchors.items()), skill_usage
+            identities = replay_tool_identities(events, history, checkpoint)
+            return history, replay_status, sorted(anchors.items()), skill_usage, identities
 
         try:
-            history, replay_status, turn_anchors, skill_usage = await run_session_write(
+            history, replay_status, turn_anchors, skill_usage, identities = await run_session_write(
                 state.agent.session_log, prepare_history,
             )
             log.info("session/replay", session_id=session_id, request_id=request_id,
@@ -4242,11 +4243,12 @@ class BoxACPAgent:
                     anchor = next(anchors, None)
                 assert replay_turn_id is not None
                 args = (seq, message, saved_data, replay_device_inputs, replay_turn_id, replay_status, request_id)
+                metadata = dict(skill_usage=skill_usage.get(seq), tool_identities=identities)
                 if (message.input_facts or {}).get("images"):
                     updates = await run_session_io(history_updates, *args, image_store=state.agent.image_context.store,
-                                                   skill_usage=skill_usage.get(seq))
+                                                   **metadata)
                 else:
-                    updates = history_updates(*args, skill_usage=skill_usage.get(seq))
+                    updates = history_updates(*args, **metadata)
                 for update in updates:
                     call_id = getattr(update, "tool_call_id", None)
                     if isinstance(call_id, str) and getattr(update, "raw_output", None) is None:

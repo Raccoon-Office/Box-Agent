@@ -168,8 +168,8 @@ Session Log JSONL
 | 输入图片 | user_message_chunk | 通过 `imageIndex` 从保留的图片 blob 恢复 `image` 内容；丢失时发送占位文本 |
 | 输入中保存的 image_tool 准备结果 | tool_call、tool_call_update | 恢复当时的调用参数、结果和完成状态，不重新处理图片 |
 | assistant/message 的正文 | agent_message_chunk | 保存的完整正文作为文本发送，不复现原始 token 分片 |
-| assistant/message 的 tool_calls | tool_call | `id → toolCallId`，`function.name → title`，参数对象 `function.arguments → rawInput` |
-| tool/result | tool_call_update | 关联原 toolCallId，结果转换为文本内容；保存的 error 或 `result.success=false` 对应 failed，否则 completed |
+| assistant/message 的 tool_calls | tool_call | `id → toolCallId`，标题优先使用同批次工具执行记录中的真实名称，缺失时沿用 `function.name`。可选身份字段为 `_meta.toolName/toolId/serverName`，参数对象 `function.arguments → rawInput` |
+| tool/result | tool_call_update | 关联原 toolCallId，MCP 结果可附带 `_meta.tool_name` 和 `_meta.server_name`。结果转换为文本内容；保存的 error 或 `result.success=false` 对应 failed，否则 completed |
 | turn/skill_usage | tool_call_update | 原始输入之后附加一条 `rawOutput.type = "turn_usage"` 的 v3 技能明细。同轮补充输入不增加回执或页边界。 |
 
 技能明细用于展示。按原 `turnId` 合并有效日志中的成功回执，以 `invocationId` 去重。返回 `acpSessionId`、`turnId`、`skills`、`skillInvocations` 和可用的 `taskId`。回放沿用历史 `eventId` 规则，传入的 `replayRequestId` 随通知返回。客户端按轮替换历史快照。不要再次执行工具、累计用量或触发结算。
