@@ -373,7 +373,9 @@ def test_absent_case_metadata_keeps_acp_defaults(tmp_path: Path) -> None:
     assert session["cwd"] == str((attempt / "workspace").resolve())
     assert session["_meta"]["filesystemPolicy"]["allowedDirectories"] == []
     assert prompt["_meta"] == {"title": "acp", "turnId": "eval-acp-normal-turn-1"}
-    assert "clientCapabilities" not in sent[0]["params"]
+    assert sent[0]["params"]["clientCapabilities"] == {
+        "_meta": {"boxAgentDisplayUpdates": {"version": 1}},
+    }
 
 
 def test_effect_evaluation_runs_after_original_attempt_is_terminal(

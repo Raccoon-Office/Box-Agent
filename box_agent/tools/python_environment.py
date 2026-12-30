@@ -8,6 +8,7 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 from pathlib import Path
 from typing import Mapping
 
@@ -49,7 +50,26 @@ def python_candidates(runtime_env: Mapping[str, str], workspace: str | None = No
     return candidates
 
 
-async def probe_python(path: str, modules: list[str] | None = None) -> dict:
+def standalone_python_candidates() -> list[Path]:
+    """Only auto-launch known installations, never a workspace venv, shim or arbitrary PATH entry."""
+    candidates = []
+    if os.name == "nt":
+        for variable, suffix in (("ProgramFiles", ""), ("LocalAppData", "Programs/Python")):
+            root = Path(os.environ.get(variable, ""))
+            if root.is_absolute():
+                candidates.extend(root / suffix / f"Python3{minor}/python.exe" for minor in range(14, 9, -1))
+    else:
+        candidates.extend([Path("/opt/homebrew/bin/python3"), Path("/usr/local/bin/python3")])
+        # The macOS /usr/bin stub can prompt to install developer tools.
+        if sys.platform != "darwin":
+            candidates.append(Path("/usr/bin/python3"))
+    if not getattr(sys, "frozen", False) and sys.executable:
+        # ipykernel is a required dependency of the Python distribution of Box-Agent.
+        candidates.append(Path(sys.executable))
+    return [p for p in dict.fromkeys(candidates) if p.is_absolute() and p.is_file() and os.access(p, os.X_OK)]
+
+
+async def probe_python(path: str, modules: list[str] | None = None, *, isolated: bool = False) -> dict:
     """Run one short-lived process, without installing or importing host fallback packages."""
     modules = list(dict.fromkeys(["ipykernel_launcher", *(modules or [])]))
     if len(modules) > 21 or any(not re.fullmatch(r"[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*", m)
@@ -73,7 +93,7 @@ print(json.dumps({'version': sys.version.split()[0], 'missing_modules': missing,
     proc = None
     try:
         proc = await asyncio.create_subprocess_exec(
-            str(python), "-E", "-B", "-c", code, json.dumps(modules),
+            str(python), "-I" if isolated else "-E", "-B", "-c", code, json.dumps(modules),
             cwd=str(python.parent),
             stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
             **({"creationflags": subprocess.CREATE_NO_WINDOW} if os.name == "nt" else {}),

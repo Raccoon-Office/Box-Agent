@@ -6,9 +6,20 @@ must compare with the current target branch: compatibility, migration,
 security, release, rollback, and follow-up constraints. It is not a changelog
 of every commit.
 
+## 2026-12-30 — ACP display update negotiation
+
+Standard clients can interpret a display-only tool update as a failed tool.
+[Display events](../integration/host-progress-events.md#display-update-negotiation)
+now require a versioned capability or a [legacy Raccoon desktop handshake](../integration/acp-sdk-0.12.md#展示事件协商).
+Hosts consuming usage snapshots should opt in, as the evaluation runner does.
+The capability does not change tool permissions, actual results or stored history.
+Check `tests/test_acp_wire_fields.py` and the desktop progress timeout tests.
+Reverting the ACP change restores unconditional display events and the risk of
+spurious tool errors on standard clients.
+
 ## 2026-12-30 — Expert Skills on demand
 
-On the `5f3a3e24` baseline, expert session creation could reject an enabled
+On the `bec1d687` baseline, expert session creation could reject an enabled
 desktop plugin or a missing tool. [Expert sessions](../integration/expert-packages.md)
 now use ordinary Skill lookup at read time. Hosts supporting older runtimes can
 keep their dependency sync error handling. New runtimes no longer emit that

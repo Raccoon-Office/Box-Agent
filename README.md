@@ -505,7 +505,7 @@ shared runtime or cancel other sessions. Tool execution retains its existing
 cooperative cancellation behavior; cancelling a turn does not roll back tool
 side effects that have already occurred.
 
-Box Agent supports the [Agent Communication Protocol](https://github.com/nichochar/agent-client-protocol) for embedding in editors and apps.
+Box Agent supports the [Agent Client Protocol](https://agentclientprotocol.com/) for embedding in editors and apps.
 
 Hosts can explicitly inspect one standard package with `box-agent-acp --inspect-standard-plugin <selected-directory>` in source or frozen runtimes. This prints a JSON resource plan; it does not install, authorize, or start anything. See the [host contract and portable echo fixture](examples/standard-plugins/standard-echo/README.md).
 
@@ -520,6 +520,15 @@ Hosts can explicitly inspect one standard package with `box-agent-acp --inspect-
   }
 }
 ```
+
+**Alma on macOS**
+
+Start a build that supports [display update negotiation](docs/integration/host-progress-events.md#display-update-negotiation) directly. Standard ACP hosts receive chat text and real tool results without extra tool cards for model output or usage.
+
+1. From this checkout, run `uv sync --frozen --extra runtime` and print the command path with `printf '%s\n' "$PWD/.venv/bin/box-agent-acp"`. Keep this checkout available, or use the absolute path of an installed build with the same capability.
+2. Add a custom ACP provider in Alma. Set the command to that path and leave arguments empty. If you already signed in to 商汤小浣熊, you can set the provider's `BOX_AGENT_HOME` to the absolute path printed by `printf '%s\n' "$HOME/Library/Application Support/office-raccoon/agent"`. This shares the desktop sign-in, model configuration and local session storage. Leave it unset to use Box-Agent's own profile.
+3. Leave the Python path unset for automatic setup. Box-Agent prepares a private environment on the first Python call and reuses it across connections. Products that manage their own Python can [supply an interpreter](docs/integration/acp-sdk-0.12.md#python-执行环境).
+4. Refresh models, enable `default`, and start a fresh connection. Ask for a plain reply, then run `pwd`. Only the second turn should show a tool card. Next, ask it to run `print(6 * 7)` via `execute_code` and verify that the tool card shows success and the output `42`.
 
 **Standalone Runtime** — for Electron apps and other hosts:
 

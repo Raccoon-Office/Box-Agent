@@ -28,6 +28,61 @@ SDK 包版本与 ACP 线协议版本是两回事：`initialize.protocolVersion` 
   当界面与 Agent 不在同一机器时，本地 `file://` 不会自动成为云电脑可读文件；
   下一阶段须先准备 Agent 可读资源，再发送引用。
 
+## 展示事件协商
+
+每个 ACP 连接在 `initialize` 时协商一次。普通客户端可直接启动 `box-agent-acp`。正文、思考、真实工具的开始与成功或失败结果、权限请求、取消和历史回放沿用原协议。额外的展示通知也借用 `tool_call_update`，但可能没有对应的工具开始事件，或在真实工具完成后追加。只向支持该约定的客户端发送这些通知。
+
+需要展示通知的客户端按 [ACP 自定义能力约定](https://agentclientprotocol.com/protocol/v1/extensibility) 发送以下参数。
+
+```json
+{"protocolVersion":1,"clientCapabilities":{"_meta":{"boxAgentDisplayUpdates":{"version":1}}}}
+```
+
+在响应的 `agentCapabilities` 中读取结果。这里的 `version` 是展示扩展版本，`enabled` 表示本连接是否启用。
+
+```json
+{"_meta":{"boxAgentDisplayUpdates":{"version":1,"enabled":true}}}
+```
+
+- 仅接受整数版本 1。显式传 `false`、`{"version":1,"enabled":false}`、未知版本或错误类型都会关闭扩展，连接仍可正常对话。
+- 未声明时默认关闭。兼容现有小浣熊桌面端的两种握手。直连时 `_meta.hostClientInfo` 中的 `platform` 以 `desktop-` 开头且 `channel` 为 `official`。云端会话使用 `clientInfo.name = raccoon-work-desktop` 并携带 `_meta.deviceApprovalRelay = true`。显式声明优先。识别结果只决定展示通知，不授予工具权限。
+- 扩展涵盖模型活动、进度、完整输出、用量、上下文压缩、建议追问、专家团和子代理进度、搜索的附加通知。两种连接均保留[文件交付](../ARTIFACT_PROTOCOL.md)。主任务发送 `artifact`，子任务沿用父工具的 `sub_agent_progress`，保留文件交付（`event=artifact`）和写入回执（`event=tool_result`，带 `fileChangesVersion`）。真实工具结果按原样发送，即使其 `rawOutput.type` 与展示事件同名。建议追问还需开启会话选项 `_meta.followUpSuggestions`。未协商时不会为建议追问额外请求模型。
+- 需要读取 `turn_usage` 等结构化通知的宿主应显式声明。客户端连接旧版 Agent 时若响应缺少该能力，仍按旧版实际发送的事件处理。切换程序后重建 ACP 连接即可，无需迁移会话。详见[事件格式](host-progress-events.md#display-update-negotiation)。
+
+## Python 执行环境
+
+`execute_code` 在独立 Python 进程中运行，需要能启动 `ipykernel`。Python 的选择与展示事件协商无关。建议为每个产品设置[独立的状态目录](../isolated-runtime-profile.md)，避免意外共用登录信息、会话和环境。
+
+### 普通 ACP 客户端
+
+通过 Python 包或源码启动 `box-agent-acp` 时，通常只需配置启动命令。连接和普通对话不会启动 Python 探测。首次调用 `execute_code` 或明确调用 `install_python_packages` 时，按以下顺序选择环境。
+
+1. 优先使用宿主指定的 `BOX_AGENT_SANDBOX_PYTHON`，兼容旧版 `BOX_AGENT_BUNDLED_PYTHON`。只要指定了路径，即使路径失效，也不会触发自动探测。未指定路径时优先使用已预装的 `$BOX_AGENT_HOME/sandbox/venv`。
+2. 复用 `$BOX_AGENT_HOME/sandbox/standalone/venv`。首次使用时，先在常见系统安装目录查找带有 `venv` 和 `ipykernel` 的 Python 3.10 至 3.14，再尝试运行 Box-Agent 的 Python。自动探测跳过工作区、虚拟环境变量和任意 `PATH` 条目。单设 `BOX_AGENT_PYTHON` 只用于 shell。
+3. 用找到的解释器创建专用虚拟环境，通过 `.pth` 文件复用本地已安装的依赖，验证启动模块及 `ipykernel.kernelapp` 可导入后再开放使用。候选失败时继续尝试下一个解释器。已创建的独立环境失效时，保留原目录，改用同级 `venv-recovery`。两个目录都不可用时可显式指定 Python。首次准备不联网、不安装软件包，也不改写系统或宿主环境。仅在明确调用 `install_python_packages` 时才检查安装器。缺少 pip 时，优先使用解释器自带的 `ensurepip`，再尝试常见安装目录中的 uv。独立环境不读取 pip 配置文件或外部安装目标，请通过 `PIP_INDEX_URL`、`PIP_PROXY` 等环境变量传入镜像或代理。打包版继续限制允许安装的包名。准备失败只影响本次安装。已运行的内核继续使用原环境。
+
+如果本机没有可用的内核，或专用目录不可写，本次工具会报告 `RUNTIME_NOT_READY`，会话仍可继续。[打包的 Agent](../PRODUCTION_GUIDE.md) 可执行文件本身不能作为 Python 解释器。仅有基础 Python 时，可选择以下部署方式。
+
+- **产品已有 Python**。启动时将 `BOX_AGENT_SANDBOX_PYTHON` 设为已安装 `ipykernel` 的可执行文件绝对路径。只对该子进程设置，更新后重建连接。
+- **产品希望预装固定版本**。可在安装阶段用仓库锁定的依赖准备专用环境。将 `BOX_AGENT_HOME` 设为该产品新建的绝对目录，再从仓库根目录运行以下命令。若目标环境已存在，应先检查它，无需覆盖。
+
+```bash
+venv="${BOX_AGENT_HOME:?请先设置产品的独立目录}/sandbox/venv"
+test ! -e "$venv" &&
+  UV_PROJECT_ENVIRONMENT="$venv" uv sync --frozen --no-default-groups --extra runtime --no-install-project
+```
+
+使用源码或 Python 包启动时，向 Agent 传入相同的 `BOX_AGENT_HOME` 即可发现这个环境。使用[打包的 Agent](../PRODUCTION_GUIDE.md) 时，显式传入 `BOX_AGENT_SANDBOX_PYTHON`，指向该环境中的 `bin/python`（Windows 为 `Scripts\python.exe`）。构建产物需匹配目标系统和架构。不要把构建机器上的虚拟环境路径写进客户端。
+
+### 由产品管理会话环境
+
+宿主能构造 `session/new` 时，也可在会话级提供环境。声明 Python 运行环境或运行环境回调后，由宿主负责准备。即使返回未就绪，Agent 也不会改用自动探测。小浣熊桌面端和云端会话保留原有流程。
+
+- **启动会话时已就绪**。在 `_meta.envContext.runtimes.python` 传入 `{"ready":true,"path":"/opt/product/python/bin/python","sandboxPath":"/opt/product/python/bin/python"}`。用产品实际路径替换示例，其中 `sandboxPath` 指定执行代码的解释器。
+- **支持按需准备环境**。实现运行环境回调后，在 `_meta.hostCapabilities` 声明 `{"runtimeEnvironment":1}`，检查响应 `_meta.capabilities.runtimeEnvironmentVersions` 包含 `1`。执行前，Agent 通过 `_session/runtime_environment` 查询 `capability=python`、`action=status`。就绪时返回 `{"status":"ready","env":{"BOX_AGENT_SANDBOX_PYTHON":"/opt/product/python/bin/python"}}`。尚未准备好就返回实际状态，安装由宿主按其授权流程处理。
+
+**接入验收**。新建连接，要求调用一次 `execute_code` 执行 `print(6 * 7)`，核对同一工具调用的 `status=completed` 和输出 `42`。若出现 `RUNTIME_NOT_READY`，检查启动进程的环境、专用解释器和宿主返回的状态。`pwd` 成功或对话正常结束都无法证明这次 Python 调用成功。
+
 ## Skill 自进化开关
 
 支持此扩展的 Box-Agent 在 `initialize` 响应的 `_meta.selfEvolve` 中返回协议版本与当前配置的默认值。宿主可据此初始化两个独立开关。旧运行时或插件配置无效时可能缺少该字段，宿主可隐藏开关并继续正常对话。
@@ -361,7 +416,7 @@ Windows 模拟与 Windows 原生进程检查分别报告；正式平台验证需
 ## Context compaction display notice (2026-11-27)
 
 After `SummarizationEvent` confirms that the compacted surface was committed,
-ACP sends a display-only `tool_call_update` with a stable per-event `toolCallId`
+ACP sends hosts with display updates enabled a `tool_call_update` with a stable per-event `toolCallId`
 (`context-compaction-<run event ID>`), `status: "completed"`, and this `rawOutput`:
 
 ```json

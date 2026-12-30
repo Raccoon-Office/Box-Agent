@@ -1,6 +1,6 @@
 """Producer receipts coexist with parallel scripts and version-checked host history."""
 
-from tests.acp_helpers import acp_params
+from tests.acp_helpers import acp_params, initialize_display_host
 from acp.schema import SessionNotification
 import asyncio
 import base64
@@ -490,6 +490,7 @@ async def test_acp_native_revisions_keep_delivery_policy_without_workspace_snaps
     )
     conn = Connection()
     adapter = BoxACPAgent(conn, config, Model(), [], 'system')
+    await initialize_display_host(adapter)
     session = await adapter.new_session(**acp_params(SimpleNamespace(cwd=str(tmp_path), field_meta={
         'session_mode': 'code_agent',
     })))

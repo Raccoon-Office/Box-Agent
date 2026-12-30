@@ -397,6 +397,7 @@ async def _exchange(
             "method": "initialize",
             "params": {
                 "clientInfo": {"name": "box-agent-eval", "version": "1.0"},
+                "clientCapabilities": {"_meta": {"boxAgentDisplayUpdates": {"version": 1}}},
                 "protocolVersion": 1,
             },
         },

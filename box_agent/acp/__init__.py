@@ -67,7 +67,7 @@ from acp import (
     update_tool_call,
 )
 from acp.agent.connection import AgentSideConnection
-from acp.schema import AgentCapabilities, Implementation, McpCapabilities, PromptCapabilities
+from acp.schema import AgentCapabilities, ClientCapabilities, Implementation, McpCapabilities, PromptCapabilities
 from acp.schema import LoadSessionResponse, SessionInfoUpdate, UserMessageChunk
 from acp.schema import (
     CloseSessionResponse, ResumeSessionResponse, SessionCapabilities,
@@ -494,6 +494,33 @@ def _injected_marker(text: str, injection_id: str | None = None) -> str:
     if injection_id:
         return f"[Injected:{injection_id}] {text}"
     return f"[Injected] {text}"
+
+
+_DISPLAY_UPDATES = "boxAgentDisplayUpdates"
+
+
+def _supports_display_updates(
+    capabilities: ClientCapabilities | dict[str, Any] | None,
+    client: Implementation | None,
+    host: ClientInfo | None,
+    *,
+    device_approval_relay: bool,
+) -> bool:
+    """Negotiate the optional Box-Agent tool-update payloads for this connection."""
+    meta = capabilities.get("_meta") if isinstance(capabilities, dict) else getattr(capabilities, "field_meta", None)
+    if isinstance(meta, dict) and _DISPLAY_UPDATES in meta:
+        declaration = meta[_DISPLAY_UPDATES]
+        if not isinstance(declaration, dict) or declaration.get("enabled", True) is not True:
+            return False
+        version = declaration.get("version")
+        return type(version) is int and version == 1
+
+    # Older desktop builds identify their local host or cloud approval relay
+    # during initialize. An explicit declaration always overrides this fallback.
+    return bool(
+        (host and host.platform.startswith("desktop-") and host.channel == "official")
+        or (device_approval_relay and getattr(client, "name", None) == "raccoon-work-desktop")
+    )
 
 
 def _meta_bool(meta: Any, *keys: str) -> bool:
@@ -1673,6 +1700,7 @@ class BoxACPAgent:
         self._close_lock = asyncio.Lock()
         self._device_delegation_receiver = False
         self._device_approval_relay = False
+        self._display_updates_enabled = False
         self._client_info: ClientInfo | None = None
         self._memory = memory_manager
         self._hooks = hooks
@@ -2122,7 +2150,7 @@ class BoxACPAgent:
 
     @_with_request_org
     async def initialize(
-        self, protocol_version: int, client_capabilities: Any = None,
+        self, protocol_version: int, client_capabilities: ClientCapabilities | dict[str, Any] | None = None,
         client_info: Implementation | None = None, **meta: Any,
     ) -> InitializeResponse:
         meta = request_metadata(meta)
@@ -2133,8 +2161,10 @@ class BoxACPAgent:
             isinstance(receiver, dict) and type(receiver.get("version")) is int
             and receiver["version"] == 1
         )
-        if isinstance(meta, dict):
-            self._client_info = ClientInfo.from_meta(meta.get("host_client_info"))
+        self._client_info = ClientInfo.from_meta(meta.get("host_client_info"))
+        self._display_updates_enabled = _supports_display_updates(
+            client_capabilities, client_info, self._client_info, device_approval_relay=self._device_approval_relay,
+        )
         self._agent_identity = normalize_agent_identity(meta.get("agent_identity"))
         self._input_policy = normalize_input_policy(meta.get("input_policy"))
         if meta.get("input_policy") is not None and self._input_policy is None:
@@ -2144,6 +2174,7 @@ class BoxACPAgent:
         kwargs: dict[str, Any] = dict(
             protocol_version=PROTOCOL_VERSION,
             agent_capabilities=AgentCapabilities(
+                field_meta={_DISPLAY_UPDATES: {"version": 1, "enabled": self._display_updates_enabled}},
                 load_session=True, prompt_capabilities=PromptCapabilities(image=True),
                 session_capabilities=SessionCapabilities(resume=SessionResumeCapabilities(), close=SessionCloseCapabilities()),
             ),
@@ -2739,6 +2770,7 @@ class BoxACPAgent:
         skillhub_search_enabled = False
         skillhub_install_enabled = False
         runtime_environment_enabled = False
+        standalone_python = False
         execution_result_partial = False
         host_operation_cancellation = False
         connector_discovery_requested = False
@@ -2797,9 +2829,8 @@ class BoxACPAgent:
                     ),
                 )
             initial_goal_request = _goal_request_from_meta(meta)
-            follow_up_suggestions_enabled = _meta_bool(
-                meta,
-                "follow_up_suggestions",
+            follow_up_suggestions_enabled = self._display_updates_enabled and _meta_bool(
+                meta, "follow_up_suggestions",
             )
             host_capabilities = meta.get("host_capabilities")
             if isinstance(host_capabilities, dict):
@@ -2838,7 +2869,16 @@ class BoxACPAgent:
                     skillhub_search_enabled
                     and raw_skillhub_install == SKILLHUB_INSTALL_CAPABILITY_VERSION
                 )
-            env_context = EnvContext.from_meta(meta.get("env_context"))
+            raw_context = meta.get("env_context")
+            env_context = EnvContext.from_meta(raw_context)
+            # A declared runtime remains host-owned even when it isn't ready.
+            # Legacy desktop and cloud hosts may omit the runtime capability.
+            runtimes = raw_context.get("runtimes") if isinstance(raw_context, dict) else None
+            standalone_python = not (
+                desktop_host or self._device_approval_relay or is_cloud_runtime()
+                or (isinstance(host_capabilities, dict) and "runtime_environment" in host_capabilities)
+                or (isinstance(runtimes, dict) and "python" in runtimes)
+            )
             try:
                 meta = await prepare_expert_meta(meta)
                 expert_context = ExpertSessionContext.from_meta(meta)
@@ -3446,6 +3486,8 @@ class BoxACPAgent:
                         runtime_environment_tool.runtime_env.update(runtime_tool.runtime_env)
                         runtime_tool.runtime_preparer = runtime_environment_tool.ensure_python
             for tool in tools:
+                if standalone_python and isinstance(tool, JupyterSandboxTool):
+                    tool.auto_prepare_python = True
                 if isinstance(tool, SkillHubInstallTool):
                     tool._skill_loader = session_skill_loader
 
@@ -7052,16 +7094,40 @@ class BoxACPAgent:
                 grant_store=state.grant_store,
             )
 
+        progress_suspended_until: float | None = None
+
+        async def _send_display(
+            tool_call_id: str, payload: dict[str, Any], *, best_effort: bool = False, completed: bool = False,
+        ) -> None:
+            # These are display extensions, including some attached to a real tool.
+            # Real tool starts and results always go directly through _send.
+            nonlocal progress_suspended_until
+            if not self._display_updates_enabled:
+                return
+            update = update_tool_call(tool_call_id, raw_output=payload, status="completed" if completed else None)
+            if not best_effort:
+                await self._send(session_id, turn_id, update)
+                return
+
+            # Bound the work of a slow progress consumer. A timeout suspends
+            # display-only progress for a cooldown, then the next update probes
+            # the host again instead of staying silent for the whole run.
+            loop = asyncio.get_running_loop()
+            if progress_suspended_until is not None:
+                if loop.time() < progress_suspended_until:
+                    return
+                progress_suspended_until = None
+                log.info("session/progress_resumed", session_id=session_id)
+            if not await self._send(session_id, turn_id, update, best_effort=True):
+                progress_suspended_until = loop.time() + self._SESSION_PROGRESS_RETRY_SECONDS
+
         if state.expert_context:
             team_progress = state.expert_context.team_progress_payload()
             if team_progress:
                 progress_id = f"expert-team-progress-{uuid4().hex[:8]}"
                 log.debug("expert_team/progress", session_id=session_id, progress=team_progress)
                 try:
-                    await self._send(
-                        session_id, turn_id,
-                        update_tool_call(progress_id, raw_output=expert_progress(team_progress)),
-                    )
+                    await _send_display(progress_id, expert_progress(team_progress))
                 except Exception as exc:
                     log.exception("expert_team/progress_send_error", exc, session_id=session_id)
 
@@ -7306,22 +7372,6 @@ class BoxACPAgent:
                 payload["current"] = current
             return payload
 
-        progress_suspended_until: float | None = None
-
-        async def _send_progress(update: Any) -> None:
-            # Bound the work of a slow progress consumer. A timeout suspends
-            # display-only progress for a cooldown, then the next update probes
-            # the host again instead of staying silent for the whole run.
-            nonlocal progress_suspended_until
-            loop = asyncio.get_running_loop()
-            if progress_suspended_until is not None:
-                if loop.time() < progress_suspended_until:
-                    return
-                progress_suspended_until = None
-                log.info("session/progress_resumed", session_id=session_id)
-            if not await self._send(session_id, turn_id, update, best_effort=True):
-                progress_suspended_until = loop.time() + self._SESSION_PROGRESS_RETRY_SECONDS
-
         async def _send_turn_usage(current: dict[str, Any] | None = None) -> None:
             payload = _turn_usage_payload(current)
             log.debug(
@@ -7330,7 +7380,7 @@ class BoxACPAgent:
                 turn_id=turn_id,
                 payload=payload,
             )
-            await _send_progress(update_tool_call(usage_tool_call_id, raw_output=payload))
+            await _send_display(usage_tool_call_id, payload, best_effort=True)
 
         async def _send_skill_usage(
             tool_call_id: str,
@@ -7342,10 +7392,7 @@ class BoxACPAgent:
                 tool_call_id=tool_call_id,
                 payload=payload,
             )
-            await self._send(
-                session_id, turn_id,
-                update_tool_call(tool_call_id, raw_output=payload),
-            )
+            await _send_display(tool_call_id, payload)
 
         delivered_explicit_names: set[str] = set()
 
@@ -7440,16 +7487,9 @@ class BoxACPAgent:
                     or not suggestions
                 ):
                     return
-                await self._send(
-                    session_id, turn_id,
-                    update_tool_call(
-                        f"follow-up-suggestions-{uuid4().hex[:8]}",
-                        raw_output={
-                            "type": "follow_up_suggestions",
-                            "turnId": expected_turn_id,
-                            "suggestions": suggestions,
-                        },
-                    ),
+                await _send_display(
+                    f"follow-up-suggestions-{uuid4().hex[:8]}",
+                    {"type": "follow_up_suggestions", "turnId": expected_turn_id, "suggestions": suggestions},
                 )
             except asyncio.CancelledError:
                 log.info(
@@ -7622,15 +7662,11 @@ class BoxACPAgent:
                         case SummarizationEvent():
                             # Emitted only after the compacted surface is committed.
                             # A bounded, display-only notification must not delay the run.
-                            await _send_progress(update_tool_call(
+                            await _send_display(
                                 f"context-compaction-{envelope.event_id}",
-                                status="completed",
-                                raw_output={
-                                    "type": "context_compaction",
-                                    "version": 1,
-                                    "status": "completed",
-                                },
-                            ))
+                                {"type": "context_compaction", "version": 1, "status": "completed"},
+                                completed=True, best_effort=True,
+                            )
 
                         case ProgressEvent(step=s, content=text, activity=activity):
                             payload = {
@@ -7641,9 +7677,7 @@ class BoxACPAgent:
                             if activity:
                                 payload["activity"] = activity
                             log.debug("progress", session_id=session_id, step=s, content=text)
-                            await _send_progress(
-                                update_tool_call(f"agent-progress-{s}", raw_output=payload),
-                            )
+                            await _send_display(f"agent-progress-{s}", payload, best_effort=True)
 
                         case LLMOutputEvent(
                             step=s,
@@ -7673,10 +7707,7 @@ class BoxACPAgent:
                                 finish_reason=finish_reason,
                                 payload=payload,
                             )
-                            await self._send(
-                                session_id, turn_id,
-                                update_tool_call(f"llm-output-{s}", raw_output=payload),
-                            )
+                            await _send_display(f"llm-output-{s}", payload)
                             if _record_token_usage(usage):
                                 await _send_turn_usage()
 
@@ -7686,13 +7717,7 @@ class BoxACPAgent:
                                 "type": "agent_activity_v1",
                                 "step": s,
                             }
-                            await self._send(
-                                session_id, turn_id,
-                                update_tool_call(
-                                    f"agent-activity-{s}",
-                                    raw_output=payload,
-                                ),
-                            )
+                            await _send_display(f"agent-activity-{s}", payload)
 
                         case ToolCallStartEvent(
                             tool_call_id=tid,
@@ -7860,9 +7885,9 @@ class BoxACPAgent:
                             )
                             log.debug("artifact/payload", session_id=session_id, tool_call_id=art.tool_call_id, payload=artifact_meta)
                             try:
+                                # File delivery belongs to the real tool, independent of display preferences.
                                 await self._send(
-                                    session_id, turn_id,
-                                    update_tool_call(art.tool_call_id, raw_output=artifact_meta),
+                                    session_id, turn_id, update_tool_call(art.tool_call_id, raw_output=artifact_meta),
                                 )
                             except Exception as exc:
                                 log.exception("artifact/send_error", exc, session_id=session_id, tool_call_id=art.tool_call_id, payload=artifact_meta)
@@ -7870,7 +7895,7 @@ class BoxACPAgent:
                         case WebSearchEvent(tool_call_id=tid, payload=payload):
                             web_search_payload = {**payload, "type": "web_search"}
                             log.debug("web_search/payload", session_id=session_id, tool_call_id=tid, payload=web_search_payload)
-                            await self._send(session_id, turn_id, update_tool_call(tid, raw_output=web_search_payload))
+                            await _send_display(tid, web_search_payload)
 
                         case ErrorEvent(message=msg, is_fatal=False, error_code="COMPLETION_GATE_UNSATISFIED"):
                             # The reply stands; hosts learn which checks went unmet.
@@ -7954,15 +7979,9 @@ class BoxACPAgent:
                                 and (state.agent.goal is None or state.agent.goal.status != "active")
                             ):
                                 if suggestions:
-                                    await self._send(
-                                        session_id, turn_id,
-                                        update_tool_call(
-                                            f"follow-up-suggestions-{uuid4().hex[:8]}",
-                                            raw_output={
-                                                "type": "follow_up_suggestions",
-                                                "suggestions": suggestions,
-                                            },
-                                        ),
+                                    await _send_display(
+                                        f"follow-up-suggestions-{uuid4().hex[:8]}",
+                                        {"type": "follow_up_suggestions", "suggestions": suggestions},
                                     )
                                 else:
                                     _schedule_follow_up_suggestions(final_content)
@@ -8008,7 +8027,7 @@ class BoxACPAgent:
                             if isinstance(inner, WebSearchEvent):
                                 web_search_payload = {**inner.payload, "type": "web_search"}
                                 log.debug("sub_agent/web_search", session_id=session_id, tool_call_id=tid, payload=web_search_payload)
-                                await self._send(session_id, turn_id, update_tool_call(tid, raw_output=web_search_payload))
+                                await _send_display(tid, web_search_payload)
                                 continue
 
                             # Send structured progress so officev3 can render sub-agent activity
@@ -8089,10 +8108,11 @@ class BoxACPAgent:
                                     progress["event"] = type(inner).__name__
                             log.debug("sub_agent/progress", session_id=session_id, tool_call_id=tid, progress=progress)
                             try:
-                                await self._send(
-                                    session_id, turn_id,
-                                    update_tool_call(tid, raw_output=progress),
-                                )
+                                # Committed writes and deliveries are part of the parent tool's result.
+                                if isinstance(inner, ArtifactEvent) or "fileChangesVersion" in progress:
+                                    await self._send(session_id, turn_id, update_tool_call(tid, raw_output=progress))
+                                else:
+                                    await _send_display(tid, progress)
                             except Exception as exc:
                                 log.exception("sub_agent/send_error", exc, session_id=session_id, tool_call_id=tid)
 

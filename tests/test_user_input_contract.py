@@ -375,7 +375,8 @@ async def test_follow_up_suggestions_use_accepted_request_after_refused_suppleme
         return SimpleNamespace(text='{"suggestions":[]}', duration_ms=0)
 
     monkeypatch.setattr("box_agent.acp.run_lightweight_prompt", capture_suggestions)
-    await client.send_request("initialize", {"protocolVersion": 1, "clientCapabilities": {},
+    await client.send_request("initialize", {"protocolVersion": 1,
+        "clientCapabilities": {"_meta": {"boxAgentDisplayUpdates": {"version": 1}}},
         "_meta": {"input_policy": INPUT_POLICY}})
     session = await client.send_request("session/new", {"cwd": str(tmp_path), "mcpServers": [],
         "_meta": {"followUpSuggestions": True}})

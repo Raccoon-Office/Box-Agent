@@ -67,10 +67,10 @@ async def lab(request, evidence_root):
     await model.start()
     engines = []
 
-    async def create(name='box'):
+    async def create(name='box', *, display_updates=False):
         engine = BoxEngine(root / name, model)
         engines.append(engine)
-        await engine.start()
+        await engine.start(display_updates=display_updates)
         return engine
 
     try:
