@@ -286,6 +286,7 @@ image_refs 的字段：`imageId` 必填，`contentRef,sha256,media_type,messageS
 | 收尾 | `_meta.wrapUp?:{requested,goalIncomplete}` | `{"requested":true,"goalIncomplete":true}` | 保留 |
 | Goal自动续跑 | `_meta.goalAutopilot?:{enabled,continuations,budgetExhausted,noProgressExhausted,noProgressTurns,lastStopReason}` | `{"enabled":true,"continuations":1,"budgetExhausted":false,"noProgressExhausted":false,"noProgressTurns":0,"lastStopReason":"end_turn"}` | 保留 |
 | 错误细节 | `_meta.errorCode?,errorCategory?,errorDetails?` | `{"ok":false,"error":"执行失败","runStatus":"error"}` | 任务登记读写失败仅记入 Agent 本地日志，对话结果按实际执行状态返回 |
+| 网关公开错误 | `_meta.errorDetails.displayOriginal?: true` | `_meta.ok=false`，`_meta.error` 与 `errorDetails.message` 一致 | 仅主对话网关 POST 错误响应明确携带 `X-Raccoon-Error-Display: true` 且文案有效时提供。按纯文本展示一次，保留原业务码，不再翻译或重复拼码。缺省沿用原逻辑。 |
 | 切云回执（目标） | 固定提交无此字段 | 目标 `_meta.cloudHandoff:true` | 待独立功能合入；有效指令与依赖JSON才可触发客户端后续流程 |
 
 注意当前 `waiting_for_user`、内部error可能映射为标准 `end_turn`，必须读取 `_meta`；不能把 `completed` 单字段当作取消/预算完成证明。模型单次finish_reason也不是最外层轮次终态。

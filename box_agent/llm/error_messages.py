@@ -21,6 +21,8 @@ import json
 import re
 from typing import NamedTuple
 
+import httpx
+
 from ..auth import (
     HostedAuthRefreshError,
     HostedAuthRequiredError,
@@ -388,13 +390,39 @@ def gateway_rate_limit(body: object) -> tuple[int, str | None] | None:
     return code, message
 
 
-def _gateway_chat_rate_limit(root: BaseException) -> tuple[int, str | None] | None:
-    if _safe_http_status_code(root) != 429:
-        return None
+def _is_gateway_chat(root: BaseException) -> bool:
     request = _safe_attr(_safe_attr(root, "response"), "request")
-    if _safe_attr(request, "method") != "POST":
+    return _safe_attr(request, "method") == "POST" and is_gateway_chat_url(
+        _safe_str(_safe_attr(request, "url"))
+    )
+
+
+def _gateway_display_message(root: BaseException) -> str | None:
+    """Only the gateway can opt a structured main-chat error into plain text display."""
+    status = _safe_http_status_code(root)
+    if status is None or not 400 <= status < 600 or not _is_gateway_chat(root):
         return None
-    if not is_gateway_chat_url(_safe_str(_safe_attr(request, "url"))):
+    headers = _safe_attr(_safe_attr(root, "response"), "headers")
+    if not isinstance(headers, httpx.Headers) or headers.get("X-Raccoon-Error-Display") != "true":
+        return None
+    body = _safe_attr(root, "body")
+    if not isinstance(body, dict):
+        return None
+    node = body.get("error", body)
+    if not isinstance(node, dict):
+        return None
+    # The SDK also hands us the already unwrapped OpenAI error.
+    field = "details" if node is body and ("details" in node or "biz_code" in node) else "message"
+    message = node.get(field)
+    if not isinstance(message, str) or not message.strip() or len(message) > 2048:
+        return None
+    if any(ord(char) < 32 or ord(char) == 127 for char in message):
+        return None
+    return message.strip()
+
+
+def _gateway_chat_rate_limit(root: BaseException) -> tuple[int, str | None] | None:
+    if _safe_http_status_code(root) != 429 or not _is_gateway_chat(root):
         return None
     return gateway_rate_limit(_safe_attr(root, "body"))
 
@@ -473,6 +501,9 @@ def structured_llm_error(
         "retryable": retryable,
         "requestId": request_id,
     }
+    if main_chat and (public_message := _gateway_display_message(root)):
+        details["message"] = public_message
+        details["displayOriginal"] = True
     if friendly.category == "connection" and details["httpStatus"] is None:
         from .connection_errors import connection_error_details
 
