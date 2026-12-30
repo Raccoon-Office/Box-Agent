@@ -11,6 +11,7 @@ from pathlib import Path
 import sys
 
 from openpyxl import load_workbook
+from openpyxl.formula.tokenizer import Tokenizer, TokenizerError
 from openpyxl.utils import get_column_letter, quote_sheetname, range_boundaries
 
 if __name__ == "__main__":
@@ -220,6 +221,57 @@ def _example_fact(identity, cells, values, review, rules):
     return fact
 
 
+def _summary_reference_hint(cell, header, detail, columns, by, field):
+    """Contrast simple conditional sums with the declared grouping, never decide validity."""
+    formula = cell.value
+    if not isinstance(formula, str) or len(formula) > 2048:
+        return None
+    try:
+        tokens = [t for t in Tokenizer(formula).items if t.type != "WHITE-SPACE"]
+    except (TokenizerError, IndexError, ValueError):
+        return None
+    if len(tokens) != 7 or [t.value for t in tokens[2::2]] != [",", ",", ")"]:
+        return None
+    function = tokens[0].value.upper()
+    if function == "SUMIF(":
+        condition, total = tokens[1], tokens[5]
+    elif function == "SUMIFS(":
+        condition, total = tokens[3], tokens[1]
+    else:
+        return None
+
+    def describe(sheet, column):
+        row = header if sheet is cell.parent else 1
+        label = sheet._cells.get((row, column))
+        text = str(label.value)[:64] if label and label.value is not None else "无表头"
+        return f"{quote_sheetname(sheet.title)}!{get_column_letter(column)}（{text}）"
+
+    differences = []
+    for role, token, key in (("分组", condition, by), ("求和", total, field)):
+        if token.subtype != "RANGE":
+            return None
+        title, _, address = token.value.rpartition("!")
+        sheet = cell.parent
+        if title:
+            title = title.casefold()
+            if title in (detail.title.casefold(), quote_sheetname(detail.title).casefold()):
+                sheet = detail
+            elif title not in (sheet.title.casefold(), quote_sheetname(sheet.title).casefold()):
+                return None
+        try:
+            left, top, right, _ = range_boundaries(address)
+        except ValueError:
+            return None
+        if not left or left != right or left > 16384 or (top is None and ":" not in address):
+            return None
+        expected = columns[key]
+        if sheet is not detail or left != expected:
+            differences.append(f"{role}引用 {describe(sheet, left)}，明细对应列为 {describe(detail, expected)}")
+    if differences:
+        return "。".join(differences) + "。请先按表头核对公式范围，修正后用原规则复验。"
+    return None
+
+
 def _check_rows(book, calculated, options, charts, issues, review):
     path = Path(options["source"])
     detail, key, rules = book[options["sheet"]], options["key"], options["rules"]
@@ -323,6 +375,10 @@ def _check_rows(book, calculated, options, charts, issues, review):
         for label, sums in groups.items():
             for field, value in sums.items():
                 compare(sheet, ids[label], cols, field, label, value, formula=True)
+        for field in group["sum"]:
+            issue = mismatches.get((sheet.title, field, "cell_mismatch"))
+            if issue and (hint := _summary_reference_hint(sheet[issue["cell"]], header, detail, columns, by, field)):
+                issue["reference_hint"] = hint
         result.update(groups=len(groups), summary=group, summary_header=header,
                       summary_columns=[group_labels.get(k, k) for k in cols])
         if len(groups) <= 12 and len(group["sum"]) <= 8:
