@@ -26,6 +26,40 @@ def invoke(tmp_path, *args, rc=0, python=sys.executable):
     return result.stdout
 
 
+def test_line_chart_review_reports_only_data_wholly_outside_an_explicit_axis(tmp_path):
+    from pptx.chart.data import CategoryChartData
+    from pptx.enum.chart import XL_CHART_TYPE
+
+    deck = Presentation()
+    for kind, values, bounds in [
+        (XL_CHART_TYPE.LINE, (0.88, 0.96), (85, 100)),
+        (XL_CHART_TYPE.LINE, (88, 96), (0.85, 1)),
+        (XL_CHART_TYPE.LINE, (0.88, 0.96), (0.85, 1)),
+        (XL_CHART_TYPE.LINE, (0.7, 1.1), (0.85, 1)),
+        (XL_CHART_TYPE.LINE, (0.88, 0.96), (None, None)),
+        (XL_CHART_TYPE.LINE_STACKED, (0.4, 0.5), (0.8, 1)),
+    ]:
+        slide = deck.slides.add_slide(deck.slide_layouts[6])
+        data = CategoryChartData()
+        data.categories = ["A", "B"]
+        data.add_series("Rate", values)
+        if kind == XL_CHART_TYPE.LINE_STACKED:
+            data.add_series("Other", values)
+        chart = slide.shapes.add_chart(kind, Inches(1), Inches(1), Inches(6), Inches(3), data).chart
+        chart.value_axis.minimum_scale, chart.value_axis.maximum_scale = bounds
+        if bounds == (85, 100):
+            # The built-in renderer omits the grouping element for ordinary lines.
+            grouping = chart._chartSpace.xpath(".//c:lineChart/c:grouping")[0]
+            grouping.getparent().remove(grouping)
+    path = tmp_path / "ranges.pptx"
+    deck.save(path)
+    report = json.loads(invoke(tmp_path, DSL / "dsl.py", "verify", path))
+    assert report["ok"]
+    reviews = {item["page"]: item["review"] for item in report["chart_verification"] if "review" in item}
+    assert set(reviews) == {1, 2}
+    assert all(text in reviews[1] for text in ("0.88", "0.96", "85", "100", "纵轴"))
+
+
 def test_exported_rate_is_checked_against_the_adjacent_explicit_division(tmp_path):
     report = Presentation()
     for title in ("进展", "办理情况"):
