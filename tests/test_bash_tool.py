@@ -1306,8 +1306,15 @@ async def test_bash_rejects_invalid_options_before_launch(tmp_path, extra):
     assert set(tool.parameters["properties"]) == {"command", "run_in_background", "service", "lifetime"}
     result = await tool.invoke({"command": "echo bad > unexpected", **extra})
     assert result.raw_output["code"] == "INVALID_TOOL_ARGUMENTS"
+    if "timeout" in extra:
+        assert "Remove the timeout argument" in result.error
+        assert "not executed" in result.error
+        assert result.raw_output["issues"][0]["path"] == "/timeout"
+        assert "unexpected" not in result.error
+    else:
+        assert "Remove the timeout argument" not in result.error
     assert not (tmp_path / "unexpected").exists() and not (tmp_path / "qa.png").exists()
-    assert (await tool.execute("echo ok")).success
+    assert (await tool.invoke({"command": "echo ok"})).success
 
 
 def test_timeout_constructor_requires_positive_foreground_wait():

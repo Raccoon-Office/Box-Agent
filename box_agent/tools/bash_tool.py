@@ -61,6 +61,7 @@ from .pptx_safety import (
     detect_pptx_self_check_bypass,
 )
 from .runtime import bundled_win_bash, managed_python_shell_command
+from .schema_validation import ToolArgumentIssue
 from .shell_inspection import inspect_shell_command
 from .owned_file_cleanup import OwnedFileCleanup
 from .skill_scratch import (
@@ -1394,6 +1395,15 @@ class BashTool(JobAwareTool):
     @property
     def name(self) -> str:
         return "bash"
+
+    def _invalid_arguments_result(self, issues: tuple[ToolArgumentIssue, ...]) -> ToolResult:
+        result = super()._invalid_arguments_result(issues)
+        if result.error and any(i.path == "/timeout" and i.keyword == "additionalProperties" for i in issues):
+            result.error += (
+                "\nThe command was not executed. Remove the timeout argument. "
+                "For a normal command, pass only command. The runtime manages the wait."
+            )
+        return result
 
     @property
     def description(self) -> str:
