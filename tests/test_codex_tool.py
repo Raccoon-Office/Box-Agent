@@ -208,6 +208,17 @@ async def test_no_adapter_or_selection_keeps_the_existing_code_session(tmp_path,
         await host.aclose()
 
 
+@pytest.mark.parametrize("permission", ["default", "unrestricted_filesystem", "full_access"])
+async def test_session_only_advertises_available_assistant_versions(tmp_path, adapter, permission):
+    host = BoxACPAgent(DummyConn(), config(tmp_path, adapter), DummyLLM(), [], "system")
+    try:
+        session = await host.new_session(str(tmp_path), sessionMode="code_agent", permissionMode=permission)
+        expected = [1, 2] if permission == "full_access" else [2]
+        assert session.field_meta["capabilities"]["codeAssistantVersions"] == expected
+    finally:
+        await host.aclose()
+
+
 async def test_codex_returns_final_text_only_and_limits_model_inputs(tmp_path, adapter, caplog, capfd):
     tool = CodeAssistantTool(tmp_path, adapter)
     for args in ({"task": "  "}, {"task": "/logout"}, {"task": "\x1b[2Khide"}, {"task": "x", "mode": "agent-full-access"},
@@ -814,6 +825,7 @@ async def test_explicit_execution_uses_the_assistants_own_tools_and_permissions(
         if permission == "default":
             (tmp_path / "no-modes").touch()
         session = await host.new_session(str(tmp_path), sessionMode="code_agent", permissionMode=permission)
+        assert session.field_meta["capabilities"]["codeAssistantVersions"] == [2]
         result = await host.prompt(session_id=session.session_id, prompt=[text_block("fix plus hidden context")],
                                    codeAssistant=NATIVE, inputContext={"schemaVersion": 1, "userRequest": "fix"})
         assert result.stop_reason == "end_turn"
@@ -980,8 +992,13 @@ async def test_acp_proposal_and_assistant_question_reach_the_host(tmp_path, adap
         await host.aclose()
 
 
-async def test_cli_proposal_and_assistant_question_are_distinct(tmp_path, adapter, monkeypatch, capsys):
-    from box_agent import cli, cli_permissions
+@pytest.mark.parametrize("answers", [("1\r", "2\r"), ("\x1b",), ("1\r", "\x1b"), ("\x04",)])
+async def test_cli_proposal_and_assistant_question_are_distinct(tmp_path, adapter, monkeypatch, capsys, answers):
+    from prompt_toolkit.application import create_app_session
+    from prompt_toolkit.input import create_pipe_input
+    from prompt_toolkit.output import DummyOutput
+
+    from box_agent import cli
     from box_agent.llm.llm_wrapper import LLMClient
 
     parent = _ProposesExecution()
@@ -992,11 +1009,6 @@ async def test_cli_proposal_and_assistant_question_are_distinct(tmp_path, adapte
     settings = config(workspace, adapter)
     settings.agent.system_prompt_path = str(prompt)
     settings.llm.retry.enabled = False
-    typed = iter(["Ask Codex to run tests", "/exit"])
-
-    class Terminal:
-        async def prompt_async(self, *args, **kwargs):
-            return next(typed)
 
     def client_factory(**kwargs):
         client = LLMClient(**kwargs)
@@ -1006,20 +1018,41 @@ async def test_cli_proposal_and_assistant_question_are_distinct(tmp_path, adapte
     monkeypatch.setattr(cli.Config, "get_default_config_path", staticmethod(lambda: prompt))
     monkeypatch.setattr(cli.Config, "from_yaml", staticmethod(lambda _: settings))
     monkeypatch.setattr(cli, "LLMClient", client_factory)
-    monkeypatch.setattr(cli, "PromptSession", lambda **kwargs: Terminal())
     monkeypatch.setattr(cli, "build_cli_env_context", lambda: None)
+    # Inject keystrokes when each real prompt starts. Both the Esc watcher
+    # and all prompts must use the same terminal, including after a stop.
+    keys = ["Ask Codex to run tests\r", *answers, "/exit\r"]
+    prompt_async = cli.PromptSession.prompt_async
+    monkeypatch.setenv("TERM", "xterm")
+    with create_pipe_input() as terminal, create_app_session(input=terminal, output=DummyOutput()):
+        async def type_keys(session, *args, **kwargs):
+            assert session.input is terminal
+            return await prompt_async(session, *args, pre_run=lambda: terminal.send_text(keys.pop(0)), **kwargs)
 
-    inputs = iter(["1", "2"])
-
-    async def select():
-        return next(inputs)
-
-    monkeypatch.setattr(cli_permissions, "_prompt_choice", select)
-    assert await cli.run_agent(workspace, sandbox_mode=False, verify_api=False,
-                               permission_mode="full_access", goal_autopilot_enabled=False) == 0
+        monkeypatch.setattr(cli.PromptSession, "prompt_async", type_keys)
+        monkeypatch.setattr(sys.stdin, "isatty", lambda: True)
+        code = await asyncio.wait_for(cli.run_agent(
+            workspace, sandbox_mode=False, verify_api=False, permission_mode="full_access", goal_autopilot_enabled=False,
+        ), timeout=15)
+        assert code == 0 and not keys
     output = capsys.readouterr().out
-    assert "native response specific:scope" in parent.reply
-    assert "使用自身权限" in output and "test --suite=unit" in output and "Allow exact test" in output
+    assert "使用自身权限" in output and "Goodbye!" in output
+    assert ("Esc pressed" in output) == ("\x1b" in answers)
+    assert (workspace / "task").exists() == (len(answers) == 2)
+    if len(answers) == 2:
+        assert "test --suite=unit" in output and "Allow exact test" in output
+    if answers[-1] == "2\r":
+        assert "native response specific:scope" in parent.reply
+    elif len(answers) == 2:
+        import json
+
+        assert "cancelled" in output
+        assert (workspace / "cancelled").exists()
+        decision = workspace / "decision"
+        if decision.exists():
+            assert json.loads(decision.read_text()) == {"outcome": "cancelled"}
+    else:
+        assert not (workspace / "decision").exists()
 
 
 async def test_cancel_pending_assistant_question_stops_the_host_wait(tmp_path, adapter):

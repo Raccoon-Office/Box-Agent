@@ -3599,7 +3599,11 @@ class BoxACPAgent:
             if host_operation_cancellation:
                 response_meta["capabilities"]["host_operation_cancellation_versions"] = [1]
             if session_mode == "code_agent" and code_assistant_configured(self._config):
-                response_meta["capabilities"]["code_assistant_versions"] = [1, 2]
+                from box_agent.tools.code_assistant_tool import CodeAssistantTool
+
+                legacy = state.agent.tools.get(CodeAssistantTool.name)
+                supports_legacy = isinstance(legacy, CodeAssistantTool) and state.grant_store is not None
+                response_meta["capabilities"]["code_assistant_versions"] = [1, 2] if supports_legacy else [2]
             if connector_discovery is not None:
                 response_meta["capabilities"]["connector_discovery_versions"] = [1]
             skills = (

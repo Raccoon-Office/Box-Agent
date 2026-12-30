@@ -20,7 +20,6 @@ import platform
 import shutil
 import subprocess
 import sys
-import threading
 from collections.abc import Iterator, Mapping
 from contextlib import ExitStack, contextmanager
 from datetime import datetime
@@ -53,6 +52,7 @@ from box_agent.agent_runtime import (
     build_permission_engine,
 )
 from box_agent.cli_renderer import Colors
+from box_agent.cli_input import watch_escape
 from box_agent.agent import (
     Agent,
     GoalState,
@@ -2898,92 +2898,33 @@ async def run_agent(
                     # Reset the shared session cancellation flag for this user turn.
                     agent_session.cancelled = False
 
-                    esc_listener_stop = threading.Event()
-                    esc_cancelled = [False]
+                    def cancel_turn() -> None:
+                        print(f"\n{Colors.BRIGHT_YELLOW}⏹️  Esc pressed, cancelling...{Colors.RESET}")
+                        agent_session.request_cancel()
 
-                    def esc_key_listener():
-                        """Listen for Esc key in a separate thread."""
-                        if platform.system() == "Windows":
-                            try:
-                                import msvcrt
-
-                                while not esc_listener_stop.is_set():
-                                    if msvcrt.kbhit():
-                                        char = msvcrt.getch()
-                                        if char == b"\x1b":  # Esc
-                                            print(f"\n{Colors.BRIGHT_YELLOW}⏹️  Esc pressed, cancelling...{Colors.RESET}")
-                                            esc_cancelled[0] = True
-                                            break
-                                    esc_listener_stop.wait(0.05)
-                            except Exception:
-                                pass
-                            return
-
-                        # Unix/macOS
-                        try:
-                            import select
-                            import termios
-                            import tty
-
-                            fd = sys.stdin.fileno()
-                            old_settings = termios.tcgetattr(fd)
-
-                            try:
-                                tty.setcbreak(fd)
-                                while not esc_listener_stop.is_set():
-                                    rlist, _, _ = select.select([sys.stdin], [], [], 0.05)
-                                    if rlist:
-                                        char = sys.stdin.read(1)
-                                        if char == "\x1b":  # Esc
-                                            print(f"\n{Colors.BRIGHT_YELLOW}⏹️  Esc pressed, cancelling...{Colors.RESET}")
-                                            esc_cancelled[0] = True
-                                            break
-                            finally:
-                                termios.tcsetattr(fd, termios.TCSADRAIN, old_settings)
-                        except Exception:
-                            pass
-
-                    esc_thread = threading.Thread(target=esc_key_listener, daemon=True)
-                    esc_thread.start()
-
+                    # Do not consume piped messages while the agent runs.
+                    terminal = session.input if sys.stdin and sys.stdin.isatty() else None
                     try:
-                        with _cli_traced_turn(
+                        with watch_escape(terminal, cancel_turn), _cli_traced_turn(
                             trace_writer, content=user_input,
                             desktop=agent_session.config.agent.memory_backend_type == "desktop",
                         ) as traced_turn:
-                            agent_task = asyncio.create_task(
-                                _run_session_turn(
-                                    agent_session,
-                                    user_message=user_input,
-                                    session_id=logical_session_id,
-                                    turn_id=traced_turn.turn_id,
-                                    force_plan_start=agent_session.force_plan_start,
-                                    current_turn_text=user_input,
-                                )
+                            force_plan_start = agent_session.force_plan_start
+                            agent_session.force_plan_start = False
+                            traced_turn.content = await _run_session_turn(
+                                agent_session,
+                                user_message=user_input,
+                                session_id=logical_session_id,
+                                turn_id=traced_turn.turn_id,
+                                force_plan_start=force_plan_start,
+                                current_turn_text=user_input,
                             )
-                            try:
-                                agent_session.force_plan_start = False
-
-                                while not agent_task.done():
-                                    if esc_cancelled[0] and agent_session.run_handle.is_active:
-                                        await agent_session.run_handle.cancel()
-                                    await asyncio.sleep(0.1)
-
-                                traced_turn.content = agent_task.result()
-                                traced_turn.stop_reason = agent.last_stop_reason
-                            finally:
-                                # The child inherits this trace context: settle it before
-                                # closing the turn or returning to the next CLI prompt.
-                                if not agent_task.done():
-                                    agent_task.cancel()
-                                    await asyncio.gather(agent_task, return_exceptions=True)
+                            traced_turn.stop_reason = agent.last_stop_reason
 
                     except asyncio.CancelledError:
                         print(f"\n{Colors.BRIGHT_YELLOW}⚠️  Agent execution cancelled{Colors.RESET}")
                     finally:
                         agent_session.cancelled = False
-                        esc_listener_stop.set()
-                        esc_thread.join(timeout=0.2)
                         _save_cli_goal()
 
                     # Visual separation

@@ -1,21 +1,18 @@
 """CLI handler for MemoryProposalEvent.
 
-    Renders proposed v2 experience → MEMORY.md (core) promotions in the
+Renders proposed v2 experience → MEMORY.md (core) promotions in the
 terminal.  When the event carries an LLM-drafted plan, the user gets one
 diff to apply/reject in a single keystroke; otherwise we fall back to
 the legacy per-candidate pin/skip/reject flow.
-
-Mirrors the termios pattern from ``cli_permissions.py`` to avoid
-prompt_toolkit interference.
 """
 
 from __future__ import annotations
 
 import asyncio
 import difflib
-import sys
 from typing import Any
 
+from .cli_input import read_choice
 from .events import MemoryProposalEvent
 
 
@@ -37,29 +34,8 @@ _APPLY_KEYS = {"a", "apply", "1", "y", "yes"}
 _PLAN_REJECT_KEYS = {"r", "reject", "2", "n", "no"}
 
 
-def _read_with_echo(prompt_text: str) -> str:
-    try:
-        import termios
-
-        fd = sys.stdin.fileno()
-        old_attrs = termios.tcgetattr(fd)
-        try:
-            new_attrs = termios.tcgetattr(fd)
-            new_attrs[3] |= termios.ECHO | termios.ICANON
-            termios.tcsetattr(fd, termios.TCSADRAIN, new_attrs)
-            return input(prompt_text).strip().lower()
-        finally:
-            termios.tcsetattr(fd, termios.TCSADRAIN, old_attrs)
-    except (ImportError, OSError):
-        return input(prompt_text).strip().lower()
-
-
 async def _prompt(prompt_text: str) -> str:
-    loop = asyncio.get_event_loop()
-    try:
-        return await loop.run_in_executor(None, _read_with_echo, prompt_text)
-    except (EOFError, KeyboardInterrupt):
-        return ""
+    return (await read_choice(prompt_text)).lower()
 
 
 def _render_diff(old: str, new: str, max_lines: int = 40) -> str:

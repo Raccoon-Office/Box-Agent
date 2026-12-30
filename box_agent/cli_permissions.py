@@ -3,9 +3,9 @@
 from __future__ import annotations
 
 import asyncio
-import sys
 from pathlib import Path
 
+from .cli_input import read_choice
 from .tools.permissions import GrantStore
 
 
@@ -140,41 +140,5 @@ def _derive_grant_dir(path: str) -> Path | None:
     return resolved.parent
 
 
-def _read_with_echo() -> str:
-    """Read a line from stdin with echo forcibly enabled.
-
-    prompt_toolkit may leave the terminal in raw mode (no echo) after
-    its prompt session returns.  We restore canonical mode + echo via
-    termios before calling ``input()``, then put the old state back.
-    """
-    prompt_text = "\n   请选择: "
-
-    try:
-        import termios
-
-        fd = sys.stdin.fileno()
-        old_attrs = termios.tcgetattr(fd)
-        try:
-            new_attrs = termios.tcgetattr(fd)
-            # Enable ECHO and ICANON (canonical / cooked mode)
-            new_attrs[3] |= termios.ECHO | termios.ICANON
-            termios.tcsetattr(fd, termios.TCSADRAIN, new_attrs)
-            return input(prompt_text).strip()
-        finally:
-            termios.tcsetattr(fd, termios.TCSADRAIN, old_attrs)
-    except (ImportError, termios.error, OSError):
-        # Non-POSIX or no tty — fall back to plain input
-        return input(prompt_text).strip()
-
-
 async def _prompt_choice() -> str:
-    """Read the user's permission choice asynchronously.
-
-    Runs ``_read_with_echo`` in a thread-pool executor so the async
-    event loop is not blocked while waiting for user input.
-    """
-    loop = asyncio.get_event_loop()
-    try:
-        return await loop.run_in_executor(None, _read_with_echo)
-    except (EOFError, KeyboardInterrupt):
-        return ""
+    return await read_choice("\n   请选择: ")

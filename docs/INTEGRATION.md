@@ -58,9 +58,13 @@ SDK 0.12.1 与配套 Lab 的接口、生命周期约束和回归矩阵见
 
 ### 委托本机 Codex
 
+Box-Agent 提供本地代码任务的 ACP 委托能力。单独升级 Box-Agent 不会新增桌面入口。独立部署可按下方说明配置适配器。
+
+**配套客户端接入后**
+
 在本地代码任务中选择「代码助手 → 本次交给 Codex 执行」，然后发送任务。例如「修复 calc.py 中 total 漏加最后一个数的问题，运行 python3 -B test_calc.py，返回改动和测试输出。」
 
-1. 在本机安装 [Codex CLI](https://github.com/openai/codex) 0.166.0 或更高版本，运行 `codex login` 登录。配套桌面端内置 [Codex ACP 适配器](https://github.com/agentclientprotocol/codex-acp) 2.18.0。无需手工填写路径。
+1. 在本机安装 [Codex CLI](https://github.com/openai/codex) 0.166.0 或更高版本，运行 `codex login` 登录。若客户端已内置 [Codex ACP 适配器](https://github.com/agentclientprotocol/codex-acp) 2.18.0，无需手工填写路径。
 2. 选择只对下一条本地代码消息生效，发送前可以取消。三档 Box-Agent 文件权限下都可用。点击发送即委托，无需再批准一次。Codex 直接在当前项目中修改文件、运行命令和测试。小浣熊展示并总结它的回复，不重复执行。
 3. Codex 使用本机账号、额度、工具和权限设置。若 Codex 自身要求选择，界面会展示其选项。不同配置可能只允许读取，也可能允许操作项目外的文件。Box-Agent 不替 Codex 设置权限或接管其命令，Box-Agent 的文件限制、删除备份和撤销能力不覆盖这些外部操作。只在信任的项目中使用，重要改动请先保存。任务和相关代码可能发送到外部服务。
 4. 用户停止后，Box-Agent 取消本次委托并回收进程。已经发生的改动可能保留。超时、断线或测试失败请先核对当前项目状态。
@@ -76,11 +80,11 @@ box-agent config --set tools.codex_acp_path "$(command -v codex-acp)"
 box-agent config --get tools.codex_acp_path
 ```
 
-未显式指定时，桌面宿主通过 `BOX_AGENT_CODEX_ACP_JS` 提供内置脚本，通过 `BOX_AGENT_NODE` 提供 Node.js，未提供 Node.js 路径时查找本机安装。模型不能传入可执行文件、环境、工作目录或权限策略。清除独立配置可执行 `box-agent config --set tools.codex_acp_path null` 并重启。使用内置适配器的宿主需同时停用入口并停止提供脚本。
+未显式指定时，宿主可通过 `BOX_AGENT_CODEX_ACP_JS` 提供内置脚本，通过 `BOX_AGENT_NODE` 提供 Node.js，未提供 Node.js 路径时查找本机安装。模型不能传入可执行文件、环境、工作目录或权限策略。清除独立配置可执行 `box-agent config --set tools.codex_acp_path null` 并重启。使用内置适配器的宿主需同时停用入口并停止提供脚本。
 
 **宿主协议**
 
-只有为本地代码会话配置了适配器，Agent 才会在握手时声明 `codeAssistantVersions`。未提供适配器的客户端继续使用原有会话。该声明不校验本机 Codex 登录状态。
+只有为本地代码会话配置了适配器，Agent 才会在握手时声明 `codeAssistantVersions`。三档权限都支持直接执行，返回 `[2]`。若会话同时可用旧版只读委托工具，则返回 `[1, 2]`。未提供适配器的客户端继续使用原有会话。该声明不校验本机 Codex 登录状态。
 
 - 在 `session/new` 指定 `{"sessionMode":"code_agent"}`，查看响应 `_meta.capabilities.codeAssistantVersions`。仅在包含版本 2 时允许用户直接选择执行。用户点击发送后，将 `{"codeAssistant":{"id":"codex","mode":"execute"},"inputContext":{"schemaVersion":1,"userRequest":"修复求和错误，运行测试并返回结果"}}` 写入本次 `session/prompt._meta`。这是可信宿主对用户选择的声明，不能从模型输出、插件、历史、定时任务或远程请求中复制。旧版字符串 `"codex"` 仍按版本 1 的只读分析和逐次确认处理，不能把旧选择自动转为执行。
 - 版本 2 必须单独传入非空的 `inputContext.userRequest`。缺少独立原文或内容空白时，宿主收到 `CODE_ASSISTANT_USER_REQUEST_REQUIRED`，不会启动助手或由主模型接手。结构不合法时沿用输入校验错误。

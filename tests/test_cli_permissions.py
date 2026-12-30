@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import asyncio
+import os
 from pathlib import Path
 
 import pytest
@@ -12,6 +14,42 @@ from box_agent.config import AgentConfig, Config, LLMConfig, ToolsConfig
 from box_agent.llm.llm_wrapper import LLMClient
 from box_agent.schema import FunctionCall, LLMResponse, StreamEvent, ToolCall
 from box_agent.tools.permissions import GrantStore
+
+
+@pytest.mark.skipif(os.name == "nt", reason="requires a POSIX pseudo-terminal")
+async def test_cancelled_cli_choice_releases_the_terminal_for_the_next_message():
+    import select
+    import termios
+
+    from prompt_toolkit import PromptSession
+    from prompt_toolkit.application import create_app_session
+    from prompt_toolkit.input import create_input
+    from prompt_toolkit.output import DummyOutput
+
+    from box_agent.cli_input import watch_escape
+
+    master, slave = os.openpty()
+    with os.fdopen(master, "wb", buffering=0) as keyboard, os.fdopen(slave, "r") as tty:
+        original = termios.tcgetattr(tty)
+        terminal = create_input(tty)
+        cancelled = asyncio.Event()
+        with create_app_session(input=terminal, output=DummyOutput()):
+            with watch_escape(terminal, cancelled.set):
+                question = asyncio.create_task(cli_permissions._prompt_choice())
+                await asyncio.sleep(0)
+                assert not question.done()
+                question.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await question
+                keyboard.write(b"\x1b")
+                await asyncio.wait_for(cancelled.wait(), 3)
+            # A readiness check also lets macOS clear PENDIN on return to canonical mode.
+            assert not select.select([tty], [], [], 0)[0]
+            assert termios.tcgetattr(tty) == original
+            keyboard.write(b"next message\r")
+            assert await asyncio.wait_for(PromptSession().prompt_async(), 3) == "next message"
+            assert not select.select([tty], [], [], 0)[0]
+            assert termios.tcgetattr(tty) == original
 
 
 def _answer(monkeypatch, *choices):
