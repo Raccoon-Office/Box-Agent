@@ -254,7 +254,7 @@ def bind_expert_skill_sources(
 
         def matches_binding(skill: Skill) -> bool:
             return (
-                (skill.name not in builtin_names or skill.source == "builtin")
+                (skill.name not in builtin_names or loader.matches_builtin_binding(skill))
                 and (skill.name not in package_names or (
                     skill.source == "expert" and paths.get(skill.skill_path) == skill.name
                 ))
@@ -344,7 +344,7 @@ def validate_expert_dependencies(
                     }
                 elif selected.broken:
                     failure = {"state": "broken", "reason": "The selected Skill cannot be loaded."}
-                elif source == "BUILTIN" and selected.source != "builtin":
+                elif source == "BUILTIN" and not skill_loader.matches_builtin_binding(selected):
                     failure = {
                         "state": "conflict",
                         "reason": "A same-name Skill from another source cannot satisfy the builtin binding.",

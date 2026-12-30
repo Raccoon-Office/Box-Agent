@@ -91,11 +91,12 @@ def test_selected_available_skill_uses_the_existing_loader(tmp_path, source):
     _validate(_expert(["review"]), _loader((tmp_path, source)))
 
 
-def test_builtin_binding_cannot_be_satisfied_by_same_name_user_skill(tmp_path):
+@pytest.mark.parametrize("source", ["user", "plugin"])
+def test_builtin_binding_rejects_same_name_unmanaged_skill(tmp_path, source):
     _write_skill(tmp_path, "review")
     meta = _expert(["review"], skillBindings=[{"slug": "review", "source": "BUILTIN", "skillId": None}])
     with pytest.raises(ExpertDependencyError) as raised:
-        _validate(meta, _loader((tmp_path, "user")))
+        _validate(meta, _loader((tmp_path, source)))
     assert raised.value.dependencies[0]["state"] == "conflict"
 
 

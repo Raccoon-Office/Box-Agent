@@ -444,6 +444,39 @@ async def test_builtin_methods_use_only_registry_without_login(home, monkeypatch
     assert loader.list_skills() == ["unrelated"]
 
 
+async def test_expert_builtin_binding_accepts_only_registered_desktop_skills(home, monkeypatch):
+    from box_agent.expert_dependencies import bind_expert_skill_sources, validate_expert_dependencies
+    from box_agent.experts import ExpertSessionContext
+    from box_agent.plugins.desktop_components import SKILLS
+    from box_agent.tools.skill_tool import GetSkillTool
+
+    monkeypatch.setenv("BOX_AGENT_VIDEO_RUNTIME_READY", "1")
+    for component, methods in SKILLS.items():
+        install_builtin(home, component, methods)
+    names = [name for methods in SKILLS.values() for name in methods]
+    meta = {"expertTeam": {
+        "id": "team", "name": "Team", "leader": {"id": "lead", "name": "Lead"},
+        "members": [{
+            "id": "member", "name": "Member", "defaultSkills": names,
+            "skillBindings": [{"slug": name, "source": "BUILTIN"} for name in names],
+        }],
+    }}
+    context = ExpertSessionContext.from_meta(meta)
+    _, loader, _, _ = await initialize_base_tools(config(home), output=lambda *_: None)
+    expert = loader.with_expert_skill_sources(names, defer_external=True)
+    bind_expert_skill_sources(meta, context, expert)
+    validate_expert_dependencies(meta, context, expert, [])
+    reader = GetSkillTool(expert)
+    for name in names:
+        assert expert.get_skill(name).source == "plugin"
+        assert (await reader.execute(name)).success
+
+    with installed.builtin_change(home, "browser", enabled=False):
+        pass
+    await expert.areload()
+    assert expert.get_skill("browser-use") is None
+
+
 async def test_desktop_skills_load_before_extension_gate_and_refresh_independently(home, monkeypatch):
     name = "computer-use"
     root = install_builtin(home, name, [name])

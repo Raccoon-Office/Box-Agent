@@ -513,6 +513,13 @@ class SkillLoader:
         loader._catalog = self._catalog
         return loader
 
+    def matches_builtin_binding(self, skill: Skill) -> bool:
+        """Desktop plugins own specific builtin methods, identified by both path and name."""
+        return skill.source == "builtin" or (
+            skill.source == "plugin" and skill.skill_path is not None
+            and self._desktop_files.get(skill.skill_path) == skill.name
+        )
+
     def restrict_expert_sources(self, accepts: Callable[[Skill], bool], unbound: set[str]) -> None:
         """Keep the expert's declared identities across uploads and reloads."""
         self._unbound_expert_names = unbound
