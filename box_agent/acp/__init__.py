@@ -8161,7 +8161,8 @@ class BoxACPAgent:
                                     progress["event"] = type(inner).__name__
                             log.debug("sub_agent/progress", session_id=session_id, tool_call_id=tid, progress=progress)
                             try:
-                                if isinstance(inner, ArtifactEvent):
+                                # Committed writes and deliveries are part of the parent tool's result.
+                                if isinstance(inner, ArtifactEvent) or "fileChangesVersion" in progress:
                                     await self._send(session_id, turn_id, update_tool_call(tid, raw_output=progress))
                                 else:
                                     await _send_display(tid, progress)

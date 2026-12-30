@@ -804,6 +804,48 @@ async def test_first_explicit_install_targets_only_the_standalone_venv(tmp_path,
 
 
 @pytest.mark.asyncio
+async def test_standalone_skips_broken_kernel_and_recovers_without_replacing_live_files(tmp_path, monkeypatch):
+    import venv
+
+    _clear_python_runtime_env(monkeypatch)
+    broken = SandboxEnvironment(tmp_path / "broken")
+    venv.EnvBuilder(with_pip=False, symlinks=os.name != "nt").create(broken.venv_dir)
+    launcher = next(broken.venv_dir.rglob("site-packages")) / "ipykernel_launcher.py"
+    launcher.write_text("if __name__ == '__main__': import ipykernel.kernelapp")
+    monkeypatch.setattr(jupyter_tool, "standalone_python_candidates", lambda: [broken.python_path, Path(sys.executable)])
+    for root in (tmp_path / "fresh", broken.base_dir):
+        env = SandboxEnvironment(root, standalone=True)
+        await env.ensure_ready(provision=False)
+        check = await jupyter_tool.probe_python(str(env.python_path), ["ipykernel.kernelapp"], isolated=True)
+        assert check["status"] == "ready"
+        assert env.venv_dir != broken.venv_dir
+        with monkeypatch.context() as patch:
+            patch.setattr(jupyter_tool, "standalone_python_candidates", lambda: pytest.fail("unexpected rebuild"))
+            reused = SandboxEnvironment(root, standalone=True)
+            await reused.ensure_ready(provision=False)
+            assert reused.python_path == env.python_path
+    assert launcher.read_text() == "if __name__ == '__main__': import ipykernel.kernelapp"
+    if os.name != "nt":
+        alias = tmp_path / "alias"
+        alias.symlink_to(broken.base_dir, target_is_directory=True)
+        via_alias = SandboxEnvironment(alias, standalone=True)
+        await via_alias.ensure_ready(provision=False)
+        assert via_alias.venv_dir.samefile(env.venv_dir)
+
+
+def test_standalone_installer_retains_mirror_and_proxy_but_not_install_destinations(tmp_path, monkeypatch):
+    _clear_python_runtime_env(monkeypatch)
+    settings = {"PIP_INDEX_URL": "https://mirror.invalid/simple", "HTTPS_PROXY": "http://proxy.invalid"}
+    env = SandboxEnvironment(tmp_path, runtime_env=settings, standalone=True)
+    for name in ("PIP_PREFIX", "PIP_ROOT", "PIP_PYTHON", "PIP_USER", "UV_TARGET", "UV_PREFIX"):
+        monkeypatch.setenv(name, "external")
+    install = env._standalone_install_env()
+    assert settings.items() <= install.items()
+    assert install["PIP_CONFIG_FILE"] == os.devnull
+    assert not {"PIP_PREFIX", "PIP_ROOT", "PIP_PYTHON", "PIP_USER", "UV_TARGET", "UV_PREFIX"} & install.keys()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("frozen", [False, True])
 async def test_standalone_explicit_install_bootstraps_missing_pip_offline(tmp_path, monkeypatch, frozen):
     import venv
@@ -817,9 +859,16 @@ async def test_standalone_explicit_install_bootstraps_missing_pip_offline(tmp_pa
     venv.EnvBuilder(with_pip=False, symlinks=os.name != "nt").create(seed.venv_dir)
     packages = next(seed.venv_dir.rglob("site-packages"))
     (packages / "ipykernel_launcher.py").touch()
+    (packages / "ipykernel").mkdir()
+    (packages / "ipykernel" / "kernelapp.py").touch()
     monkeypatch.setattr(jupyter_tool, "standalone_python_candidates", lambda: [seed.python_path])
     monkeypatch.setenv("PIP_NO_INDEX", "1")
-    monkeypatch.setenv("PIP_CONFIG_FILE", os.devnull)
+    outside = tmp_path / "outside"
+    config = tmp_path / "pip.conf"
+    config.write_text(f"[install]\ntarget = {outside}\n")
+    monkeypatch.setenv("PIP_CONFIG_FILE", str(config))
+    if frozen:
+        monkeypatch.setenv("PIP_TARGET", str(outside))
     monkeypatch.setenv("PIP_FIND_LINKS", str(tmp_path))
     with zipfile.ZipFile(tmp_path / "tabulate-0.1-py3-none-any.whl", "w") as wheel:
         wheel.writestr("tabulate.py", "marker = 42\n")
@@ -847,6 +896,7 @@ async def test_standalone_explicit_install_bootstraps_missing_pip_offline(tmp_pa
     assert result.success, result.error
     installed = await jupyter_tool.probe_python(str(env.python_path), ["pip", "tabulate"], isolated=True)
     original = await jupyter_tool.probe_python(str(seed.python_path), ["pip", "tabulate"], isolated=True)
+    assert not outside.exists()
     assert installed["status"] == "ready"
     assert original["missing_modules"] == ["pip", "tabulate"]
 

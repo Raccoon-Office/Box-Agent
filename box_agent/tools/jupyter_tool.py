@@ -644,15 +644,28 @@ class SandboxEnvironment:
     async def _prepare_standalone(self) -> None:
         """Publish only a usable private kernel. Leave host and manually prepared runtimes untouched."""
         async def ready(python: Path) -> bool:
-            result = await probe_python(str(python), isolated=True)
-            return result.get("status") == "ready" and Path(result["prefix"]) == python.parent.parent
+            # Importing the launcher alone does not import the kernel it starts.
+            result = await probe_python(str(python), ["ipykernel.kernelapp"], isolated=True)
+            if result.get("status") != "ready":
+                return False
+            try:
+                return await asyncio.to_thread(Path(result["prefix"]).samefile, python.parent.parent)
+            except OSError:
+                return False
 
-        if await asyncio.to_thread(self.venv_dir.exists):
+        relative_python = self.python_path.relative_to(self.venv_dir)
+        # A stale venv may still serve an active kernel. Never replace it in place.
+        for directory in (self.base_dir / "venv", self.base_dir / "venv-recovery"):
+            self.venv_dir = directory
+            self.python_path = directory / relative_python
+            if not await asyncio.to_thread(directory.exists):
+                break
             if await ready(self.python_path):
                 return
+        else:
             raise RuntimeError(
-                "RUNTIME_NOT_READY: The standalone sandbox cannot start ipykernel. "
-                "Check its base installation or configure BOX_AGENT_SANDBOX_PYTHON."
+                "RUNTIME_NOT_READY: Neither standalone environment can start ipykernel. "
+                "Check the base installations or configure BOX_AGENT_SANDBOX_PYTHON."
             )
         await asyncio.to_thread(self.base_dir.mkdir, parents=True, exist_ok=True)
         for python in await asyncio.to_thread(standalone_python_candidates):
@@ -667,7 +680,7 @@ class SandboxEnvironment:
                 except (OSError, RuntimeError):
                     # A stale or unresponsive system installation must not mask the Agent's Python.
                     continue
-                if proc.returncode or not await ready(stage / self.python_path.relative_to(self.venv_dir)):
+                if proc.returncode or not await ready(stage / relative_python):
                     continue
                 try:
                     await asyncio.to_thread(stage.rename, self.venv_dir)
@@ -1172,6 +1185,23 @@ class SandboxEnvironment:
             ]
         return spec
 
+    def _standalone_install_env(self) -> dict[str, str]:
+        # Python -I does not isolate installer settings. Keep network configuration
+        # but never inherit an alternate interpreter, install target or extra inputs.
+        env = self._subprocess_env(for_kernel=True) or {}
+        allowed = {
+            "PIP_INDEX_URL", "PIP_EXTRA_INDEX_URL", "PIP_NO_INDEX", "PIP_FIND_LINKS",
+            "PIP_PROXY", "PIP_CERT", "PIP_CLIENT_CERT", "PIP_TRUSTED_HOST",
+            "UV_INDEX", "UV_DEFAULT_INDEX", "UV_INDEX_URL", "UV_EXTRA_INDEX_URL",
+            "UV_NO_INDEX", "UV_FIND_LINKS", "UV_OFFLINE", "UV_NATIVE_TLS",
+        }
+        for key in list(env):
+            if key.upper().startswith(("PIP_", "UV_")) and key.upper() not in allowed:
+                del env[key]
+        env["PIP_CONFIG_FILE"] = os.devnull
+        env["PIP_DISABLE_PIP_VERSION_CHECK"] = "1"
+        return env
+
     async def install_packages(self, packages: list[str]) -> tuple[bool, str]:
         """Install additional packages into the sandbox environment.
 
@@ -1192,12 +1222,14 @@ class SandboxEnvironment:
         if self._bundled_override and not self._explicit_python:
             return await self._runtime_python_install(packages, enforce_allowlist=IS_FROZEN)
 
+        install_env = None
         if self.standalone:
             if IS_FROZEN and (blocked := self._blocked_runtime_packages(packages)):
                 return False, self._package_not_allowed_message(blocked)
             # A usable kernel need not have pip. Bootstrap only on an explicit install.
+            install_env = self._standalone_install_env()
             try:
-                await self._ensure_pip_available(None, None)
+                await self._ensure_pip_available(None, install_env)
             except (RuntimeError, OSError):
                 return False, (
                     "PIP_UNAVAILABLE: Prepare pip in the standalone environment "
@@ -1210,6 +1242,7 @@ class SandboxEnvironment:
             str(self.python_path), *(["-I"] if self.standalone else []),
             *(["-E"] if self._explicit_python else []), "-m", "pip", "install",
             *packages,
+            env=install_env,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
         )

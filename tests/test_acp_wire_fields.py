@@ -199,6 +199,49 @@ async def test_display_capability_never_filters_real_tool_results(tmp_path, monk
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("enabled", [False, True])
+async def test_child_write_receipt_survives_display_negotiation(tmp_path, monkeypatch, enabled):
+    import hashlib
+
+    from box_agent.agent import Agent
+    from box_agent.events import DoneEvent, StopReason, SubAgentEvent, ToolCallResult, ToolCallStart
+    from box_agent.tools.file_tools import AppendTool
+
+    target = tmp_path / "report.txt"
+    target.write_bytes(b"old")
+
+    async def run(self, **kwargs):
+        yield ToolCallStart("parent", "sub_agent", {})
+        result = await AppendTool(workspace_dir=str(tmp_path)).invoke({"path": target.name, "content": "-new"})
+        assert result.success
+        inner = ToolCallResult("child-write", "append_file", True, result.content, raw_output=result.raw_output)
+        yield SubAgentEvent("parent", "report", inner, sub_agent_id="child")
+        yield ToolCallResult("parent", "sub_agent", True, "done")
+        yield DoneEvent(stop_reason=StopReason.END_TURN, final_content="done")
+
+    monkeypatch.setattr(Agent, "run_events", run)
+    async with _wire_host(tmp_path) as (_, call, updates):
+        await call("initialize", {"protocolVersion": 1, **(_DESKTOP if enabled else {})})
+        session = await call("session/new", {"cwd": str(tmp_path), "mcpServers": []})
+        result = await call("session/prompt", {
+            "sessionId": session["sessionId"], "prompt": [{"type": "text", "text": "write"}],
+        })
+        assert result["stopReason"] == "end_turn" and target.read_bytes() == b"old-new"
+        parent = [n["update"] for n in updates if n["update"].get("toolCallId") == "parent"]
+        receipt, = [u["rawOutput"] for u in parent if isinstance(u.get("rawOutput"), dict)
+                    and u["rawOutput"].get("fileChangesVersion") == 2]
+        assert receipt["sessionId"] == session["sessionId"]
+        assert receipt["parentToolCallId"] == "parent" and receipt["subAgentId"] == "child"
+        assert receipt["taskId"] == parent[0]["_meta"]["taskId"]
+        assert receipt["turnId"] == parent[0]["_meta"]["turnId"]
+        assert receipt["fileChanges"] == [{
+            "path": target.name, "beforeSha256": hashlib.sha256(b"old").hexdigest(),
+            "afterSha256": hashlib.sha256(b"old-new").hexdigest(),
+        }]
+        assert parent[-1]["status"] == "completed"
+
+
+@pytest.mark.asyncio
 async def test_expert_wire_contract_rejects_old_team_field_without_disrupting_peer_session(tmp_path):
     async with _wire_host(tmp_path) as (host, call, updates):
         initialized = await call("initialize", {"protocolVersion": 1, "clientCapabilities": {}})

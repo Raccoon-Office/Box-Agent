@@ -20,7 +20,9 @@ Explicit `false`, disabled or invalid declarations and unsupported versions over
 that fallback. See the [handshake examples](acp-sdk-0.12.md#展示事件协商).
 [File delivery](../ARTIFACT_PROTOCOL.md) is independent of this setting. Both
 modes receive `artifact` updates on the originating tool and child artifacts
-as `sub_agent_progress` with `event: "artifact"` on the parent tool. Other
+as `sub_agent_progress` with `event: "artifact"` on the parent tool. Child
+write receipts (`event: "tool_result"` with `fileChangesVersion`) also reach
+the parent tool in both modes. Other
 structured display examples below assume the extension is enabled.
 
 ## Rendering model
