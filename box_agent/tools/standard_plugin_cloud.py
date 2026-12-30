@@ -1,8 +1,9 @@
 """Linux user-resource layout and launch boundary for standard cloud plugins."""
 from __future__ import annotations
 
-from collections.abc import AsyncIterator, Callable
-from contextlib import asynccontextmanager
+from collections.abc import Callable
+from contextlib import AbstractAsyncContextManager
+from functools import partial
 import hashlib
 import os
 from pathlib import Path
@@ -237,13 +238,12 @@ def _launch_spec(definition: ResolvedMcpServer, root: Path) -> dict:
     }
 
 
-@asynccontextmanager
-async def cloud_stdio(definition: ResolvedMcpServer, still_published: Callable[[], bool]) -> AsyncIterator[dict]:
-    def prepare(directory: str) -> dict:
-        spec = _launch_spec(definition, _snapshot_root(directory))
-        if not still_published():
-            raise ValueError("Cloud plugin activation changed before launch")
-        return spec
+def _prepare(definition: ResolvedMcpServer, still_published: Callable[[], bool], directory: str) -> dict:
+    spec = _launch_spec(definition, _snapshot_root(directory))
+    if not still_published():
+        raise ValueError("Cloud plugin activation changed before launch")
+    return spec
 
-    async with plugin_launch_snapshot(_launch_workers, "box-cloud-plugin-", prepare) as spec:
-        yield spec
+
+def cloud_stdio(definition: ResolvedMcpServer, still_published: Callable[[], bool]) -> AbstractAsyncContextManager[dict]:
+    return plugin_launch_snapshot(_launch_workers, "box-cloud-plugin-", partial(_prepare, definition, still_published))
