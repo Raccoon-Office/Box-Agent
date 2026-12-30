@@ -6,6 +6,21 @@ must compare with the current target branch: compatibility, migration,
 security, release, rollback, and follow-up constraints. It is not a changelog
 of every commit.
 
+## 2026-12-30 — Expert Skills on demand
+
+On the `5f3a3e24` baseline, expert session creation could reject an enabled
+desktop plugin or a missing tool. [Expert sessions](../integration/expert-packages.md)
+now use ordinary Skill lookup at read time. Hosts supporting older runtimes can
+keep their dependency sync error handling. New runtimes no longer emit that
+startup error or omit optional Skills on market ID conflicts. Same-name
+Skills may resolve to a different installed version. Package integrity,
+trusted resource bindings and tool permissions are unchanged.
+
+No session migration is needed. Verify local and cloud behavior with
+`tests/test_expert_preparation_freshness.py` and `tests/test_expert_packages_acp.py`.
+Desktop rollout requires a runtime update. Revert the loader and ACP changes
+together to restore the previous behavior.
+
 ## 2026-12-29 — Native execution reports
 
 The [tool interface](../stable-tool-context.md) now offers a registered,

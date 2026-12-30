@@ -8166,7 +8166,7 @@ async def test_acp_host_selected_skill_prefers_exact_user_skill(tmp_path):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("source", ["BUILTIN", "BUNDLED", "MARKET"])
-async def test_missing_expert_method_returns_error_to_model_and_finishes_same_turn(tmp_path, source):
+async def test_missing_expert_method_returns_error_then_accepts_normal_upload(tmp_path, source):
     root = tmp_path / "skills"
     root.mkdir()
     tools, loader = create_skill_tools(sources=[(root, "user")])
@@ -8186,13 +8186,15 @@ async def test_missing_expert_method_returns_error_to_model_and_finishes_same_tu
         assert reply.stopReason == "end_turn" and len(llm.calls) == 2
         assert any(role == "tool" and "pptx" in str(body) and "not found" in str(body)
                    for role, body in llm.calls[1])
-        # A later user upload must never satisfy a different source binding.
+        # A source hint does not block ordinary lookup or grant trusted resource access.
         directory = root / "pptx"
         directory.mkdir()
-        (directory / "SKILL.md").write_text("---\nname: pptx\ndescription: Other\n---\nWRONG_BODY")
+        (directory / "SKILL.md").write_text("---\nname: pptx\ndescription: Other\n---\nUPLOADED_BODY")
         state = agent._sessions[session.sessionId]
-        denied = await state.agent.tools["get_skill"].execute("pptx")
-        assert not denied.success and "WRONG_BODY" not in (denied.content or "")
+        read = await state.agent.tools["get_skill"].execute("pptx")
+        assert read.success and "UPLOADED_BODY" in read.content
+        assert state.skill_loader.get_skill("pptx").source == "user"
+        assert state.skill_loader.get_trusted_skill_resource("pptx", "SKILL.md") is None
     finally:
         await agent.aclose()
 

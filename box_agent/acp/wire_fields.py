@@ -93,7 +93,7 @@ _FIELDS = {
         "change_checkpoint_versions execution_result_partial_versions skillhub_search_versions skillhub_install_versions "
         "runtime_environment_versions connector_discovery_versions"
     ),
-    "response.expertContext": "expert_team unavailable_optional_skills",
+    "response.expertContext": "expert_team",
     "request.llmBinding.autoRouting.models": "ability_level context_window max_tokens",
     "request.sessionContinuation.messages.imageRefs": "media_type",
     "response.skills": "user_visible allow_override allowed_tools required_skills related_skills broken_reason",

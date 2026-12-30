@@ -369,10 +369,8 @@ class _SkillCatalog:
     sources: List[_SourceEntry]
     parse_errors: List[Tuple[Path, str]]
     settings_signature: tuple[str, int, int] | None = None
-    dependency_errors: dict[str, SkillDependencyError] = field(default_factory=dict)
-    # Keep the manifest-selected builtin even when a user method wins the
-    # ordinary lookup. An expert may explicitly require that builtin.
-    builtins: dict[str, tuple[Skill, bool]] = field(default_factory=dict)
+    # Keep manifest entries for legacy aliases and session-local recommendations.
+    builtins: dict[str, Skill] = field(default_factory=dict)
     # Lookup only. A previous name must not create a second recommendation or card.
     legacy_names: dict[str, str] = field(default_factory=dict)
 
@@ -461,10 +459,7 @@ class SkillLoader:
         self._last_validated: dict[str, SkillReferenceSnapshot | SkillDependencyError] = {}
         self._force_reload = False
         self.defer_external = False
-        self._unbound_expert_names: set[str] = set()
-        self._expert_source_filter: Callable[[Skill], bool] | None = None
-        self._market_skill_bindings: dict[str, frozenset[str]] = {}
-        self._dependency_market_skill_bindings: dict[str, dict[str, frozenset[str]]] = {}
+        self._pending_overrides: set[str] = set()
         self._sources = [
             _SourceEntry(directory=Path(d).expanduser(), source=s) for d, s in sources
         ]
@@ -506,50 +501,8 @@ class SkillLoader:
         projection = getattr(self, "_standard_plugin_skills", None)
         options = {"standard_plugin_skills": projection} if projection else {}
         loader = SkillLoader(sources=[], skill_settings_path=self._skill_settings_path, **options)
-        loader._market_skill_bindings = self._market_skill_bindings
-        loader._dependency_market_skill_bindings = self._dependency_market_skill_bindings
-        loader._expert_source_filter = self._expert_source_filter
-        loader._unbound_expert_names = self._unbound_expert_names
         loader._catalog = self._catalog
         return loader
-
-    def restrict_expert_sources(self, accepts: Callable[[Skill], bool], unbound: set[str]) -> None:
-        """Keep the expert's declared identities across uploads and reloads."""
-        self._unbound_expert_names = unbound
-        self._expert_source_filter = accepts
-        self._catalog = self._filter_expert_sources(self._catalog)
-
-    def _filter_expert_sources(self, catalog: _SkillCatalog) -> _SkillCatalog:
-        accepts = self._expert_source_filter
-        if accepts is None:
-            return catalog
-        enabled = {k: v for k, v in catalog.enabled.items() if accepts(v)}
-        all_skills = {k: v for k, v in catalog.all_skills.items() if accepts(v)}
-        for name in catalog.all_skills.keys() - all_skills.keys():
-            if name not in catalog.builtins or name in self._market_skill_bindings:
-                continue
-            builtin, available = catalog.builtins[name]
-            if accepts(builtin):
-                all_skills[name] = builtin
-                if available:
-                    enabled[name] = builtin
-        # Only an unbound, enabled user method may yield to a working builtin.
-        # Never substitute for a disabled method or a bound package/market identity.
-        for name in self._unbound_expert_names & enabled.keys() & catalog.builtins.keys():
-            builtin, available = catalog.builtins[name]
-            if enabled[name].source != "user" or not available or builtin.broken:
-                continue
-            try:
-                resolve_required_skills(catalog, [name])
-            except SkillDependencyError as exc:
-                if exc.code in {"SKILL_NOT_FOUND", "SKILL_BROKEN"}:
-                    enabled[name] = all_skills[name] = builtin
-        return replace(catalog, enabled=enabled, all_skills=all_skills)
-
-    # Keep the existing catalog API; discovery publishes all fields together.
-    @property
-    def dependency_errors(self) -> dict[str, SkillDependencyError]:
-        return self._catalog.dependency_errors
 
     @property
     def loaded_skills(self) -> Dict[str, Skill]:
@@ -673,7 +626,7 @@ class SkillLoader:
                     results[skill.name] = catalog.snapshots[skill.name]
             except SkillDependencyError as exc:
                 # Incomplete installations can be repaired or uploaded while the session runs.
-                if exc.code in {"SKILL_NOT_FOUND", "SKILL_BROKEN", "SKILL_DEPENDENCY_IDENTITY_MISMATCH"}:
+                if exc.code in {"SKILL_NOT_FOUND", "SKILL_BROKEN"}:
                     return None
                 results[name] = exc
         return SkillValidation(results, catalog)
@@ -803,8 +756,8 @@ class SkillLoader:
         return local
 
     def _needs_user_lookup(self, name: str) -> bool:
-        # Before the first refresh, an unbound builtin may still have a user override.
-        if not self._force_reload or name not in self._unbound_expert_names:
+        # Before the first refresh, a builtin may still have a user override.
+        if not self._force_reload or name not in self._pending_overrides:
             return False
         skill = self.get_skill(name)
         if not skill or skill.source != "builtin" or not skill.allow_override:
@@ -1012,8 +965,6 @@ class SkillLoader:
         defer_external: bool = False,
         skill_bindings_by_directory: Mapping[Path, Collection[str]] | None = None,
         skill_bindings_by_path: Mapping[Path, str] | None = None,
-        market_skill_bindings: Mapping[str, Collection[str]] | None = None,
-        dependency_market_skill_bindings: Mapping[str, Mapping[str, Collection[str]]] | None = None,
     ) -> "SkillLoader":
         # Published catalogs are replaced atomically. An expert overlay can
         # reuse one without waiting for a shared discovery worker.
@@ -1023,8 +974,6 @@ class SkillLoader:
                 published=self._catalog if defer_external else None,
                 skill_bindings_by_directory=skill_bindings_by_directory,
                 skill_bindings_by_path=skill_bindings_by_path,
-                market_skill_bindings=market_skill_bindings,
-                dependency_market_skill_bindings=dependency_market_skill_bindings,
             )
 
     async def awith_expert_skill_sources(
@@ -1032,16 +981,12 @@ class SkillLoader:
         defer_external: bool = False,
         skill_bindings_by_directory: Mapping[Path, Collection[str]] | None = None,
         skill_bindings_by_path: Mapping[Path, str] | None = None,
-        market_skill_bindings: Mapping[str, Collection[str]] | None = None,
-        dependency_market_skill_bindings: Mapping[str, Mapping[str, Collection[str]]] | None = None,
     ) -> "SkillLoader":
         return await asyncio.to_thread(
             self.with_expert_skill_sources, skill_names, skill_directories=skill_directories,
             defer_external=defer_external,
             skill_bindings_by_directory=skill_bindings_by_directory,
             skill_bindings_by_path=skill_bindings_by_path,
-            market_skill_bindings=market_skill_bindings,
-            dependency_market_skill_bindings=dependency_market_skill_bindings,
         )
 
     def _with_expert_skill_sources(
@@ -1049,8 +994,6 @@ class SkillLoader:
         published: _SkillCatalog | None = None,
         skill_bindings_by_directory: Mapping[Path, Collection[str]] | None = None,
         skill_bindings_by_path: Mapping[Path, str] | None = None,
-        market_skill_bindings: Mapping[str, Collection[str]] | None = None,
-        dependency_market_skill_bindings: Mapping[str, Mapping[str, Collection[str]]] | None = None,
     ) -> "SkillLoader":
         """Clone this loader with session-local expert skills.
 
@@ -1060,17 +1003,12 @@ class SkillLoader:
         Explicit package bindings may replace protected builtins in this session;
         reserved runtime names and execution-profile policies remain protected.
         """
-        update_dependency_bindings = (
-            dependency_market_skill_bindings is not None
-            and dependency_market_skill_bindings != self._dependency_market_skill_bindings
-        )
         requested_names = [
             name.strip()
             for name in skill_names
             if isinstance(name, str) and _SKILL_NAME_RE.match(name.strip())
         ]
-        if (published is None and not requested_names and not skill_directories and not market_skill_bindings
-                and not update_dependency_bindings):
+        if published is None and not requested_names and not skill_directories:
             return self
 
         sources = published.sources if published is not None else self._sources
@@ -1104,8 +1042,7 @@ class SkillLoader:
                     break
 
         package_directories = [Path(directory).resolve() for directory in skill_directories or []]
-        if (published is None and not extra_sources and not package_directories and not market_skill_bindings
-                and not update_dependency_bindings):
+        if published is None and not extra_sources and not package_directories:
             return self
 
         # 仅调整会话副本的顺序；普通会话仍使用原加载器和原优先级。
@@ -1119,17 +1056,6 @@ class SkillLoader:
             skill_settings_path=self._skill_settings_path,
             standard_plugin_skills=self._standard_plugin_skills,
         )
-        loader._market_skill_bindings = (
-            dict(self._market_skill_bindings) if market_skill_bindings is None
-            else {name: frozenset(ids) for name, ids in market_skill_bindings.items()}
-        )
-        dependency_bindings = (self._dependency_market_skill_bindings
-                               if dependency_market_skill_bindings is None
-                               else dependency_market_skill_bindings)
-        loader._dependency_market_skill_bindings = {
-            root: {name: frozenset(ids) for name, ids in bindings.items()}
-            for root, bindings in dependency_bindings.items()
-        }
         for entry in loader._sources[:len(package_directories)]:
             entry.containment_root = entry.directory
             entry.bound_skill_names = frozenset(
@@ -1159,6 +1085,8 @@ class SkillLoader:
             loader.defer_external = True
             loader._plugin_snapshot = self._plugin_snapshot
             loader._discover_skills(published)
+            # Only newly added recommendations may lack a higher-priority user entry.
+            loader._pending_overrides = loader._catalog.builtins.keys() - published.builtins.keys()
             # The first external request must include uploads made after the
             # snapshot, even if their directory signature was already sampled.
             loader._force_reload = loader._has_external_sources
@@ -1493,7 +1421,6 @@ class SkillLoader:
                     sources[index] = original
             if settings_signature != published.settings_signature:
                 loaded = {name: skill for name, skill in all_skills.items() if is_enabled(skill)}
-                builtins = {name: (skill, is_enabled(skill)) for name, (skill, _) in builtins.items()}
 
         # Reverse order: load lower-priority sources first, then higher-priority
         # ones overwrite by dict assignment.
@@ -1643,7 +1570,7 @@ class SkillLoader:
                             and skill.name in loaded and not is_enabled(skill)):
                         continue
                 if skill.source == "builtin":
-                    builtins[skill.name] = (skill, is_enabled(skill))
+                    builtins[skill.name] = skill
                     if published is not None and current and current.source == "user" and skill.allow_override:
                         continue
                 all_skills[skill.name] = skill
@@ -1672,68 +1599,20 @@ class SkillLoader:
                 if is_enabled(skill):
                     loaded[selector] = qualified
 
-        if published is not None:
-            # Market identities require fresh installation receipts. Do not
-            # expose an unchecked same-name method, even transitively.
-            pending = set(self._market_skill_bindings)
-            for bindings in self._dependency_market_skill_bindings.values():
-                pending.update(bindings)
-            for name in pending:
-                loaded.pop(name, None)
-                all_skills.pop(name, None)
-        elif self._market_skill_bindings:
-            from .skillhub_install_tool import is_installed_market_skill
-
-            for name, identities in self._market_skill_bindings.items():
-                skill = all_skills.get(name)
-                if skill is not None and not all(is_installed_market_skill(skill, identity) for identity in identities):
-                    # Keep the existing source precedence and diagnostic entry; do
-                    # not let any reader or restore path consume a same-name package.
-                    unavailable = replace(skill, content="", broken=True,
-                                          broken_reason="Skill does not match the expert's market installation identity.")
-                    all_skills[name] = unavailable
-                    if name in loaded:
-                        loaded[name] = unavailable
-
-        # Never let a renamed builtin shadow an installed, disabled or bound Skill.
-        reserved = set(all_skills) | disabled_skill_names | self._desktop_names | self._market_skill_bindings.keys()
-        for bindings in self._dependency_market_skill_bindings.values():
-            reserved.update(bindings)
+        # Never let a renamed builtin shadow an installed or disabled Skill.
+        reserved = set(all_skills) | disabled_skill_names | self._desktop_names
         for entry in sources:
             reserved.update(entry.unavailable_skills)
         legacy_names = {}
-        for skill, _ in builtins.values():
+        for skill in builtins.values():
             for old in self._parse_skill_name_list((skill.metadata or {}).get("legacy_names")) or ():
                 if old not in reserved:
                     legacy_names[old] = skill.name
-        catalog = self._filter_expert_sources(
-            _SkillCatalog(loaded, all_skills, sources, self.parse_errors, settings_signature,
-                          builtins=builtins, legacy_names=legacy_names)
+        self._catalog = _SkillCatalog(
+            loaded, all_skills, sources, self.parse_errors, settings_signature,
+            builtins=builtins, legacy_names=legacy_names,
         )
-        dependency_errors: dict[str, SkillDependencyError] = {}
-        if published is None and self._dependency_market_skill_bindings:
-            from .skillhub_install_tool import is_installed_market_skill
-
-            # Resolve against one candidate catalog before publishing any root
-            # errors. Disk identity checks stay inside the discovery worker.
-            for root, bindings in self._dependency_market_skill_bindings.items():
-                try:
-                    dependencies = resolve_required_skills(catalog, [root])
-                except SkillDependencyError:
-                    continue  # Preserve existing missing/disabled/broken/cycle diagnostics.
-                for dependency in dependencies:
-                    if dependency.name == root:
-                        continue
-                    if not all(is_installed_market_skill(dependency, identity)
-                               for identity in bindings.get(dependency.name, ())):
-                        dependency_errors[root] = SkillDependencyError(
-                            "SKILL_DEPENDENCY_IDENTITY_MISMATCH",
-                            f"Required Skill '{dependency.name}' does not match this expert's market installation identity.",
-                            {"skill": dependency.name, "rootSkill": root},
-                        )
-                        break
-        self._catalog = replace(catalog, dependency_errors=dependency_errors)
-        discovered = list(catalog.enabled.values())
+        discovered = list(self._catalog.enabled.values())
 
         # Aggregate diagnostics: one line total, not one per broken file. The
         # first few offending paths are attached to help operators locate them
@@ -2066,9 +1945,6 @@ class SkillLoader:
             candidates.extend(self._iter_skill_files(entry))
 
         candidates.extend(entry.bound_skill_paths)
-        if (self._market_skill_bindings or self._dependency_market_skill_bindings) and entry.source == "user":
-            candidates.extend(path.parent / ".skill-installation.json"
-                              for path in tuple(candidates) if path.name == "SKILL.md")
         signatures = []
         for path in dict.fromkeys(candidates):
             if entry.containment_root is not None:

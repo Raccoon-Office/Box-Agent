@@ -138,9 +138,8 @@ async def test_device_tool_requirements_match_enabled_session_tools(tmp_path):
     expert = {"id": "team-helper", "name": "Helper", "requiredSkills": names,
               "skillBindings": [{"source": "TOOL", "slug": name} for name in names]}
     try:
-        with pytest.raises(RequestError) as error:
-            await host.new_session(str(tmp_path), [], expert=expert, device=None)
-        assert error.value.data["code"] == "EXPERT_DEPENDENCIES_NOT_READY"
+        ordinary = await host.new_session(str(tmp_path), [], expert=expert, device=None)
+        assert not set(names).intersection(host._sessions[ordinary.session_id].agent.tools)
         created = await host.new_session(str(tmp_path), [], expert=expert, device={"version": 1})
         assert set(names) <= host._sessions[created.session_id].agent.tools.keys()
         host._conn.ext_method.assert_not_called()

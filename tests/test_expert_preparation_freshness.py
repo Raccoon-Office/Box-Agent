@@ -6,16 +6,13 @@ import threading
 from pathlib import Path
 
 import pytest
-from acp import RequestError
 from acp.schema import SessionNotification
 
 from box_agent.acp import BoxACPAgent
 from box_agent.config import AgentConfig, Config, LLMConfig, ToolsConfig
-from box_agent.expert_dependencies import ExpertDependencyError, validate_expert_dependencies
-from box_agent.experts import ExpertSessionContext
-from box_agent.schema import StreamEvent
+from box_agent.schema import FunctionCall, StreamEvent, ToolCall
 from box_agent.tools.skill_loader import SKILL_SLOT_SENTINEL, SkillLoader
-from box_agent.tools.skill_tool import create_skill_tools
+from box_agent.tools.skill_tool import GetSkillTool, create_skill_tools
 
 
 class Connection:
@@ -279,31 +276,144 @@ async def test_external_scan_cannot_hold_local_skills_or_other_acp_conversations
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("team", [False, True])
+async def test_missing_skill_returns_to_model_and_another_skill_runs_in_same_turn(
+    host, tmp_path, monkeypatch, team, wire_client,
+):
+    monkeypatch.setenv("BOX_AGENT_RUNTIME_LOCATION", "cloud")
+    write_skill(tmp_path / "user-skills", "alternate")
+    calls = []
+
+    class ReadThenContinue:
+        async def generate_stream(self, messages, tools, **kwargs):
+            calls.append([m.content for m in messages if m.role == "tool"])
+            if len(calls) <= 2:
+                name = "review" if len(calls) == 1 else "alternate"
+                yield StreamEvent(type="finish", finish_reason="tool", tool_calls=[ToolCall(
+                    id=f"read-{name}", type="function",
+                    function=FunctionCall(name="get_skill", arguments={"skill_name": name}),
+                )])
+            else:
+                yield StreamEvent(type="text", delta="done")
+                yield StreamEvent(type="finish", finish_reason="stop")
+
+    host._config.agent.max_steps = 4
+    host._llm = ReadThenContinue()
+    profile = expert(skillBindings=[{"slug": "review", "source": "BUILTIN"}])
+    selection = {"expertTeam": {"id": "team", "name": "Team", "members": [profile]}} if team else {"expert": profile}
+    response = await wire_client.new_session(cwd=str(tmp_path / "workspace"), **selection)
+    result = await wire_client.prompt(session_id=response.sessionId, prompt=[{"type": "text", "text": "review"}])
+    assert result.stopReason == "end_turn"
+    assert "Use get_skill directly" in host._sessions[response.sessionId].agent.system_prompt
+    assert len(calls) == 3
+    assert "review" in str(calls[1]) and "not found" in str(calls[1])
+    assert "alternate method body" in str(calls[2])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("team", [False, True])
 @pytest.mark.parametrize("child", [False, True])
-async def test_cloud_sync_error_then_upload_and_retry(host, tmp_path, monkeypatch, team, child, wire_client):
+async def test_cloud_missing_skill_only_fails_read_then_upload_in_same_session(
+    host, tmp_path, monkeypatch, team, child, wire_client,
+):
     monkeypatch.setenv("BOX_AGENT_RUNTIME_LOCATION", "cloud")
     root = tmp_path / "user-skills"
     if child:
         write_skill(root, "review", required=["evidence"])
     profile = expert()
     selection = {"expertTeam": {"id": "editors", "name": "Editors",
-                                  "leader": {"id": "lead", "name": "Lead"},
-                                  "members": [profile]}} if team else {"expert": profile}
+                                "leader": {"id": "lead", "name": "Lead"},
+                                "members": [profile]}} if team else {"expert": profile}
     cwd = str(tmp_path / "workspace")
-    with pytest.raises(RequestError) as error:
-        await wire_client.new_session(cwd=cwd, **selection)
-    assert error.value.data["code"] == "EXPERT_DEPENDENCIES_NOT_READY"
-    dependency, = error.value.data["dependencies"]
-    assert dependency["expertId"] == "user-editor" and dependency["name"] == "review"
-    assert dependency["source"] is None and dependency["state"] == "missing" and dependency["required"]
-    if child:
-        assert dependency["dependencyName"] == "evidence"
-        assert dependency["dependencyCode"] == "SKILL_NOT_FOUND"
-    assert not host._sessions
-    write_skill(root, "evidence" if child else "review")
     response = await wire_client.new_session(cwd=cwd, **selection)
     state = host._sessions[response.sessionId]
-    assert (await state.agent.tools["get_skill"].execute("review")).success
+    reader = state.agent.tools["get_skill"]
+    missing = await reader.execute("review")
+    assert not missing.success and missing.raw_output["code"] == "SKILL_NOT_FOUND"
+    name = "evidence" if child else "review"
+    assert name in missing.error
+    reply = await wire_client.prompt(session_id=response.sessionId, prompt=[{"type": "text", "text": "continue"}])
+    assert reply.stopReason == "end_turn"
+    write_skill(root, name)
+    assert (await reader.execute("review")).success
+    assert host._sessions[response.sessionId] is state
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("location", ["local", "cloud"])
+@pytest.mark.parametrize("team", [False, True])
+async def test_desktop_plugin_activation_matches_ordinary_session(
+    host, tmp_path, monkeypatch, location, team, wire_client,
+):
+    from box_agent.plugins import installed
+    from box_agent.plugins.desktop_components import SKILLS
+    from tests.test_managed_plugin_loading import install_builtin
+
+    monkeypatch.setenv("BOX_AGENT_RUNTIME_LOCATION", location)
+    home = tmp_path / "profile"
+    monkeypatch.setenv("BOX_AGENT_VIDEO_RUNTIME_READY", "1")
+    for component, methods in SKILLS.items():
+        install_builtin(home, component, methods)
+    names = [name for methods in SKILLS.values() for name in methods]
+    with installed.builtin_change(home, "browser", enabled=False):
+        pass
+    host._base_tools[:], host._skill_loader = create_skill_tools(
+        sources=[(home / "plugins/packages", "plugin"), (tmp_path / "user-skills", "user")],
+    )
+    profile = expert(defaultSkills=names, requiredSkills=names,
+                     skillBindings=[{"slug": name, "source": "BUILTIN"} for name in names])
+    selection = {"expertTeam": {"id": "team", "name": "Team",
+                                "leader": {"id": "lead", "name": "Lead"},
+                                "members": [profile]}} if team else {"expert": profile}
+    cwd = str(tmp_path / "workspace")
+    with installed.builtin_change(home, "browser", enabled=True):
+        pass
+    # A previously published plugin and a newly enabled one must both skip session-time scans.
+    def reject_user_scan(loader, source):
+        if source.source == "user":
+            raise AssertionError("Session creation scanned unrelated user skills")
+        return signature(loader, source)
+
+    signature = SkillLoader._source_signature
+    with monkeypatch.context() as patch:
+        patch.setattr(SkillLoader, "_source_signature", reject_user_scan)
+        response = await wire_client.new_session(cwd=cwd, **selection)
+    ordinary = await wire_client.new_session(cwd=cwd)
+    readers = [host._sessions[r.sessionId].agent.tools["get_skill"] for r in (response, ordinary)]
+    for reader in readers:
+        for name in names:
+            result = await reader.execute(name)
+            assert result.success and "Body" in result.content, result.error
+    for enabled in (False, True):
+        with installed.builtin_change(home, "browser", enabled=enabled):
+            pass
+        for reader in readers:
+            result = await reader.execute("browser-use")
+            assert result.success is enabled, result.error
+            if enabled:
+                assert "Body" in result.content
+            else:
+                assert "Body" not in (result.content or "")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("source", ["user", "builtin", "plugin"])
+@pytest.mark.parametrize("binding", ["BUILTIN", "MARKET", "TOOL", "unknown", None])
+async def test_skill_hints_leave_normal_lookup_unchanged(host, tmp_path, monkeypatch, source, binding):
+    monkeypatch.setenv("BOX_AGENT_RUNTIME_LOCATION", "cloud")
+    root = tmp_path / "methods"
+    write_skill(root, "review")
+    host._base_tools[:], host._skill_loader = create_skill_tools(sources=[(root, source)])
+    hints = [{"slug": "review", "source": binding}] if binding else [
+        {"slug": "review", "source": "MARKET", "skillId": []},
+        {"slug": "review", "source": "TOOL"},
+    ]
+    for selection in ({}, {"expert": expert(skillBindings=hints)}):
+        response = await host.new_session(cwd=str(tmp_path / "workspace"), **selection)
+        state = host._sessions[response.sessionId]
+        assert "review" not in state.agent.tools
+        read = await state.agent.tools["get_skill"].execute("review")
+        assert read.success and "review method body" in read.content
+        assert state.skill_loader.get_skill("review").source == source
 
 
 @pytest.mark.asyncio
@@ -322,7 +432,7 @@ async def test_cloud_restore_does_not_require_missing_user_skill(host, tmp_path,
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("location", ["local", "cloud"])
-async def test_declared_builtin_wins_only_in_expert_session_even_after_refresh(host, tmp_path, monkeypatch, location):
+async def test_builtin_hint_keeps_ordinary_precedence_after_refresh(host, tmp_path, monkeypatch, location):
     monkeypatch.setenv("BOX_AGENT_RUNTIME_LOCATION", location)
     user, builtin = tmp_path / "user-skills", tmp_path / "builtin"
     write_skill(user, "review")
@@ -336,8 +446,8 @@ async def test_declared_builtin_wins_only_in_expert_session_even_after_refresh(h
         if refresh:
             await state.skill_loader.areload()
         read = await state.agent.tools["get_skill"].execute("review")
-        assert read.success and "OFFICIAL_REVIEW" in read.content
-        assert state.skill_loader.get_skill("review").source == "builtin"
+        assert read.success and "OFFICIAL_REVIEW" not in read.content
+        assert state.skill_loader.get_skill("review").source == "user"
         assert host._skill_loader.get_skill("review").source == "user"
 
 
@@ -359,7 +469,8 @@ async def test_ordinary_empty_sessions_do_not_force_expert_refresh(host, tmp_pat
 
 
 @pytest.mark.parametrize("child_state", ["missing", "disabled", "broken", "cycle"])
-def test_transitive_dependency_identity_and_failure_category_are_structured(tmp_path, child_state):
+@pytest.mark.asyncio
+async def test_transitive_dependency_errors_are_tool_results(tmp_path, child_state):
     write_skill(tmp_path, "review", required=["evidence"])
     settings = tmp_path / "skill-settings.json"
     if child_state != "missing":
@@ -369,57 +480,23 @@ def test_transitive_dependency_identity_and_failure_category_are_structured(tmp_
         settings.write_text(json.dumps({"disabledSkillNames": ["evidence"]}))
     loader = SkillLoader(sources=[(tmp_path, "user")], skill_settings_path=settings)
     loader.discover_skills()
-    meta = {"expert": expert()}
-    with pytest.raises(ExpertDependencyError) as error:
-        validate_expert_dependencies(meta, ExpertSessionContext.from_meta(meta), loader, [])
-    item = error.value.dependencies[0]
-    assert item["name"] == "review"
+    result = await GetSkillTool(loader).execute("review")
+    assert not result.success
     code = {"missing": "SKILL_NOT_FOUND", "disabled": "SKILL_DISABLED",
             "broken": "SKILL_BROKEN", "cycle": "SKILL_DEPENDENCY_CYCLE"}[child_state]
-    assert item["dependencyCode"] == code
-    assert item["state"] == (child_state if child_state != "cycle" else "unavailable")
-    if child_state != "cycle":
-        assert item["dependencyName"] == "evidence"
-    else:
-        assert "dependencyName" not in item
-
-
-def test_missing_child_does_not_inherit_parent_market_installation_identity(tmp_path):
-    parent = write_skill(tmp_path, "review", required=["evidence"])
-    (parent / ".skill-installation.json").write_text(json.dumps({"source": "hub", "skillId": "market-parent"}))
-    loader = SkillLoader(sources=[(tmp_path, "user")])
-    loader.discover_skills()
-    meta = {"expert": expert(skillBindings=[{"slug": "review", "source": "MARKET", "skillId": "market-parent"}])}
-    with pytest.raises(ExpertDependencyError) as error:
-        validate_expert_dependencies(meta, ExpertSessionContext.from_meta(meta), loader, [])
-    item = error.value.dependencies[0]
-    assert item["source"] == "MARKET" and item["skillId"] == "market-parent"
-    assert item["dependencyName"] == "evidence" and item["dependencyCode"] == "SKILL_NOT_FOUND"
-
-
-def test_ungranted_child_remains_unavailable_instead_of_uploadable_missing(tmp_path):
-    write_skill(tmp_path, "review", required=["evidence"])
-    write_skill(tmp_path, "evidence")
-    loader = SkillLoader(sources=[(tmp_path, "user")])
-    loader.discover_skills()
-    meta = {"expert": expert()}
-    with pytest.raises(ExpertDependencyError) as error:
-        validate_expert_dependencies(meta, ExpertSessionContext.from_meta(meta), loader, [],
-                                     skill_access_filter=lambda skill: skill.name != "evidence")
-    item = error.value.dependencies[0]
-    assert item["state"] == "unavailable" and item["dependencyName"] == "evidence"
-    assert "dependencyCode" not in item
+    assert result.raw_output["code"] == code
+    assert not result.content
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("location", ["local", "cloud"])
-@pytest.mark.parametrize("binding, child, expected", [
-    ("BUILTIN", False, "builtin"),
-    (None, False, "user"),
-    (None, True, "builtin"),
+@pytest.mark.parametrize("binding, child", [
+    ("BUILTIN", False),
+    (None, False),
+    (None, True),
 ])
 async def test_expert_skill_survives_discovery_and_refresh(
-    host, tmp_path, monkeypatch, location, binding, child, expected,
+    host, tmp_path, monkeypatch, location, binding, child,
 ):
     monkeypatch.setenv("BOX_AGENT_RUNTIME_LOCATION", location)
     user, builtin = tmp_path / "user-skills", tmp_path / "builtin"
@@ -440,9 +517,12 @@ async def test_expert_skill_survives_discovery_and_refresh(
             if refresh:
                 await state.skill_loader.areload()
             read = await state.agent.tools["get_skill"].execute("review")
-            assert read.success, read.error
-            assert ("BODY_1.0" if expected == "builtin" else "BODY_2.0") in read.content
-            assert state.skill_loader.get_skill("review").source == expected
+            if child:
+                assert not read.success and read.raw_output["code"] == "SKILL_NOT_FOUND"
+                assert "missing" in read.error
+            else:
+                assert read.success and "BODY_2.0" in read.content
+            assert state.skill_loader.get_skill("review").source == "user"
             assert shared.get_skill("review").source == "user"
 
 

@@ -174,9 +174,6 @@ class ExpertProfile:
         if skill_lines:
             lines.append("- Skill contract:")
             lines.extend(skill_lines)
-            lines.append(
-                "  Treat skills as capabilities/tools. Use required/default skills when relevant, verify availability with the skill catalog, and do not fake tool results."
-            )
         if self.visible_rules:
             lines.append("- Visible rules (safe to reflect in the answer or process when useful):")
             lines.extend(f"  - {item}" for item in self.visible_rules)
@@ -612,7 +609,7 @@ class ExpertTeamProfile:
                 "  - Use the user's language. For Chinese sessions, prefer these visible sections when they fit the task: `团队判断/任务理解`, `分工`, `执行步骤`, `专家动作`, `汇总结论`, `风险/待确认`, `下一步`.",
                 "  - The `专家动作` / `Expert actions` section must list concrete member contributions before final synthesis or file delivery.",
                 "  - Each member contribution must contain substance: task focus, evidence or assumptions, 3-5 findings/decisions when appropriate, risks, and any produced artifact or handoff.",
-                "  - If a member used a tool or generated a file/asset, include the relevant path or result. If a required tool was unavailable, mark that member output as blocked and explain the next executable step.",
+                "  - If a member used a tool or generated a file/asset, include the relevant path or result. If a tool was unavailable, explain any remaining limitation and what can still be done.",
                 "  - The leader synthesis must explicitly say how member outputs changed the final deliverable.",
                 "  - For tiny tasks, keep the structure compact but still preserve the team framing.",
             ]
@@ -719,7 +716,6 @@ class ExpertSessionContext:
     skill_directories: list[Path] = field(default_factory=list)
     skill_bindings_by_directory: dict[Path, frozenset[str]] = field(default_factory=dict)
     skill_bindings_by_path: dict[Path, str] = field(default_factory=dict)
-    unavailable_optional_skills: list[dict[str, str]] = field(default_factory=list)
 
     @classmethod
     def from_meta(cls, raw_meta: Any) -> "ExpertSessionContext | None":
@@ -790,12 +786,11 @@ class ExpertSessionContext:
             sections.append(self.expert.render_prompt())
         if self.team:
             sections.append(self.team.render_prompt())
-        if self.unavailable_optional_skills:
-            sections.append("## Unavailable optional expert skills\n" + "\n".join(
-                f"- {item['expertName']} (`{item['expertId']}`): `{item['name']}` "
-                f"(skillId `{item['skillId'] or '<invalid>'}`; required skillId `{item['requiredSkillId']}`). "
-                + item["reason"] for item in self.unavailable_optional_skills
-            ))
+        if self.skill_names():
+            sections.append(
+                "Use get_skill directly for relevant skills and call available tools normally. "
+                "If a read fails, use the error to decide how to continue. Never invent tool results."
+            )
         return "\n\n".join(sections)
 
     def to_metadata(self) -> dict[str, object]:
@@ -804,8 +799,6 @@ class ExpertSessionContext:
             meta["expert"] = self.expert.to_metadata()
         if self.team:
             meta["expert_team"] = self.team.to_metadata()
-        if self.unavailable_optional_skills:
-            meta["unavailable_optional_skills"] = self.unavailable_optional_skills
         return meta
 
     def skill_query(self) -> str:
