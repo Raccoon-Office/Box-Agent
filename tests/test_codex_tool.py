@@ -183,6 +183,31 @@ def test_registration_requires_explicit_adapter_code_workspace_and_permission(tm
     assert not can_delegate_tool(CodeAssistantTool.name, CodeAssistantTool(tmp_path, adapter))
 
 
+@pytest.mark.parametrize("permission", ["default", "unrestricted_filesystem", "full_access"])
+async def test_no_adapter_or_selection_keeps_the_existing_code_session(tmp_path, monkeypatch, permission):
+    monkeypatch.delenv("BOX_AGENT_CODEX_ACP_JS", raising=False)
+    seen = []
+
+    class Parent(DummyLLM):
+        async def generate_stream(self, messages, tools, **kwargs):
+            seen.append({t.name for t in tools})
+            yield StreamEvent(type="text", delta="done")
+            yield StreamEvent(type="finish", finish_reason="stop")
+
+    conn = DummyConn()
+    host = BoxACPAgent(conn, config(tmp_path), Parent(), [], "system")
+    try:
+        session = await host.new_session(str(tmp_path), sessionMode="code_agent", permissionMode=permission)
+        assert "codeAssistantVersions" not in session.field_meta["capabilities"]
+        assert CodeAssistantTool.name not in host._sessions[session.session_id].agent.tools
+        result = await host.prompt(session_id=session.session_id, prompt=[text_block("Please run the tests")])
+        assert result.stop_reason == "end_turn"
+        assert len(seen) == 1 and CodeAssistantTool.name not in seen[0]
+        assert not any(getattr(u.update, "title", None) == CodeAssistantTool.name for u in conn.updates)
+    finally:
+        await host.aclose()
+
+
 async def test_codex_returns_final_text_only_and_limits_model_inputs(tmp_path, adapter, caplog, capfd):
     tool = CodeAssistantTool(tmp_path, adapter)
     for args in ({"task": "  "}, {"task": "/logout"}, {"task": "\x1b[2Khide"}, {"task": "x", "mode": "agent-full-access"},
@@ -819,7 +844,8 @@ async def test_only_the_native_assistants_actual_decisions_are_relayed(tmp_path,
                 else schema.DeniedOutcome(outcome="cancelled")
             ))
 
-    host = BoxACPAgent(Host(), config(tmp_path, adapter), DummyLLM(), [], "system")
+    conn = Host()
+    host = BoxACPAgent(conn, config(tmp_path, adapter), DummyLLM(), [], "system")
     try:
         s = await host.new_session(str(tmp_path), sessionMode="code_agent", permissionMode="default")
         await host.prompt(session_id=s.session_id, prompt=[text_block("ask")], codeAssistant=NATIVE,
@@ -835,6 +861,15 @@ async def test_only_the_native_assistants_actual_decisions_are_relayed(tmp_path,
         receipt = host._sessions[s.session_id].agent.session_log.code_assistant_receipt("question")
         assert receipt["success"] and receipt["rawOutput"]["stopReason"] == "end_turn"
         assert receipt["rawOutput"]["permissionDenied"] is (selection != "specific:scope")
+        conn.updates.clear()
+        await host.load_session(str(tmp_path), s.session_id, sessionMode="code_agent")
+        assert any(isinstance(u.update, schema.ToolCallStart) and u.update.kind == "execute"
+                   and u.update.tool_call_id == receipt["toolCallId"] for u in conn.updates)
+        [replayed] = [u.update for u in conn.updates
+                      if getattr(u.update, "tool_call_id", None) == receipt["toolCallId"]
+                      and getattr(u.update, "status", None) == "completed"]
+        assert replayed.raw_output == receipt["rawOutput"]
+        assert len(requests) == 1 and (tmp_path / "methods").read_text().count("session/prompt") == 1
     finally:
         await host.aclose()
 
@@ -901,8 +936,78 @@ async def test_model_cannot_assert_user_choice_and_native_options_are_not_sessio
     assert not store.has_grant("safety", "code_assistant")
 
 
+class _ProposesExecution(DummyLLM):
+    async def generate_stream(self, messages, tools=None, **kwargs):
+        results = [m.content for m in messages if m.role == "tool"]
+        if not results:
+            call = ToolCall(id="proposal", type="function", function=FunctionCall(
+                name=CodeAssistantTool.name, arguments={"assistant": "codex", "mode": "execute", "task": "ask"},
+            ))
+            yield StreamEvent(type="finish", finish_reason="tool_use", tool_calls=[call])
+            return
+        self.reply = results[-1]
+        yield StreamEvent(type="text", delta="done")
+        yield StreamEvent(type="finish", finish_reason="stop")
+
+
+async def test_acp_proposal_and_assistant_question_reach_the_host(tmp_path, adapter):
+    asked = []
+
+    class Host(DummyConn):
+        async def request_permission(self, session_id, tool_call, options):
+            asked.append([o.option_id for o in options])
+            answer = "specific:scope" if (tool_call.field_meta or {}).get("codeAssistant") else "approve"
+            return schema.RequestPermissionResponse(outcome=schema.AllowedOutcome(
+                outcome="selected", option_id=answer,
+            ))
+
+    parent = _ProposesExecution()
+    conn = Host()
+    host = BoxACPAgent(conn, config(tmp_path, adapter), parent, [], "system")
+    try:
+        s = await host.new_session(str(tmp_path), sessionMode="code_agent", permissionMode="full_access")
+        await host.prompt(session_id=s.session_id, prompt=[text_block("Ask Codex to run tests")])
+        assert "native response specific:scope" in parent.reply
+        assert asked == [["approve", "reject"], ["run:once", "specific:scope", "refuse"]]
+        conn.updates.clear()
+        await host.load_session(str(tmp_path), s.session_id, sessionMode="code_agent", permissionMode="full_access")
+        [replayed] = [u.update for u in conn.updates if getattr(u.update, "tool_call_id", None) == "proposal"
+                      and getattr(u.update, "status", None) == "completed"]
+        assert replayed.raw_output == {"stopReason": "end_turn", "mode": "native",
+                                       "permissionDenied": False, "truncated": False}
+        assert len(asked) == 2 and (tmp_path / "methods").read_text().count("session/prompt") == 1
+    finally:
+        await host.aclose()
+
+
 async def test_cli_proposal_and_assistant_question_are_distinct(tmp_path, adapter, monkeypatch, capsys):
-    from box_agent import cli_permissions
+    from box_agent import cli, cli_permissions
+    from box_agent.llm.llm_wrapper import LLMClient
+
+    parent = _ProposesExecution()
+    workspace = tmp_path / "workspace"
+    cli.WorkspaceRegistry().set(workspace, "code")
+    prompt = tmp_path / "prompt.md"
+    prompt.write_text("Use the offered tools. {SANDBOX_INFO}", encoding="utf-8")
+    settings = config(workspace, adapter)
+    settings.agent.system_prompt_path = str(prompt)
+    settings.llm.retry.enabled = False
+    typed = iter(["Ask Codex to run tests", "/exit"])
+
+    class Terminal:
+        async def prompt_async(self, *args, **kwargs):
+            return next(typed)
+
+    def client_factory(**kwargs):
+        client = LLMClient(**kwargs)
+        client._client = parent
+        return client
+
+    monkeypatch.setattr(cli.Config, "get_default_config_path", staticmethod(lambda: prompt))
+    monkeypatch.setattr(cli.Config, "from_yaml", staticmethod(lambda _: settings))
+    monkeypatch.setattr(cli, "LLMClient", client_factory)
+    monkeypatch.setattr(cli, "PromptSession", lambda **kwargs: Terminal())
+    monkeypatch.setattr(cli, "build_cli_env_context", lambda: None)
 
     inputs = iter(["1", "2"])
 
@@ -910,14 +1015,43 @@ async def test_cli_proposal_and_assistant_question_are_distinct(tmp_path, adapte
         return next(inputs)
 
     monkeypatch.setattr(cli_permissions, "_prompt_choice", select)
-    cli = cli_permissions.CLIPermissionNegotiator(cli_permissions.GrantStore())
-    ctx = ToolInvocationContext(permission_negotiator=cli)
-    result = await CodeAssistantTool(tmp_path, adapter).invoke(
-        {"assistant": "codex", "mode": "execute", "task": "ask"}, context=ctx,
-    )
+    assert await cli.run_agent(workspace, sandbox_mode=False, verify_api=False,
+                               permission_mode="full_access", goal_autopilot_enabled=False) == 0
     output = capsys.readouterr().out
+    assert "native response specific:scope" in parent.reply
     assert "使用自身权限" in output and "test --suite=unit" in output and "Allow exact test" in output
-    assert result.success and result.content == "native response specific:scope"
+
+
+async def test_cancel_pending_assistant_question_stops_the_host_wait(tmp_path, adapter):
+    from box_agent.run_control import CancellablePermissionNegotiator, RunControl
+
+    started, stopped = asyncio.Event(), asyncio.Event()
+
+    async def ask(*args):
+        started.set()
+        try:
+            await asyncio.Event().wait()
+        finally:
+            stopped.set()
+
+    control = RunControl()
+    ctx = context()
+    ctx.permission_negotiator.ask_code_assistant = ask
+    wrapped = CancellablePermissionNegotiator(ctx.permission_negotiator, control)
+    turn = asyncio.create_task(CodeAssistantTool(tmp_path, adapter).invoke(
+        {"assistant": "codex", "mode": "execute", "task": "ask"},
+        context=ToolInvocationContext(permission_negotiator=wrapped),
+    ))
+    try:
+        await asyncio.wait_for(started.wait(), 5)
+        control.request_cancel()
+        result = await asyncio.wait_for(turn, 5)
+        await asyncio.wait_for(stopped.wait(), 1)
+        assert result.content == "native response cancelled"
+        assert result.raw_output["permissionDenied"]
+    finally:
+        turn.cancel()
+        await asyncio.gather(turn, return_exceptions=True)
 
 
 async def test_failed_cleanup_keeps_native_reply_and_does_not_replay_writes(tmp_path, adapter, monkeypatch):

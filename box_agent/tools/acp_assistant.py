@@ -72,7 +72,7 @@ class _Stdio:
 
 @dataclass
 class _Turn:
-    ask: Callable[..., Awaitable[schema.RequestPermissionResponse]] | None = None
+    ask: Callable[..., Awaitable[schema.RequestPermissionResponse | None]] | None = None
     progress: Callable[[str], Awaitable[None]] | None = None
     session_id: str | None = None
     message_id: str | None = None
@@ -104,8 +104,8 @@ class _Turn:
 
     async def request_permission(self, session_id, tool_call, options, **kwargs):
         if self.prompt_sent and session_id == self.session_id:
-            if self.ask:
-                response = await self.ask(tool_call, options)
+            response = await self.ask(tool_call, options) if self.ask else None
+            if response is not None:
                 outcome = response.outcome
                 # A declined action is distinct from the assistant's turn result.
                 self.denied |= isinstance(outcome, schema.DeniedOutcome) or any(

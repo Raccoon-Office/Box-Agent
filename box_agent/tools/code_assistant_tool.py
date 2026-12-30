@@ -140,5 +140,5 @@ class CodeAssistantTool(Tool):
         check_tool_cancellation()
         if not await _negotiator.negotiate(request):
             return ToolResult(success=False, error=f"未获本次 {adapter.label} 委托授权，未发送任务。请勿重试。")
-        ask = partial(_negotiator.ask_code_assistant, assistant) if native else None
-        return await run_assistant(adapter, self.workspace, task, ask=ask)
+        ask = getattr(_negotiator, "ask_code_assistant", None) if native else None
+        return await run_assistant(adapter, self.workspace, task, ask=partial(ask, assistant) if ask else None)

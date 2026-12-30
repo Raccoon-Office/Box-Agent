@@ -688,6 +688,11 @@ def sync_mcp_tool_list(
     base_tools[:] = list(tool_map.values())
 
 
+def code_assistant_configured(config: Config) -> bool:
+    """The host or the user must supply an ACP adapter."""
+    return bool(config.tools.codex_acp_path or os.environ.get("BOX_AGENT_CODEX_ACP_JS"))
+
+
 def resolve_workspace_tool_availability(
     config: Config,
     *,
@@ -890,7 +895,7 @@ def _workspace_tool_registrations(
         and allow_full_access and permission_engine is None
         and config.tools.enable_bash and config.tools.enable_file_tools
         and config.tools.enable_sub_agent
-        and (config.tools.codex_acp_path or os.environ.get("BOX_AGENT_CODEX_ACP_JS"))
+        and code_assistant_configured(config)
     ):
         from .code_assistant_tool import CodeAssistantTool
 

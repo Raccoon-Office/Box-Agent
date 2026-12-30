@@ -147,7 +147,7 @@ ACP 接受轮次前预留业务身份；旧记录可无 input_fingerprint。绑�
 
 在发送任务前，`input/code_assistant` 先记录轮次和调用编号。收到回复后，先用相同编号记录 `success`、`content` 和 `rawOutput`，再通知宿主。这里的 `success` 表示助手正常返回，测试是否通过以其回复为准。两条记录均标为 `ignorable: true`。
 
-如果 `user/message` 尚未提交，同一轮恢复时优先复用已落盘的结果。只有第一条记录时，调用的执行状态未知，文件可能已改动，不重新发送。消息提交后，从 `input_facts.code_assistant_tool` 回放回复。历史编辑舍弃的记录不参与回放。
+如果 `user/message` 尚未提交，同一轮恢复时优先复用已落盘的结果。只有第一条记录时，调用的执行状态未知，文件可能已改动，不重新发送。消息提交后，从 `input_facts.code_assistant_tool` 回放回复和 `rawOutput`，保留助手的结束原因、操作被拒绝或取消的标记、截断标记和执行模式。旧记录没有 `rawOutput` 时仍回放文本和完成状态。历史编辑舍弃的记录不参与回放。
 
 ### 3.3 history/revise
 

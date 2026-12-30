@@ -80,6 +80,8 @@ box-agent config --get tools.codex_acp_path
 
 **宿主协议**
 
+只有为本地代码会话配置了适配器，Agent 才会在握手时声明 `codeAssistantVersions`。未提供适配器的客户端继续使用原有会话。该声明不校验本机 Codex 登录状态。
+
 - 在 `session/new` 指定 `{"sessionMode":"code_agent"}`，查看响应 `_meta.capabilities.codeAssistantVersions`。仅在包含版本 2 时允许用户直接选择执行。用户点击发送后，将 `{"codeAssistant":{"id":"codex","mode":"execute"},"inputContext":{"schemaVersion":1,"userRequest":"修复求和错误，运行测试并返回结果"}}` 写入本次 `session/prompt._meta`。这是可信宿主对用户选择的声明，不能从模型输出、插件、历史、定时任务或远程请求中复制。旧版字符串 `"codex"` 仍按版本 1 的只读分析和逐次确认处理，不能把旧选择自动转为执行。
 - 版本 2 必须单独传入非空的 `inputContext.userRequest`。缺少独立原文或内容空白时，宿主收到 `CODE_ASSISTANT_USER_REQUEST_REQUIRED`，不会启动助手或由主模型接手。结构不合法时沿用输入校验错误。
 - Box-Agent 使用本轮用户原始任务和当前项目启动独立的临时 ACP 会话，不附带完整历史、剪贴板、Box-Agent 模型密钥或 MCP 列表。执行方式由助手决定。Codex 适配器收到原始任务时不指定 `INITIAL_AGENT_MODE`，不主动切换模式或自动批准任何操作。

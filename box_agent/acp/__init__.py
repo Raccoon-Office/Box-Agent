@@ -124,6 +124,7 @@ from box_agent.tools.setup import (
     build_file_delivery_prompt,
     build_image_generation_prompt,
     build_sandbox_info_prompt,
+    code_assistant_configured,
     initialize_base_tools,
     render_system_prompt_template,
     normalize_agent_identity,
@@ -3234,7 +3235,6 @@ class BoxACPAgent:
                     self._config, sandbox_mode=session_sandbox_mode,
                     session_mode=session_mode, llm=session_llm,
                     runtime_env=runtime_context.env(), process_owner_id=process_owner_id,
-                    bypass_dangerous_command_approval=permission_mode == "full_access",
                 ))
                 # Restored logs pin the same interface used by Agent registration.
                 tool_version = self._config.agent.tool_interface_version
@@ -3598,7 +3598,7 @@ class BoxACPAgent:
                 response_meta["capabilities"]["runtime_environment_versions"] = [1]
             if host_operation_cancellation:
                 response_meta["capabilities"]["host_operation_cancellation_versions"] = [1]
-            if session_mode == "code_agent":
+            if session_mode == "code_agent" and code_assistant_configured(self._config):
                 response_meta["capabilities"]["code_assistant_versions"] = [1, 2]
             if connector_discovery is not None:
                 response_meta["capabilities"]["connector_discovery_versions"] = [1]
@@ -3962,9 +3962,11 @@ class BoxACPAgent:
                         saved = (record or {}).get(key)
                         if saved:
                             updates.append(start_tool_call(saved["toolCallId"], saved["name"],
+                                                           kind="execute" if key == "code_assistant_tool" else None,
                                                            raw_input=saved["arguments"]))
                             updates.append(update_tool_call(saved["toolCallId"],
                                 status="completed" if saved["success"] else "failed",
+                                raw_output=saved.get("rawOutput"),
                                 content=[tool_content(text_block(saved["content"]))]))
                 elif message.role == "assistant":
                     if message.content:
@@ -3972,8 +3974,11 @@ class BoxACPAgent:
                     for call in message.tool_calls or []:
                         updates.append(start_tool_call(call.id, call.function.name, raw_input=call.function.arguments))
                 elif message.role == "tool":
-                    failed = bool(saved_data.get("error")) or saved_data.get("result", {}).get("success") is False
+                    result = saved_data.get("result", {})
+                    failed = bool(saved_data.get("error")) or result.get("success") is False
                     updates.append(update_tool_call(message.tool_call_id, status="failed" if failed else "completed",
+                                                    raw_output=(result.get("rawOutput")
+                                                                if message.name == "delegate_to_code_agent" else None),
                                                     content=[tool_content(text_block(str(message.content)))]))
                 for index, update in enumerate(updates):
                     update.field_meta = {
@@ -4110,7 +4115,7 @@ class BoxACPAgent:
             content=[tool_content(text_block(detail))], raw_output=raw_output,
         ))
         return {"toolCallId": call_id, "name": name, "arguments": args,
-                "success": success, "content": detail}
+                "success": success, "content": detail, "rawOutput": raw_output}
 
     async def _run_image_attachment_tool(
         self, *, state: SessionState, session_id: str, turn_id: str,
