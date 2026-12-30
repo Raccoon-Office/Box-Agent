@@ -1254,9 +1254,32 @@ async def test_failed_cleanup_keeps_native_reply_and_does_not_replay_writes(tmp_
         await host.aclose()
 
 
+@pytest.mark.parametrize("choice", [
+    {"mode": "execute"}, {"mode": "execute", "id": "  "}, {"mode": "execute", "id": 1},
+    {"mode": "read-only", "id": "codex"}, {"id": "codex"}, None, "  ", ["codex"],
+])
+async def test_invalid_assistant_choice_cannot_hand_execution_to_the_parent(tmp_path, adapter, choice):
+    from acp import RequestError
+
+    llm = DummyLLM()
+    host = BoxACPAgent(DummyConn(), config(tmp_path, adapter), llm, [], "system")
+    try:
+        session = await host.new_session(str(tmp_path), sessionMode="code_agent", permissionMode="full_access")
+        turn = dict(session_id=session.session_id, prompt=[text_block("fix")], turnId="retry",
+                    inputContext=request_context("fix"))
+        with pytest.raises(RequestError, match="INVALID_CODE_ASSISTANT") as error:
+            await host.prompt(**turn, codeAssistant=choice)
+        assert error.value.code == -32602
+        assert not llm.calls and not (tmp_path / "methods").exists()
+        assert not host._sessions[session.session_id].agent.session_log.turn_binding("retry")
+        await host.prompt(**turn, codeAssistant=NATIVE)
+        assert (tmp_path / "result").read_text().splitlines() == ["written by adapter"]
+    finally:
+        await host.aclose()
+
+
 @pytest.mark.parametrize("meta", [
     {"autoRecovery": True}, {"scheduleTaskId": "job"}, {"sourceDeviceId": "phone"},
-    {"codeAssistant": {"mode": "read-only", "id": "codex"}},
     {"codeAssistant": {"mode": "execute", "id": "unregistered"}},
 ])
 async def test_native_selection_is_not_a_background_or_arbitrary_launch_channel(tmp_path, adapter, meta):

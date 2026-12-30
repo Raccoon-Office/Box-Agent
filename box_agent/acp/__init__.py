@@ -529,10 +529,15 @@ def _meta_string(meta: Any, *keys: str) -> str:
 
 def _code_assistant_choice(meta: dict) -> str | dict[str, str]:
     # A v1 string always means review. Only a foreground v2 selection opts into execution.
-    value = meta.get("code_assistant")
+    if "code_assistant" not in meta:
+        return ""
+    value = meta["code_assistant"]
+    if isinstance(value, str) and value.strip():
+        return value.strip()
     if isinstance(value, dict) and value.get("mode") == "execute" and (name := _meta_string(value, "id")):
         return {"id": name, "mode": "execute"}
-    return _meta_string(meta, "code_assistant")
+    # Treating a malformed selection as absent would let the parent act on the task.
+    raise RequestError(-32602, "INVALID_CODE_ASSISTANT")
 
 
 def _meta_string_list(meta: Any, *keys: str, limit: int | None = None) -> list[str]:
