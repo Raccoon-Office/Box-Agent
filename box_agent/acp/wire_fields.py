@@ -34,7 +34,7 @@ _FIELDS = {
         "raccoon_thinking_level deep_think execution_profile host_client_info host_capabilities "
         "permission_mode filesystem_policy officev3_permissions_override artifact_mode workspace_layout "
         "env_context session_continuation history_edit input_context selection_context database_context "
-        "change_checkpoint selected_skill_names selected_connector_ids connector_discovery self_evolve "
+        "change_checkpoint code_assistant selected_skill_names selected_connector_ids connector_discovery self_evolve "
         "connector_statuses connector_status_unavailable connector_continuation component_continuation "
         "user_decision billing_resume memory_preload_receipt browser_host_binding goal_objective "
         "ui_language session_title image_attachment_paths plan_approval plan_approval_decision "
@@ -91,7 +91,7 @@ _FIELDS = {
     "response.capabilities": (
         "session_continuation_versions history_revision_versions managed_mcp_config_versions "
         "change_checkpoint_versions execution_result_partial_versions skillhub_search_versions skillhub_install_versions "
-        "runtime_environment_versions connector_discovery_versions"
+        "runtime_environment_versions connector_discovery_versions code_assistant_versions"
     ),
     "response.expertContext": "expert_team",
     "request.llmBinding.autoRouting.models": "ability_level context_window max_tokens",

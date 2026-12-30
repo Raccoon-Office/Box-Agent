@@ -127,6 +127,8 @@ Lab 的普通发送、历史编辑重发和 `_inject` 使用同一组 `_meta` �
 
 幂等指纹纳入规范化后的语义上下文，忽略 trace ID、时间戳等传输元数据。相同 ID/相同输入保留既有去重行为；同一轮次或补充 ID 携带不同语义输入分别返回 `TURN_IDEMPOTENCY_CONFLICT` 或 `INJECTION_IDEMPOTENCY_CONFLICT`。没有新上下文的旧请求沿用原指纹。
 
+本地代码会话可在 `session/prompt._meta.codeAssistant` 指定本次[代码助手](../INTEGRATION.md#委托本机-codex)。版本 2 的显式执行请求为 `{"id":"codex","mode":"execute"}`，需同时在同一条消息的 `_meta.inputContext.userRequest` 提供独立的非空用户原文。由助手自行执行并决定何时询问，宿主按其原始选项回复。主模型本轮只转述结果，不重复执行。版本 1 的字符串保持只读。规范化后的助手选择和方式参与轮次指纹。委托前先写入 `input/code_assistant` 记录并落盘，完成通知前再次写入结果。若 `user/message` 尚未提交，同一轮重试只复用结果，只有初始记录时报告状态未知，不再请求授权或启动助手。旧版可跳过这类记录，已提交的消息仍通过 `input_facts` 回放。
+
 直接回归见 `tests/test_input_context.py`、`tests/test_message_injections.py` 和历史编辑测试。配套 Lab 的 `boxAgentSdk.spec.ts` 使用真实 SDK 子进程及受控模型，记录普通发送与运行中补充实际交给模型的消息；它证明合同贯通，不代替真实模型和原生界面验收。
 
 ## 2B：已准备文件的 resource_link
