@@ -338,7 +338,7 @@ uv run python -m box_agent.trace_viewer.server --port 8766
 
 ## ACP 与编辑器集成
 
-完整权限的代码会话可通过 ACP [请本机 Codex 检查项目](docs/INTEGRATION.md#委托本机-codex)。配套桌面端内置适配器，独立部署可手动配置。每次委托都需要确认。Codex 只读分析，任务和相关代码可能发送到外部服务并消耗本机 Codex 账号额度。Box-Agent 按用户要求核对建议、修改文件并运行测试。
+在本地代码会话中，可通过 ACP [选择本机 Codex 执行本次任务](docs/INTEGRATION.md#委托本机-codex)。Codex 直接修改项目、运行测试，并把结果返回给 Box-Agent。它使用本机 Codex 的账号、额度和权限，可能访问项目以外的文件，并将相关代码发送到外部服务。配套桌面端内置适配器，独立部署可手动配置。
 
 主聊天请求收到小浣熊网关返回的 HTTP 429 时，`200103`、`200108`、`200109`、`200110` 四个业务码使用服务端提供的展示文案。ACP 轮次结果的 `_meta.error` 携带同一文案。收到 `200109` 时，当前轮次立即结束，`_meta.errorDetails.retryable` 为 `false`。
 

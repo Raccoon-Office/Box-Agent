@@ -58,35 +58,39 @@ SDK 0.12.1 与配套 Lab 的接口、生命周期约束和回归矩阵见
 
 ### 委托本机 Codex
 
-在本地代码会话中，可请 Codex 检查当前项目、分析失败原因或给出补丁建议。例如「检查 calc.py 为什么漏加最后一个数，给出最小修改建议。请小浣熊核对建议，修改文件并运行测试。」
+在本地代码任务中选择「代码助手 → 本次交给 Codex 执行」，然后发送任务。例如「修复 calc.py 中 total 漏加最后一个数的问题，运行 python3 -B test_calc.py，返回改动和测试输出。」
 
-**开始使用**
+1. 在本机安装 [Codex CLI](https://github.com/openai/codex) 0.166.0 或更高版本，运行 `codex login` 登录。配套桌面端内置 [Codex ACP 适配器](https://github.com/agentclientprotocol/codex-acp) 2.18.0。无需手工填写路径。
+2. 选择只对下一条本地代码消息生效，发送前可以取消。三档 Box-Agent 文件权限下都可用。点击发送即委托，无需再批准一次。Codex 直接在当前项目中修改文件、运行命令和测试。小浣熊展示并总结它的回复，不重复执行。
+3. Codex 使用本机账号、额度、工具和权限设置。若 Codex 自身要求选择，界面会展示其选项。不同配置可能只允许读取，也可能允许操作项目外的文件。Box-Agent 不替 Codex 设置权限或接管其命令，Box-Agent 的文件限制、删除备份和撤销能力不覆盖这些外部操作。只在信任的项目中使用，重要改动请先保存。任务和相关代码可能发送到外部服务。
+4. 用户停止后，Box-Agent 取消本次委托并回收进程。已经发生的改动可能保留。超时、断线或测试失败请先核对当前项目状态。
 
-1. 安装 [Codex CLI](https://github.com/openai/codex) 0.166.0 或更高版本，运行 `codex login` 登录。配套桌面端已包含 [Codex ACP 适配器](https://github.com/agentclientprotocol/codex-acp) 2.18.0，启动时由宿主提供入口文件和 Node.js。无需手工填写路径。
-2. 只在可信项目使用完整权限的代码模式。宿主创建会话时显式传 `{"sessionMode":"code_agent","permissionMode":"full_access"}`，文件、Bash 和子任务工具均需启用。仅放开文件范围、普通模式或子任务中均不可用。
-3. 在输入框选择「代码助手」中的 Codex，点击「仅本次使用」。发送后，核对确认卡里的项目和任务。每次单独确认，拒绝或超时均不启动助手。此选择只对本条消息生效。
-4. Codex 使用本机账号、配置和额度。它可以读取本机文件，任务和相关代码可能发送到外部服务。只读模式仍可运行读取命令，使用前请检查 Codex 自身配置的工具和服务。不要在任务中包含密钥。
+**独立部署**
 
-单独运行 Box-Agent 时，可显式指定可信的适配器可执行文件。以下命令适用于 macOS 和 Linux。先切换到信任的项目目录，确保当前环境能找到 Node.js 和 Codex。最后一行把当前项目登记为代码工作区，以完整权限启动交互式会话。请在会话里明确要求使用 Codex。非交互式 `--task` 无法完成逐次确认。
+宿主可通过 `tools.codex_acp_path` 指定可信的适配器可执行文件，使用绝对路径。macOS 和 Linux 可按下列方式准备。
 
 ```sh
 npm install -g @agentclientprotocol/codex-acp@2.18.0
 codex login status
 box-agent config --set tools.codex_acp_path "$(command -v codex-acp)"
 box-agent config --get tools.codex_acp_path
-box-agent --workspace "$PWD" --workspace-type code --permission-mode full_access
 ```
 
-显式配置的 `tools.codex_acp_path` 优先，值必须是可执行文件的绝对路径。未配置时，桌面宿主通过 `BOX_AGENT_CODEX_ACP_JS` 传入内置适配器脚本，通过 `BOX_AGENT_NODE` 传入运行它的 Node.js 路径。仅在宿主未提供 Node.js 路径时才查找本机安装。这些启动信息都不接受模型参数。
+未显式指定时，桌面宿主通过 `BOX_AGENT_CODEX_ACP_JS` 提供内置脚本，通过 `BOX_AGENT_NODE` 提供 Node.js，未提供 Node.js 路径时查找本机安装。模型不能传入可执行文件、环境、工作目录或权限策略。清除独立配置可执行 `box-agent config --set tools.codex_acp_path null` 并重启。使用内置适配器的宿主需同时停用入口并停止提供脚本。
 
-**宿主与执行流程**
+**宿主协议**
 
-- 代码会话的 `session/new` 返回 `_meta.capabilities.codeAssistantVersions: [1]` 表明能识别选择，实际可用性仍取决于权限和安装情况。旧版未声明时，宿主应提示本次未委托。不要把选择写入会话设置、历史重试或自动续跑请求。
-- 用户主动选择时，宿主仅在本轮 `session/prompt._meta` 中传入 `{"codeAssistant":"codex"}`。Box-Agent 在主模型执行前使用用户原始任务发起一次委托，确认卡显示具体内容。主模型也可按用户要求调用 `delegate_to_code_agent`，例如 `{"assistant":"codex","task":"检查 calc.py 漏算的原因，给出补丁建议。"}`。两条路径都通过 `session/request_permission` 逐次确认，`scope=safety`、`requestedScope=code_assistant`，只接受单次批准。没有交互授权通道时不发送。
-- 助手名仅匹配本地登记的适配器。工作目录固定为当前项目，每次建立独立的临时 ACP 会话，确认只读模式后才发出任务。不会自动转发聊天历史、剪贴板、Box-Agent 的模型密钥或 MCP 列表。助手额外申请的权限一律拒绝。
-- `session/update` 通过普通工具事件显示执行情况。等待回复上限 15 分钟，收集最后一条文本回复，最多 10 万字符。完成事件的 `rawOutput` 包含 `stopReason`、`permissionDenied` 和 `truncated`。主模型把回复作为外部参考资料，按用户要求通过原有文件工具核对和修改，再执行测试。助手的建议不能代替用户授权或实际测试。
-- 失败返回原因和已有文本。取消只停止本次执行。重新打开会话仅重放已保存的结果。独立部署可用 `box-agent config --set tools.codex_acp_path null` 清除手动配置并重启。宿主提供内置适配器时，还需停用宿主入口和 `BOX_AGENT_CODEX_ACP_JS` 才会撤下工具。
-- 通知中断时，宿主应保留原 `turnId`、助手选择和输入。已有助手回复会被复用，状态未知时明确提示且不重发。已提交的消息沿用 `TURN_ALREADY_ACCEPTED`，可通过 `session/load` 查看。若要重新委托，请发送一条新消息并再次确认。命令行会将换行等字符转义显示，拒绝可覆盖或重排文字的控制字符。
+- 在 `session/new` 指定 `{"sessionMode":"code_agent"}`，查看响应 `_meta.capabilities.codeAssistantVersions`。仅在包含版本 2 时允许用户直接选择执行。用户点击发送后，仅将 `{"codeAssistant":{"id":"codex","mode":"execute"}}` 写入本次 `session/prompt._meta`。这是可信宿主对用户选择的声明，不能从模型输出、插件、历史、定时任务或远程请求中复制。旧版字符串 `"codex"` 仍按版本 1 的只读分析和逐次确认处理，不能把旧选择自动转为执行。
+- Box-Agent 使用本轮用户原始任务和当前项目启动独立的临时 ACP 会话，不附带完整历史、剪贴板、Box-Agent 模型密钥或 MCP 列表。执行方式由助手决定。Codex 适配器收到原始任务时不指定 `INITIAL_AGENT_MODE`，不主动切换模式或自动批准任何操作。
+- Codex 自身的 `session/request_permission` 通过父会话转发，`toolCall._meta.codeAssistant` 标明来源。展示 `title`、`locations`、实际输入和 `options`，原样返回选中的 `optionId` 或 `cancelled`。选项可以有相同的 `kind`。这些选择不写入 Box-Agent 的会话授权。
+- 通过 `session/update` 的工具事件展示处理状态和最后一条文本回复，最长等待 15 分钟，回复最多 10 万字符。执行活动只发送类别，不回传内部思考或逐条命令输出。`rawOutput` 包含 `mode`、`stopReason`、`permissionDenied` 和 `truncated`。正常返回仅表示对话完成，改动和测试是否成功以实际结果为准。
+- 每条消息使用独立 `turnId`。同一轮传输重试须保留原始选择和输入，已有结果会复用，状态未知时不重发。打开历史仅回放结果。详见[执行记录](SESSION_LOG_FORMAT_CN.md#本轮代码助手的执行记录)。
+
+**用户没有预选助手时**
+
+在已启用文件、Bash 和子任务工具的完整权限代码会话中，模型可按用户的明确要求提议调用 `delegate_to_code_agent`。例如 `{"assistant":"codex","mode":"execute","task":"修复 total 并运行测试"}`。模型提议不代表用户已经选择，宿主先展示要委托的任务供用户选择。执行提议使用 `requestedScope=code_assistant` 和 `operation=codex_execute`，不能与旧版只读提议的 `operation=codex` 混用。省略 `mode` 时仍只读。前台已经选择的任务不走提议流程。
+
+独立交互式命令行可在信任的项目中运行 `box-agent --workspace "$PWD" --workspace-type code --permission-mode full_access` 后提出上述要求。非交互式 `--task` 无法处理模型提议的选择。
 
 ### 宿主产品身份
 

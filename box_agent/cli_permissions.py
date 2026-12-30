@@ -25,6 +25,27 @@ class CLIPermissionNegotiator:
     def __init__(self, grant_store: GrantStore) -> None:
         self._store = grant_store
 
+    async def ask_code_assistant(self, assistant, tool_call, options):
+        """Display the assistant's own alternatives without creating a Box grant."""
+        from acp import schema
+
+        print(f"\n{assistant} · {tool_call.title!r}")
+        for location in tool_call.locations or ():
+            print(repr(location.path))
+        if tool_call.raw_input is not None:
+            print(repr(tool_call.raw_input))
+        for block in tool_call.content or ():
+            print(repr(block))
+        for number, option in enumerate(options, 1):
+            print(f"   [{number}] {option.name!r}")
+        choice = await _prompt_choice()
+        for number, option in enumerate(options, 1):
+            if choice == str(number):
+                return schema.RequestPermissionResponse(outcome=schema.AllowedOutcome(
+                    outcome="selected", option_id=option.option_id,
+                ))
+        return schema.RequestPermissionResponse(outcome=schema.DeniedOutcome(outcome="cancelled"))
+
     async def negotiate(self, permission_request: dict) -> bool:
         scope = permission_request.get("scope", "")
         requested_scope = permission_request.get("requested_scope", "")

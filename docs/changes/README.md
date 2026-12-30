@@ -15,9 +15,14 @@ with the original input so history can replay results without resending tasks.
 Bind the selected assistant to the turn ID. Flush an `input/code_assistant`
 receipt before a possible dispatch and its outcome before notifying the host.
 A retry with an unfinished receipt reports an unknown outcome without resending.
-Require a trusted host adapter or `tools.codex_acp_path`, full-access code
-mode and one-time approval. Codex uses its own credentials and quota.
-Only the parent applies requested edits under existing file policies.
+An explicit v2 choice in a local code prompt delegates the original task
+directly to the configured ACP assistant at any Box permission level. The
+assistant owns edits, commands, permissions and credentials. Do not add a
+second approval, force a sandbox profile, or reapply the resulting edits.
+Forward the assistant's own questions with the exact option IDs. Box file
+guards and deletion backups do not apply to commands executed by Codex.
+The v1 string remains a separately confirmed read-only review. A model
+proposal requires a user choice and cannot assert that a choice was made.
 To disable, remove the host adapter setting and explicit path, then restart.
 See `tests/test_codex_tool.py` and `tests/test_cli_config.py`.
 

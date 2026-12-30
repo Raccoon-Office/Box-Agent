@@ -493,11 +493,12 @@ In non-interactive `--task` mode and ACP sessions, active goals also use autopil
 
 ## ACP & Editor Integration
 
-In a full-access code session, [ask local Codex to review a task](docs/INTEGRATION.md#委托本机-codex).
-The desktop host can bundle the adapter. Standalone users can set
-`tools.codex_acp_path` to a trusted executable. Each task requires confirmation.
-Codex runs in read-only mode and may send code to an external service using
-your Codex account. Box Agent checks the suggestions and handles requested edits and tests.
+In a local code session, [choose Codex for a task](docs/INTEGRATION.md#委托本机-codex).
+Codex edits the project, runs tests and returns its reply to Box Agent.
+It uses the local Codex account, quota and permission profile, which may
+allow access outside the project. Relevant code may be sent to an external service.
+The desktop host bundles the adapter. Standalone users can set
+`tools.codex_acp_path` to a trusted executable.
 
 For primary chat requests, Box Agent displays the hosted gateway's message for
 HTTP 429 business codes `200103`, `200108`, `200109`, and `200110`. The same

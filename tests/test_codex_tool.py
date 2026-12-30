@@ -35,7 +35,7 @@ def chunk(text, message="final", session="child", kind="agent_message_chunk"):
         update=dict(sessionUpdate=kind, messageId=message, content=dict(type="text", text=text))))
 
 print("private stderr", file=sys.stderr)
-mode = os.environ.get("INITIAL_AGENT_MODE") or os.environ["ASSISTANT_POLICY"]
+mode = os.environ.get("INITIAL_AGENT_MODE") or os.environ.get("ASSISTANT_POLICY") or "native"
 assert not {"BOX_AGENT_HOST_SECRET", "CODEX_CONFIG", "OPENAI_API_KEY"} & os.environ.keys()
 for line in sys.stdin:
     request = json.loads(line)
@@ -60,14 +60,32 @@ for line in sys.stdin:
             continue
         if Path("unsafe").exists():
             mode = "agent-full-access"
-        send(id=request["id"], result=dict(sessionId="child", modes=dict(
-            currentModeId=mode, availableModes=[{"id": mode, "name": mode}])))
+        if mode == "native" and Path("no-modes").exists():
+            send(id=request["id"], result=dict(sessionId="child"))
+        else:
+            send(id=request["id"], result=dict(sessionId="child", modes=dict(
+                currentModeId=mode, availableModes=[{"id": mode, "name": mode}])))
     elif method == "session/prompt":
         assert params["sessionId"] == "child"
         task = params["prompt"][0]["text"]
         Path("task").write_text(task)
         turn = request["id"]
         chunk("progress", "before")
+        if mode == "native":
+            assert "INITIAL_AGENT_MODE" not in os.environ
+            if task == "ask":
+                send(id=82, method="session/request_permission", params=dict(sessionId="child",
+                    toolCall={"toolCallId": "test", "title": "Run the test suite", "kind": "execute",
+                              "rawInput": {"command": "test --suite=unit", "cwd": str(Path.cwd())}},
+                    options=[dict(optionId="run:once", kind="allow_once", name="Run"),
+                             dict(optionId="specific:scope", kind="allow_once", name="Allow exact test"),
+                             dict(optionId="refuse", kind="reject_once", name="No")]))
+                continue
+            if task == "fix":
+                send(method="session/update", params=dict(sessionId="child", update=dict(
+                    sessionUpdate="tool_call", toolCallId="edit", kind="edit", title="Edit source")))
+                with open("result", "a") as f:
+                    print("written by adapter", file=f)
         if task == "denied":
             send(id=80, method="session/request_permission", params=dict(sessionId="child",
                 toolCall={"toolCallId": "cmd"}, options=[dict(optionId="yes", kind="allow_once", name="Allow")]))
@@ -91,6 +109,12 @@ for line in sys.stdin:
             Path("result").write_text(task)
         send(id=turn, result=dict(stopReason="max_tokens" if task == "short" else "end_turn"))
     elif method is None:
+        if request["id"] == 82:
+            outcome = request["result"]["outcome"]
+            Path("decision").write_text(json.dumps(outcome))
+            chunk("native response " + outcome.get("optionId", "cancelled"))
+            send(id=turn, result=dict(stopReason="end_turn"))
+            continue
         assert request["id"] == 80 and request["result"]["outcome"]["outcome"] == "cancelled"
         chunk("permission refused")
         send(id=turn, result=dict(stopReason="end_turn"))
@@ -361,7 +385,7 @@ async def test_bundled_adapter_pins_paths_and_excludes_project_programs(tmp_path
     adapter = code_assistant_tool._codex(project, None)
     assert adapter.command == (os.environ["BOX_AGENT_NODE"], str(script))
     assert adapter.env["CODEX_PATH"] == str(tmp_path / ("codex" + suffix))
-    assert adapter.read_only_mode == "read-only"
+    assert adapter.required_mode == "read-only"
 
     async def launch(*args, **kwargs):
         assert args == adapter.command
@@ -410,7 +434,7 @@ async def test_desktop_selection_is_explicit_one_shot_and_only_shares_user_reque
     try:
         session = await host.new_session(cwd=str(tmp_path), mcp_servers=[], sessionMode="code_agent",
                                          permissionMode="full_access")
-        assert session.field_meta["capabilities"]["codeAssistantVersions"] == [1]
+        assert session.field_meta["capabilities"]["codeAssistantVersions"] == [1, 2]
         response = await host.prompt(session_id=session.session_id, prompt=[text_block("original")],
             codeAssistant="codex", inputContext={"schemaVersion": 1, "userRequest": "original",
                                                  "appshot": {"text": "private clipboard"}})
@@ -662,3 +686,189 @@ async def test_refusal_survives_new_negotiator_until_the_next_user_input(tmp_pat
             assert not (await tool.invoke({"assistant": "codex", "task": f"task {i}"}, context=ctx)).success
             assert decisions.count(kind) == (2 if i == 2 else 1)
     assert not (tmp_path / "methods").exists()
+
+
+NATIVE = {"id": "codex", "mode": "execute"}
+
+
+@pytest.mark.parametrize("permission", ["default", "unrestricted_filesystem", "full_access"])
+async def test_explicit_execution_uses_the_assistants_own_tools_and_permissions(tmp_path, adapter, permission):
+    requests = []
+    seen = []
+
+    class Host(DummyConn):
+        async def request_permission(self, **kwargs):
+            requests.append(kwargs)
+            raise AssertionError("The user has already selected the assistant")
+
+    class Parent(DummyLLM):
+        async def generate_stream(self, messages, tools, **kwargs):
+            seen.append(next(m.content for m in reversed(messages) if m.role == "user" and m.source != "runtime"))
+            yield StreamEvent(type="text", delta="done")
+            yield StreamEvent(type="finish", finish_reason="stop")
+
+    conn = Host()
+    host = BoxACPAgent(conn, config(tmp_path, adapter, enable_bash=False, enable_file_tools=False), Parent(), [], "system")
+    try:
+        if permission == "default":
+            (tmp_path / "no-modes").touch()
+        session = await host.new_session(str(tmp_path), sessionMode="code_agent", permissionMode=permission)
+        result = await host.prompt(session_id=session.session_id, prompt=[text_block("fix plus hidden context")],
+                                   codeAssistant=NATIVE, inputContext={"schemaVersion": 1, "userRequest": "fix"})
+        assert result.stop_reason == "end_turn"
+        assert not requests
+        assert (tmp_path / "task").read_text() == "fix"
+        assert (tmp_path / "result").read_text().splitlines() == ["written by adapter"]
+        assert "answer native" in seen[0] and "read-only" not in seen[0] and "Do not repeat" in seen[0]
+        assert any(getattr(u.update, "status", "") == "completed" and "answer native" in str(u.update.content)
+                   for u in conn.updates)
+        await host.prompt(session_id=session.session_id, prompt=[text_block("next")])
+        assert "answer native" not in seen[-1]
+        assert (tmp_path / "methods").read_text().count("session/prompt") == 1
+    finally:
+        await host.aclose()
+
+
+@pytest.mark.parametrize("selection", ["specific:scope", "refuse", None])
+async def test_only_the_native_assistants_actual_decisions_are_relayed(tmp_path, adapter, selection):
+    import json
+    requests = []
+
+    class Host(DummyConn):
+        async def request_permission(self, session_id, tool_call, options):
+            requests.append((session_id, tool_call, options))
+            return schema.RequestPermissionResponse(outcome=(
+                schema.AllowedOutcome(outcome="selected", option_id=selection) if selection
+                else schema.DeniedOutcome(outcome="cancelled")
+            ))
+
+    host = BoxACPAgent(Host(), config(tmp_path, adapter), DummyLLM(), [], "system")
+    try:
+        s = await host.new_session(str(tmp_path), sessionMode="code_agent", permissionMode="default")
+        await host.prompt(session_id=s.session_id, prompt=[text_block("ask")], codeAssistant=NATIVE)
+        [(sid, call, options)] = requests
+        assert sid == s.session_id and call.field_meta["codeAssistant"] == "codex"
+        assert call.raw_input["command"] == "test --suite=unit"
+        assert [o.option_id for o in options] == ["run:once", "specific:scope", "refuse"]
+        outcome = json.loads((tmp_path / "decision").read_text())
+        assert outcome == ({"outcome": "selected", "optionId": selection} if selection else {"outcome": "cancelled"})
+        data = next(m.input_facts for m in host._sessions[s.session_id].agent.messages if m.role == "user")
+        assert data["code_assistant_tool"]["content"] == "native response " + (selection or "cancelled")
+    finally:
+        await host.aclose()
+
+
+async def test_native_execution_cannot_be_repeated_on_lost_reply_or_changed_to_v1(tmp_path, adapter):
+    completions = []
+
+    class Host(DummyConn):
+        async def session_update(self, session_id, update, **meta):
+            if getattr(update, "status", "") == "completed" and "answer native" in str(update.content):
+                completions.append(update.tool_call_id)
+                if len(completions) == 1:
+                    raise ConnectionError("lost completion")
+            await super().session_update(session_id, update, **meta)
+
+    host = BoxACPAgent(Host(), config(tmp_path, adapter), DummyLLM(), [], "system")
+    try:
+        session = await host.new_session(str(tmp_path), sessionMode="code_agent", permissionMode="default")
+        turn = dict(session_id=session.session_id, prompt=[text_block("fix")], turnId="retry")
+        with pytest.raises(ConnectionError, match="lost completion"):
+            await host.prompt(**turn, codeAssistant=NATIVE)
+        for changed in ("codex", {"id": "other", "mode": "execute"}):
+            with pytest.raises(ValueError, match="TURN_IDEMPOTENCY_CONFLICT"):
+                await host.prompt(**turn, codeAssistant=changed)
+        await host.prompt(**turn, codeAssistant={"mode": "execute", "id": "codex"})
+        assert len(completions) == 2 and completions[0] == completions[1]
+        assert (tmp_path / "result").read_text().splitlines() == ["written by adapter"]
+    finally:
+        await host.aclose()
+
+
+async def test_model_cannot_assert_user_choice_and_native_options_are_not_session_grants(tmp_path, adapter):
+    from box_agent.acp import _PermissionNegotiator
+    from box_agent.tools.permissions import GrantStore
+
+    asked = []
+
+    class Host(DummyConn):
+        async def request_permission(self, session_id, tool_call, options):
+            if (tool_call.field_meta or {}).get("codeAssistant"):
+                asked.append([opt.option_id for opt in options])
+                selected = "specific:scope"
+            else:
+                asked.append(tool_call.raw_input["operation"])
+                selected = "approve"
+            return schema.RequestPermissionResponse(outcome=schema.AllowedOutcome(
+                outcome="selected", option_id=selected,
+            ))
+
+    store = GrantStore()
+    negotiator = _PermissionNegotiator(Host(), "parent", store)
+    tool = CodeAssistantTool(tmp_path, adapter)
+    ctx = ToolInvocationContext(permission_negotiator=negotiator)
+    args = {"assistant": "codex", "mode": "execute", "task": "ask"}
+    for extra in ({"selected": True}, {"native": True}, {"mode": "agent-full-access"}):
+        assert not (await tool.invoke({**args, **extra}, context=ctx)).success
+    assert not (await tool.invoke(args, context=context(False))).success
+    assert not (tmp_path / "methods").exists()
+    assert asked == []
+    answer = await tool.invoke(args, context=ctx)
+    assert answer.success and answer.content == "native response specific:scope"
+    assert asked == ["codex_execute", ["run:once", "specific:scope", "refuse"]]
+    assert not store.has_grant("safety", "code_assistant")
+
+
+async def test_cli_proposal_and_assistant_question_are_distinct(tmp_path, adapter, monkeypatch, capsys):
+    from box_agent import cli_permissions
+
+    inputs = iter(["1", "2"])
+
+    async def select():
+        return next(inputs)
+
+    monkeypatch.setattr(cli_permissions, "_prompt_choice", select)
+    cli = cli_permissions.CLIPermissionNegotiator(cli_permissions.GrantStore())
+    ctx = ToolInvocationContext(permission_negotiator=cli)
+    result = await CodeAssistantTool(tmp_path, adapter).invoke(
+        {"assistant": "codex", "mode": "execute", "task": "ask"}, context=ctx,
+    )
+    output = capsys.readouterr().out
+    assert "使用自身权限" in output and "test --suite=unit" in output and "Allow exact test" in output
+    assert result.success and result.content == "native response specific:scope"
+
+
+async def test_failed_cleanup_keeps_native_reply_and_does_not_replay_writes(tmp_path, adapter, monkeypatch):
+    original = acp_assistant.await_cleanup
+
+    async def timeout_after_cleanup(cleanup, *, timeout):
+        await original(cleanup, timeout=timeout)
+        raise TimeoutError("private detail")
+
+    monkeypatch.setattr(acp_assistant, "await_cleanup", timeout_after_cleanup)
+    host = BoxACPAgent(DummyConn(), config(tmp_path, adapter), DummyLLM(), [], "system")
+    try:
+        s = await host.new_session(str(tmp_path), sessionMode="code_agent")
+        await host.prompt(session_id=s.session_id, prompt=[text_block("fix")], turnId="once", codeAssistant=NATIVE)
+        data = host._sessions[s.session_id].agent.session_log.code_assistant_receipt("once")
+        assert data["success"] is False
+        assert "answer native" in data["content"] and "清理未确认" in data["content"]
+        assert "private detail" not in data["content"]
+        assert (tmp_path / "result").read_text().splitlines() == ["written by adapter"]
+    finally:
+        await host.aclose()
+
+
+@pytest.mark.parametrize("meta", [
+    {"autoRecovery": True}, {"scheduleTaskId": "job"}, {"sourceDeviceId": "phone"},
+    {"codeAssistant": {"mode": "read-only", "id": "codex"}},
+    {"codeAssistant": {"mode": "execute", "id": "unregistered"}},
+])
+async def test_native_selection_is_not_a_background_or_arbitrary_launch_channel(tmp_path, adapter, meta):
+    host = BoxACPAgent(DummyConn(), config(tmp_path, adapter), DummyLLM(), [], "system")
+    try:
+        session = await host.new_session(str(tmp_path), sessionMode="code_agent", permissionMode="full_access")
+        await host.prompt(session_id=session.session_id, prompt=[text_block("fix")], **{"codeAssistant": NATIVE, **meta})
+        assert not (tmp_path / "methods").exists()
+    finally:
+        await host.aclose()

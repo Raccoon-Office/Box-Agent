@@ -6,6 +6,7 @@ import asyncio
 import json
 import os
 import subprocess
+from collections.abc import Awaitable, Callable
 from contextlib import suppress
 from dataclasses import dataclass, field
 from io import StringIO
@@ -28,7 +29,7 @@ _TURN_TIMEOUT = 900
 class AcpAdapter:
     label: str
     command: tuple[str, ...]
-    read_only_mode: str
+    required_mode: str | None = None
     env: dict[str, str] = field(default_factory=dict)
     session_meta: dict = field(default_factory=dict)
     login_hint: str = ""
@@ -71,6 +72,8 @@ class _Stdio:
 
 @dataclass
 class _Turn:
+    ask: Callable[..., Awaitable[schema.RequestPermissionResponse]] | None = None
+    progress: Callable[[str], Awaitable[None]] | None = None
     session_id: str | None = None
     message_id: str | None = None
     reply: StringIO = field(default_factory=StringIO)
@@ -79,9 +82,14 @@ class _Turn:
     prompt_sent: bool = False
     stop_reason: str | None = None
     can_close: bool = False
+    mode: str | None = None
 
     async def session_update(self, session_id, update, **kwargs):
         if not self.prompt_sent or session_id != self.session_id:
+            return
+        if self.progress and isinstance(update, schema.ToolCallStart):
+            # Signal activity without copying command lines, output or private thoughts.
+            await self.progress(update.kind or "other")
             return
         if not isinstance(update, schema.AgentMessageChunk) or not isinstance(update.content, schema.TextContentBlock):
             return
@@ -94,8 +102,10 @@ class _Turn:
         self.reply.write(update.content.text[:remaining])
         self.truncated |= len(update.content.text) > remaining
 
-    async def request_permission(self, session_id, **kwargs):
-        if session_id == self.session_id:
+    async def request_permission(self, session_id, tool_call, options, **kwargs):
+        if self.prompt_sent and session_id == self.session_id:
+            if self.ask:
+                return await self.ask(tool_call, options)
             self.denied = True
         return schema.RequestPermissionResponse(outcome=schema.DeniedOutcome(outcome="cancelled"))
 
@@ -110,7 +120,8 @@ class _Turn:
             conn.new_session(cwd=str(workspace), mcp_servers=[], **adapter.session_meta), _START_TIMEOUT,
         )
         self.session_id = session.session_id
-        if not self.session_id.strip() or not session.modes or session.modes.current_mode_id != adapter.read_only_mode:
+        self.mode = session.modes.current_mode_id if session.modes else None
+        if not self.session_id.strip() or (adapter.required_mode and self.mode != adapter.required_mode):
             return f"{label} 未确认会话或指定的权限模式，未发送任务。"
         check_tool_cancellation()
         self.prompt_sent = True
@@ -174,9 +185,9 @@ async def _launch(adapter: AcpAdapter, workspace: Path):
         raise
 
 
-async def run_assistant(adapter: AcpAdapter, workspace: Path, task: str) -> ToolResult:
-    """Run only after the host has authorized this exact task."""
-    turn = _Turn()
+async def run_assistant(adapter: AcpAdapter, workspace: Path, task: str, *, ask=None, progress=None) -> ToolResult:
+    """The chosen agent owns execution. Its interactive questions go back to the caller."""
+    turn = _Turn(ask=ask, progress=progress)
     label = adapter.label
     check_tool_cancellation()
     try:
@@ -184,6 +195,7 @@ async def run_assistant(adapter: AcpAdapter, workspace: Path, task: str) -> Tool
     except (OSError, ValueError):
         return ToolResult(success=False, error=f"无法启动 {label}，请检查适配器、执行权限和工作目录。")
     conn = None
+    error = None
     try:
         conn = connect_to_agent(turn, _Stdio(process))
         error = await turn.run(conn, workspace, task, adapter)
@@ -201,9 +213,14 @@ async def run_assistant(adapter: AcpAdapter, workspace: Path, task: str) -> Tool
         shutdown = turn.shutdown(conn, process) if conn is not None else BashTool._kill_process_tree(process)
         cleanup = start_cleanup(shutdown, name="acp-assistant-cleanup",
                                 owner=("acp-assistant", process.pid))
-        await await_cleanup(cleanup, timeout=10)
+        try:
+            await await_cleanup(cleanup, timeout=10)
+        except Exception:
+            # A cleanup failure must not erase the reply or imply a safe retry.
+            error = "\n".join(filter(None, (error, f"{label} 进程清理未确认，请检查项目状态，勿重复执行。")))
     return ToolResult(
         success=error is None, error=error,
         content=turn.reply.getvalue() + (f"\n[{label} 回复过长，已截断]" if turn.truncated else ""),
-        raw_output={"stopReason": turn.stop_reason, "permissionDenied": turn.denied, "truncated": turn.truncated},
+        raw_output={"stopReason": turn.stop_reason, "permissionDenied": turn.denied, "truncated": turn.truncated,
+                    "mode": turn.mode},
     )

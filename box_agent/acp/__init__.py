@@ -526,6 +526,14 @@ def _meta_string(meta: Any, *keys: str) -> str:
     return ""
 
 
+def _code_assistant_choice(meta: dict) -> str | dict[str, str]:
+    # A v1 string always means review. Only a foreground v2 selection opts into execution.
+    value = meta.get("code_assistant")
+    if isinstance(value, dict) and value.get("mode") == "execute" and (name := _meta_string(value, "id")):
+        return {"id": name, "mode": "execute"}
+    return _meta_string(meta, "code_assistant")
+
+
 def _meta_string_list(meta: Any, *keys: str, limit: int | None = None) -> list[str]:
     if not isinstance(meta, dict):
         return []
@@ -3591,7 +3599,7 @@ class BoxACPAgent:
             if host_operation_cancellation:
                 response_meta["capabilities"]["host_operation_cancellation_versions"] = [1]
             if session_mode == "code_agent":
-                response_meta["capabilities"]["code_assistant_versions"] = [1]
+                response_meta["capabilities"]["code_assistant_versions"] = [1, 2]
             if connector_discovery is not None:
                 response_meta["capabilities"]["connector_discovery_versions"] = [1]
             skills = (
@@ -4040,17 +4048,24 @@ class BoxACPAgent:
         return getattr(self._config.officev3, "_present", False)
 
     async def _run_code_assistant(
-        self, state: SessionState, session_id: str, turn_id: str, assistant: str, task: str,
+        self, state: SessionState, session_id: str, turn_id: str, assistant: str | dict[str, str], task: str,
     ) -> dict[str, Any]:
         """An explicit composer choice runs once, before the model sees this input."""
         from box_agent.tools.base import ToolInvocationContext, ToolResult
-        from box_agent.tools.code_assistant_tool import CodeAssistantTool
+        from box_agent.tools.code_assistant_tool import CodeAssistantTool, run_selected_assistant
 
         store = state.agent.session_log
         saved = await run_session_write(store, store.code_assistant_receipt, turn_id) if store is not None else None
         call_id = saved["toolCallId"] if saved else f"code-assistant-{uuid4().hex}"
         name = CodeAssistantTool.name
-        args = {"assistant": assistant, "task": task}
+        args = {"assistant": assistant, "task": task} if isinstance(assistant, str) else {
+            "assistant": assistant["id"], "mode": "execute", "task": task,
+        }
+
+        async def progress(kind: str):
+            await self._send(session_id, turn_id, update_tool_call(
+                call_id, status="in_progress", raw_output={"activity": kind},
+            ), best_effort=True)
 
         def record(**outcome):
             # Older readers can ignore these preparation receipts. The writer
@@ -4066,15 +4081,21 @@ class BoxACPAgent:
             detail = saved.get("content", "上次委托中断，发送或完成状态未知。为避免重复发送，本次未再次委托。")
             raw_output = saved.get("rawOutput")
         else:
-            if store is None or state.grant_store is None:
+            if store is None:
                 result = ToolResult(success=False, error="无法安全记录本次委托，未发送任务。")
-            elif not isinstance(tool, CodeAssistantTool):
-                result = ToolResult(success=False, error="外部代码助手不可用。请检查代码模式、完整权限和本机适配器。")
             else:
                 await run_session_write(store, record)
-                negotiator = _PermissionNegotiator(self._conn, session_id, state.grant_store)
                 try:
-                    result = await tool.invoke(args, context=ToolInvocationContext(permission_negotiator=negotiator))
+                    if isinstance(assistant, dict):
+                        result = await run_selected_assistant(
+                            state.agent.workspace_dir, self._config.tools.codex_acp_path, assistant["id"], task,
+                            ask=partial(_ask_code_assistant, self._conn, session_id), progress=progress,
+                        )
+                    elif isinstance(tool, CodeAssistantTool) and state.grant_store is not None:
+                        negotiator = _PermissionNegotiator(self._conn, session_id, state.grant_store)
+                        result = await tool.invoke(args, context=ToolInvocationContext(permission_negotiator=negotiator))
+                    else:
+                        result = ToolResult(success=False, error="旧版只读委托不可用，请检查代码模式、完整权限和本机适配器。")
                 except Exception as exc:
                     log.warn("code_assistant/failed", error_type=type(exc).__name__)
                     result = ToolResult(success=False, error="代码助手调用失败，请检查本机安装和登录状态。")
@@ -4305,7 +4326,7 @@ class BoxACPAgent:
         requested_turn_id = requested_turn_id or new_turn_id()
         input_value = UserInput(tuple(params.prompt), context, requested_turn_id)
         input_fingerprint = input_value.fingerprint()
-        assistant = _meta_string(meta, "code_assistant")
+        assistant = _code_assistant_choice(meta)
         if assistant:
             payload = _json.dumps([input_fingerprint, {"codeAssistant": assistant}])
             input_fingerprint = sha256(payload.encode()).hexdigest()
@@ -5507,7 +5528,7 @@ class BoxACPAgent:
             or (input_kind == "device_delegation_continuation" and user_decision_response is not None
                 and user_decision_response["trigger"] == "timeout")
         )
-        assistant = _meta_string(prompt_meta, "code_assistant")
+        assistant = _code_assistant_choice(prompt_meta)
         if (assistant and state.session_mode == "code_agent" and not state.utility_session
                 and not policy_reply and not state.prompt_stop_requested and not runtime_input
                 and input_kind not in _DEVICE_INPUT_KINDS and not user_decision_response
@@ -8448,6 +8469,15 @@ class BoxACPAgent:
         return response if isinstance(response, dict) else {"status": "unavailable"}
 
 
+async def _ask_code_assistant(conn, session_id: str, assistant: str, tool_call, options):
+    # Only the containing session and the source label change. Preserve the
+    # original options and response, including provider-specific option IDs.
+    tagged = tool_call.model_copy(update={
+        "field_meta": {**(tool_call.field_meta or {}), "codeAssistant": assistant},
+    })
+    return await conn.request_permission(session_id=session_id, tool_call=tagged, options=options)
+
+
 class _PermissionNegotiator:
     """In-band permission negotiation via ACP ``session/request_permission`` reverse RPC.
 
@@ -8476,6 +8506,9 @@ class _PermissionNegotiator:
         self._prompt_lock = asyncio.Lock()
         self._inflight: dict[tuple[str, str, str], asyncio.Task[bool]] = {}
         self._inflight_waiters: dict[tuple[str, str, str], int] = {}
+
+    async def ask_code_assistant(self, assistant, tool_call, options):
+        return await _ask_code_assistant(self._conn, self._session_id, assistant, tool_call, options)
 
     async def negotiate(self, permission_request: dict) -> bool:
         """Coalesce identical requests and serialize host approval prompts."""

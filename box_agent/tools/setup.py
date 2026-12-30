@@ -883,8 +883,8 @@ def _workspace_tool_registrations(
             else:
                 _out(f"{Colors.DIM}⏭️  ripgrep unavailable; using search_files fallback{Colors.RESET}")
 
-    # Codex runs its own commands. Only explicit full_access waives per-command
-    # approval. An unrestricted filesystem alone is insufficient.
+    # This tool lets a model propose a delegation. An explicit foreground
+    # selection is handled independently by the host, before the model runs.
     if (
         session_mode == "code_agent" and bypass_dangerous_command_approval
         and allow_full_access and permission_engine is None
