@@ -1,6 +1,7 @@
 """核对 XML 图表数据、导出缓存与内嵌工作簿的一致性。"""
 
 import csv
+from decimal import Decimal, InvalidOperation
 from io import BytesIO
 import math
 import posixpath
@@ -53,6 +54,46 @@ def _relationships(archive, part):
 def _cached_values(node):
     points = sorted(node.findall(".//c:pt", NS), key=lambda item: int(item.get("idx")))
     return [point.findtext("c:v", default="", namespaces=NS) for point in points]
+
+
+def _target_comparison(series):
+    """Compare complete paired cache entries, without assuming which direction is good."""
+    if len(series) != 2:
+        return None
+    roles = {}
+    metrics = set()
+    for row in series:
+        # The metric can precede the role, or a target line can be named by its rate.
+        name = re.sub(r"\d+(?:\.\d+)?\s*[%％]", "", row["name"]).strip().casefold()
+        marker = re.search(r"实际值?|目标[值线]?|^actuals?$|^target$", name)
+        if not marker or (marker.start() and name[marker.start() - 1] not in " ｜|:："):
+            return None
+        metric = (name[:marker.start()] + name[marker.end():]).strip(" ｜|:：()（）%％")
+        if "实际" in metric or "目标" in metric:
+            return None
+        if metric:
+            metrics.add(metric)
+        roles["actual" if marker[0].startswith(("实际", "actual")) else "target"] = row
+    if len(roles) != 2 or len(metrics) > 1:
+        return None
+    actual, target = roles["actual"], roles["target"]
+    labels = actual["labels"]
+    if (labels != target["labels"] or len(labels) != len(set(labels)) or len(labels) < 2
+            or any(not label.strip() or len(label) > 24 for label in labels)
+            or any(len(row["values"]) != len(labels) for row in series)):
+        return None
+    groups = {"高于": [], "等于": [], "低于": []}
+    for label, value, goal in zip(labels, actual["values"], target["values"]):
+        try:
+            a, b = Decimal(value), Decimal(goal)
+        except InvalidOperation:
+            return None
+        if not a.is_finite() or not b.is_finite():
+            return None
+        groups["高于" if a > b else "低于" if a < b else "等于"].append(label)
+    parts = [f"{op} {len(items)} 项" + ("（" + "、".join(items) + "）" if items else "")
+             for op, items in groups.items()]
+    return "图中实际值与目标逐项比较，" + "，".join(parts) + "。按原指标方向核对标题、正文和备注。"
 
 
 def chart_readback(chart):
@@ -119,6 +160,10 @@ def chart_readback(chart):
     if custom:
         result["custom_labels"] = sample(custom, 12)
         result["review"] = "存在自定义数据标签。请核对它们与对应数据点的含义，不能仅凭系列值判断。"
+    if (not custom and not result.get("truncated") and not result.get("percent_review")
+            and len(chart.findall(".//c:valAx", NS)) == 1):
+        if comparison := _target_comparison(result["series"]):
+            result["target_comparison"] = comparison
     return result
 
 

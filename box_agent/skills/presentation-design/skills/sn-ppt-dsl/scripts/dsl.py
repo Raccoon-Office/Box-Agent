@@ -490,7 +490,8 @@ def main() -> int:
                 result["delivery_note"] = (
                     "delivery_path 已按逐页审阅版本校验文件指纹。以本回执的页数、图表数据和待办为准。"
                     "若用户另指定路径，原样复制到该路径后发布，避免覆盖无关文件。"
-                    "只有尚未核实的要求或新疑点才需补查，无需再写脚本解析中间报告或解压同一文件。"
+                    "补查只针对缺少证据的要求或新疑点，无需再解析中间报告或解压同一文件。"
+                    "除非用户指定，字数、关键词出现页数和内部字段名都不作为验收条件。"
                 )
             elif result.get("text_verification_failed_pages"):
                 result["next_action"] = "repair_recorded_issues"

@@ -65,6 +65,57 @@ def test_line_chart_review_reports_only_data_wholly_outside_an_explicit_axis(tmp
     ]
 
 
+def test_target_comparison_uses_aligned_chart_values_in_both_readbacks(tmp_path):
+    from copy import deepcopy
+
+    from pptx.chart.data import CategoryChartData
+    from pptx.enum.chart import XL_CHART_TYPE
+
+    deck = Presentation()
+    deck.slide_width, deck.slide_height = 12191695, 6858000
+    slide = deck.slides.add_slide(deck.slide_layouts[6])
+    data = CategoryChartData()
+    data.categories = ["Q1", "Q2", "Q3", "Q4"]
+    data.add_series("目标｜时长", [4, 2, 3, 6])
+    data.add_series("实际｜时长", [5, 2, 1, 4])
+    slide.shapes.add_chart(XL_CHART_TYPE.LINE, 0, 0, Inches(6), Inches(3), data)
+    path = tmp_path / "duration.pptx"
+    deck.save(path)
+    design = json.loads(invoke(tmp_path, DSL / "dsl.py", "verify", path))["chart_verification"][0]["data"]
+    fast = json.loads(invoke(tmp_path, QUICK, path, "--readback").splitlines()[0])["pages"][0]["charts"][0]
+    comparison = design["target_comparison"]
+    assert comparison == fast["target_comparison"]
+    assert all(text in comparison for text in ("高于 1 项（Q1）", "等于 1 项（Q2）", "低于 2 项（Q3、Q4）"))
+    assert "达标" not in comparison  # Lower duration might be better.
+
+    readback = runpy.run_path(str(DSL / "chart_verification.py"))["chart_readback"]
+    chart = slide.shapes[0].chart._chartSpace
+    plot = chart.xpath(".//c:plotArea")[0]
+    plot.append(deepcopy(chart.xpath(".//c:valAx")[0]))
+    assert "target_comparison" not in readback(chart)
+    plot.remove(plot[-1])
+    chart.xpath(".//c:val//c:pt")[0].set("idx", "3")
+    assert "target_comparison" not in readback(chart)
+
+
+def test_target_comparison_skips_partial_or_ambiguous_pairs():
+    compare = runpy.run_path(str(DSL / "chart_verification.py"))["_target_comparison"]
+    actual = {"name": "Actual", "labels": ["Jan", "Feb"], "values": ["1", "3"]}
+    target = {"name": "Target", "labels": ["Jan", "Feb"], "values": ["2", "3"]}
+    assert "低于 1 项（Jan）" in compare([actual, target])
+    for changes in ({"labels": ["Feb", "Jan"]}, {"values": ["2"]}, {"name": "Target audience"},
+                    {"values": ["NaN", "0"]}, {"values": ["", "0"]}):
+        assert compare([actual, {**target, **changes}]) is None
+    assert compare([actual, target, target]) is None
+    duplicates = [{**row, "labels": ["Jan", "Jan"]} for row in (actual, target)]
+    assert compare(duplicates) is None
+    assert compare([{**actual, "name": "实际营收"}, {**target, "name": "目标成本"}]) is None
+    assert compare([{**actual, "name": "实际与目标差距"}, {**target, "name": "目标线"}]) is None
+    for left, right in (("良率｜实际值", "良率｜目标"), ("实际良率", "目标良率"), ("实际值", "90% 目标线")):
+        info = compare([{**actual, "name": left}, {**target, "name": right}])
+        assert "低于 1 项（Jan）" in info
+
+
 def test_fast_readback_uses_slide_order_and_distinguishes_label_overrides(tmp_path):
     from pptx.chart.data import CategoryChartData
     from pptx.enum.chart import XL_CHART_TYPE
