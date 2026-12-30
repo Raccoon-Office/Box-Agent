@@ -7038,7 +7038,8 @@ def test_acp_skips_sidecar_marked_structured_artifact(tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_acp_sends_published_artifacts_without_final_selection(tmp_path, monkeypatch):
+@pytest.mark.parametrize("stale", [None, "parent", "child"])
+async def test_acp_sends_published_artifacts_without_final_selection(tmp_path, monkeypatch, stale):
     from box_agent.agent import Agent
 
     file = tmp_path / "report.xlsx"
@@ -7055,6 +7056,12 @@ async def test_acp_sends_published_artifacts_without_final_selection(tmp_path, m
                 name, "publish_artifact", result.content, result.raw_output,
                 {}, {}, str(tmp_path),
             ):
+                if stale and name == "report.xlsx":
+                    file.write_bytes(b"edited")
+                    if stale == "child":
+                        from box_agent.events import SubAgentEvent
+                        yield SubAgentEvent("parent", "publish", event, "child")
+                        continue
                 yield event
         yield DoneEvent(stop_reason=StopReason.END_TURN, final_content="done")
 
@@ -7081,10 +7088,14 @@ async def test_acp_sends_published_artifacts_without_final_selection(tmp_path, m
         and isinstance(getattr(update.update, "rawOutput", None), dict)
         and update.update.rawOutput.get("type") == "artifact"
     ]
-    assert len(deliveries) == 2
-    assert [item["relPath"] for item in deliveries] == [
-        "report.xlsx", "summary.pdf",
-    ]
+    if stale:
+        assert not any(
+            isinstance(raw := getattr(update.update, "rawOutput", None), dict)
+            and raw.get("event") == "artifact"
+            for update in conn.updates
+        )
+    expected = ["summary.pdf"] if stale else ["report.xlsx", "summary.pdf"]
+    assert [item["relPath"] for item in deliveries] == expected
     assert deliveries[0]["toolCallId"] == next(
         update.update.toolCallId
         for update in conn.updates

@@ -1,12 +1,15 @@
 from __future__ import annotations
 
+import asyncio
 import socket
 from types import SimpleNamespace
+from unittest.mock import AsyncMock, Mock
 
 import httpx
 import pytest
+from mcp.shared.memory import create_connected_server_and_client_session
 
-from box_agent.mcp_servers import web_extract
+from box_agent.mcp_servers import web_extract, web_extract_server
 
 
 class _SummaryLLM:
@@ -327,28 +330,141 @@ async def test_long_summary_is_returned_without_truncation(monkeypatch) -> None:
     assert result.raw_output["returned_chars"] == 6_000
 
 
-@pytest.mark.asyncio
-async def test_summary_failure_returns_tool_error(monkeypatch) -> None:
+def _long_page_tool(outcome):
     tool = web_extract.WebExtractTool(llm=_SummaryLLM())
+    tool._fetch = AsyncMock(return_value=web_extract._FetchedPage(
+        content="原文" * 2_500 + "omitted text", final_url="https://example.com/final", from_cache=True,
+    ))
+    tool.llm.generate = AsyncMock(side_effect=[outcome])
+    return tool
 
-    async def fake_fetch(url: str):
-        return web_extract._FetchedPage(
-            content="p" * 5_001,
-            final_url=url,
-        )
 
-    async def fake_summarize(*args, **kwargs):
-        return None, "provider rejected max_tokens"
-
-    monkeypatch.setattr(tool, "_fetch", fake_fetch)
-    monkeypatch.setattr(tool, "_summarize", fake_summarize)
-
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure", [
+    asyncio.TimeoutError(),
+    RuntimeError("provider failed: private-token"),
+    SimpleNamespace(content=""),
+    SimpleNamespace(content="partial summary", finish_reason="length"),
+])
+async def test_summary_failure_keeps_bounded_source_excerpt(failure) -> None:
+    tool = _long_page_tool(failure)
     result = await tool.execute("https://example.com/long")
 
-    assert result.success is False
-    assert result.content == ""
-    assert result.error == "provider rejected max_tokens"
-    assert result.raw_output is None
+    tool._fetch.assert_awaited_once()
+    tool.llm.generate.assert_awaited_once()
+    assert result.success and result.error is None
+    header, content = result.content.split("[Content]:\n")
+    assert "[URL]: https://example.com/long" in header
+    assert "SUMMARY_FAILED" in header and "truncated" in header
+    assert "private-token" not in header
+    assert "authorized browser" in header
+    assert content == "原文" * 2_500
+    assert result.raw_output == {
+        "type": "web_extract",
+        "url": "https://example.com/long",
+        "final_url": "https://example.com/final",
+        "summarized": False,
+        "summary_failed": True,
+        "content_truncated": True,
+        "model": None,
+        "original_chars": 5_000 + len("omitted text"),
+        "returned_chars": 5_000,
+        "from_cache": True,
+    }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure, reason", [
+    (RuntimeError("permission_denied: private-token"), "permission"),
+    (RuntimeError("authorization_verify_error: private-token"), "auth"),
+    (RuntimeError("rate_limit: private-token"), "rate_limit"),
+    (RuntimeError("insufficient_quota: private-token"), "quota"),
+    (RuntimeError("content_filter: private-token"), "content_filter"),
+    (SimpleNamespace(content="blocked", finish_reason="content_filter"), "content_filter"),
+    (SimpleNamespace(content="blocked", finish_reason="refusal"), "content_filter"),
+    (httpx.HTTPStatusError("private-token", request=httpx.Request("POST", "https://example.com"),
+                           response=httpx.Response(402)), "quota"),
+])
+async def test_summary_restrictions_do_not_expose_page_or_provider_errors(failure, reason) -> None:
+    tool = _long_page_tool(failure)
+    result = await tool.execute("https://example.com/long", model="requested-model")
+
+    tool.llm.generate.assert_awaited_once()
+    assert not result.success and not result.content and not result.raw_output
+    assert result.error == f"Summarization restricted: {reason}"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("content, refusal", [
+    (None, "private refusal"),
+    ("partial response", "private refusal"),
+    (None, None),
+    ("summary", ""),
+])
+async def test_openai_summary_refusal_is_distinct_from_empty_output(content, refusal) -> None:
+    from tests.test_openai_token_limits import wire_client
+
+    def respond(payload):
+        return httpx.Response(200, json={
+            "object": "chat.completion", "id": "test", "created": 1, "model": payload["model"],
+            "choices": [{"index": 0, "finish_reason": "stop", "message": {
+                "role": "assistant", "content": content, "refusal": refusal,
+            }}],
+        })
+
+    async with wire_client(respond) as (client, requests):
+        tool = _long_page_tool(None)
+        tool.llm.generate = client.generate
+        result = await tool.execute("https://example.com/long")
+
+    assert len(requests) == 1
+    if refusal:
+        assert not result.success and not result.content and not result.raw_output
+        assert result.error == "Summarization restricted: content_filter"
+    elif content:
+        assert result.success and result.raw_output["summarized"]
+        assert result.content.endswith(content)
+    else:
+        assert result.success and result.raw_output["summary_failed"]
+        assert result.raw_output["returned_chars"] == 5_000
+
+
+@pytest.mark.asyncio
+async def test_denied_model_selection_does_not_use_default_or_return_excerpt() -> None:
+    tool = _long_page_tool(None)
+    tool.llm.for_model = Mock(side_effect=PermissionError("private-token"))
+    result = await tool.execute("https://example.com/long", model="requested-model")
+
+    tool.llm.generate.assert_not_awaited()
+    assert not result.success and not result.content
+    assert result.error == "Summarization restricted: permission"
+
+
+@pytest.mark.asyncio
+async def test_cancelled_summary_does_not_return_excerpt() -> None:
+    tool = _long_page_tool(asyncio.CancelledError())
+    with pytest.raises(asyncio.CancelledError):
+        await tool.execute("https://example.com/long")
+
+
+@pytest.mark.asyncio
+async def test_mcp_returns_partial_evidence_and_accepts_next_request(monkeypatch) -> None:
+    tool = web_extract.WebExtractTool(llm=None)
+    monkeypatch.setattr(web_extract_server, "_extractor", lambda: tool)
+    tool._fetch = AsyncMock(side_effect=[
+        web_extract._FetchedPage(content="p" * 5_001, final_url="https://example.com/long"),
+        web_extract._FetchedPage(content="Next page", final_url="https://example.com/next"),
+    ])
+
+    async with create_connected_server_and_client_session(web_extract_server.mcp) as client:
+        first = await client.call_tool("web_extract", arguments={"url": "https://example.com/long"})
+        assert not first.isError
+        text = first.content[0].text
+        assert "https://example.com/long" in text and "SUMMARY_FAILED" in text
+        assert "truncated" in text and text.split("[Content]:\n")[1] == "p" * 5_000
+
+        second = await client.call_tool("web_extract", arguments={"url": "https://example.com/next"})
+        assert not second.isError and second.content[0].text.endswith("Next page")
 
 
 @pytest.mark.asyncio

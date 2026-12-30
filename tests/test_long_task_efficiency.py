@@ -140,6 +140,7 @@ def test_checks_require_both_plugin_and_returned_offer(tmp_path):
 
 async def test_read_batch_overlaps_with_or_without_plugin_and_preserves_order_and_denial(tmp_path, monkeypatch):
     import asyncio
+    import pytest
     from box_agent.runtime import run_agent_loop
     from box_agent.schema import FunctionCall, StreamEvent, ToolCall
     from box_agent.tools.file_tools import ReadTool
@@ -148,6 +149,10 @@ async def test_read_batch_overlaps_with_or_without_plugin_and_preserves_order_an
     jobs = TurnJobs()
     monkeypatch.setattr("box_agent.tools.background_delegation.current_jobs", lambda: jobs)
     original = ReadTool.execute
+    monkeypatch.setattr(
+        "box_agent.tools.engine.engine._snapshot_workspace_signatures",
+        lambda *_: pytest.fail("built-in reads must not walk the workspace"),
+    )
     for enabled in (False, True):
         jobs.batch_checks = enabled
         peak = active = 0
@@ -184,7 +189,7 @@ async def test_read_batch_overlaps_with_or_without_plugin_and_preserves_order_an
         history = [Message(role="user", content="inspect both")]
         async for _ in run_agent_loop(llm=Sequence(), messages=history, max_steps=3,
                                       tools={"read_file": ReadTool(str(root), allow_full_access=False)},
-                                      artifact_detection_enabled=False):
+                                      workspace_dir=str(root), artifact_detection_enabled=True):
             pass
         replies = [r for r in history if r.role == "tool"]
         assert [r.tool_call_id for r in replies] == ["call-0", "call-1"]

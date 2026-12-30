@@ -138,6 +138,9 @@ class ToolCallResult:
     image_content: list[dict[str, Any]] | None = field(default=None, repr=False, compare=False)
     image_source: str | None = field(default=None, repr=False, compare=False)
     image_context_eligible: bool = field(default=True, repr=False, compare=False)
+    # The same event follows this receipt. Hosts that expose both as artifacts
+    # can register the revision once, before publishing either notification.
+    write_artifact: ArtifactEvent | None = field(default=None, repr=False, compare=False)
 
 
 @dataclass(frozen=True)

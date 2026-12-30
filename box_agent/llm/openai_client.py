@@ -51,6 +51,26 @@ logger = logging.getLogger(__name__)
 _OPENING_MAIN_CHAT_STREAM: ContextVar[bool] = ContextVar("opening_main_chat_stream", default=False)
 
 
+def _rejects_max_tokens(exc: BadRequestError) -> bool:
+    if exc.code == "unsupported_parameter":
+        return exc.param == "max_tokens" and "max_completion_tokens" in exc.message
+    # Some gateways replace the provider's code and parameter, but preserve
+    # the specific rejection inside a longer error message.
+    body = exc.body
+    return (
+        exc.status_code == 400
+        and isinstance(body, dict)
+        and body.get("code") == "400"
+        and body.get("type") == "invalid_request_error"
+        and body.get("param", "") is None
+        and isinstance(body.get("message"), str)
+        and (
+            "Unsupported parameter: 'max_tokens' is not supported with this model. "
+            "Use 'max_completion_tokens' instead."
+        ) in body["message"]
+    )
+
+
 async def _check_gateway_retry(response: httpx.Response) -> None:
     if (
         response.status_code != 429 or not _OPENING_MAIN_CHAT_STREAM.get()
@@ -883,12 +903,7 @@ class OpenAIClient(LLMClientBase):
         try:
             return await operation()
         except BadRequestError as exc:
-            if not (
-                exc.code == "unsupported_parameter"
-                and exc.param == "max_tokens"
-                and "max_completion_tokens" in exc.message
-                and "max_tokens" in params
-            ):
+            if "max_tokens" not in params or not _rejects_max_tokens(exc):
                 raise
 
         # Keep the same budget, including a one-shot truncation recovery boost.
@@ -1229,8 +1244,10 @@ class OpenAIClient(LLMClientBase):
         if hasattr(response, "usage") and response.usage:
             usage = _token_usage_from_openai(response.usage)
 
+        refusal = _get_field(message, "refusal")
         return LLMResponse(
             content=text_content,
+            refused=isinstance(refusal, str) and bool(refusal.strip()),
             thinking=thinking_content if thinking_content else None,
             tool_calls=tool_calls if tool_calls else None,
             finish_reason=finish_reason,

@@ -12,6 +12,7 @@ import re
 import time
 from typing import Any
 
+from ...context_resources import CONTEXT_RESOURCE_RAW_KEY
 from ...loop_guards import (
     SEARCH_FILES_TOOL_NAME,
     search_files_empty_result_message,
@@ -20,6 +21,7 @@ from ...loop_guards import (
 )
 from ..base import ToolInvocationRejected, ToolResult
 from ..execution_result_tool import ExecutionReview, ReportExecutionResultTool
+from ..file_tools import ReadTool
 from ..skill_tool import GetSkillTool
 from .call_contracts import ToolCallRecord
 from .delivery_review import PublicationDrafts
@@ -61,6 +63,20 @@ def _failure_identity(name: str, message: str) -> str:
     if name == "execute_code" and "Traceback (most recent call last)" in message:
         return re.sub(r"(?m)^Cell In\[\d+\](?=, line \d+\b)", "Cell In[]", message)
     return message
+
+
+@dataclass(frozen=True, slots=True)
+class _ReadObservation:
+    operation: bytes
+    path: bytes
+    outcome: bytes
+    success: bool
+
+
+def _ordinary_read(call: ToolCallRecord) -> bool:
+    return (type(call.target) is ReadTool and call.name == "read_file" and call.allowed
+            and not call.server_name and not call.routed and not call.policy_decision
+            and isinstance(call.arguments.get("path"), str) and not call.arguments.get("refresh"))
 
 
 _RENDER_CHECK_SNIPPETS: tuple[str, ...] = (
@@ -142,6 +158,9 @@ class ToolBudgetState:
     _completion_failures: int = 0
     _last_receipt: bytes | None = None
     _failed_operations: dict[bytes, tuple[bytes, int]] = field(default_factory=dict)
+    _recent_reads: deque[_ReadObservation] = field(
+        default_factory=lambda: deque(maxlen=2 * _REPEATED_FAILURE_LIMIT),
+    )
     blocked_domain_counts: dict[str, int] = field(default_factory=dict)
     blocked_domain_notified: set[str] = field(default_factory=set)
     pending_blocked_domain_guidance: list[str] = field(default_factory=list)
@@ -270,6 +289,7 @@ class ToolBudgetState:
             for msg in unseen
         ):
             self._failed_operations.clear()
+            self._recent_reads.clear()
             self._reset_receipts()
             self._inspections.clear()
             self._recent_checks.clear()
@@ -306,8 +326,44 @@ class ToolBudgetState:
         self._completion_failures = 0
         self._last_receipt = None
 
+    def _observe_read(self, call: ToolCallRecord, result: ToolResult) -> None:
+        """Keep only fingerprints of a short run of ordinary local reads."""
+        if not _ordinary_read(call) or result.permission_request or result._invocation_rejected:
+            self._recent_reads.clear()
+            return
+        # The only extra skip is a previously missing file. Do not probe a
+        # path outside ReadTool's permission checks or cache any read result.
+        if result.success:
+            if not self._recent_reads or self._recent_reads[-1].success:
+                self._recent_reads.clear()
+                return
+        elif not (result.error or "").startswith("File not found: "):
+            self._recent_reads.clear()
+            return
+        resource = (result.raw_output or {}).get(CONTEXT_RESOURCE_RAW_KEY)
+        digest = sha256((result.error or result.content).encode("utf-8", "surrogatepass"))
+        if isinstance(resource, dict):
+            for field_name in ("resource_id", "content_version"):
+                value = resource.get(field_name)
+                if isinstance(value, str):
+                    digest.update(b"\0" + value.encode("utf-8", "surrogatepass"))
+        self._recent_reads.append(_ReadObservation(
+            operation=_operation_key(call),
+            path=sha256(call.arguments["path"].encode("utf-8", "surrogatepass")).digest(),
+            outcome=digest.digest(),
+            success=result.success,
+        ))
+
+    def _repeats_read_cycle(self, key: bytes) -> bool:
+        if len(self._recent_reads) != self._recent_reads.maxlen:
+            return False
+        first, other = self._recent_reads[0], self._recent_reads[1]
+        return (not first.success and first.operation == key and other.success and first.path != other.path
+                and list(self._recent_reads) == [first, other] * _REPEATED_FAILURE_LIMIT)
+
     def record_outcome(self, call: ToolCallRecord, result: ToolResult) -> ToolResult:
         """Count consecutive completion attempts separately from exact retries."""
+        self._observe_read(call, result)
         receipt = isinstance(call.target, ReportExecutionResultTool)
         if result.success:
             self._failed_operations.clear()
@@ -346,10 +402,20 @@ class ToolBudgetState:
     def reject_repeated_failure(self, call: ToolCallRecord) -> ToolResult | None:
         """Check final arguments after hooks and release the skipped call's reservation."""
         receipt = isinstance(call.target, ReportExecutionResultTool)
-        if not self._failed_operations and not receipt:
+        if self._recent_reads and not _ordinary_read(call):
+            self._recent_reads.clear()
+        if not self._failed_operations and not receipt and not self._recent_reads:
             return None
         key = _operation_key(call)
         reason = self._receipt_error(call, key) if receipt else None
+        if self._repeats_read_cycle(key):
+            # One skipped repeat, not a persistent lock on a potentially changing file.
+            self._recent_reads.clear()
+            reason = (
+                "This file was missing on three identical reads. Reading the other file each time "
+                "returned unchanged evidence. This retry was skipped. Check the path in the earlier "
+                "error, use refresh=true if the source changed, or continue independent work."
+            )
         failure = self._failed_operations.get(key)
         limit = _RECEIPT_ATTEMPTS if receipt else _REPEATED_FAILURE_LIMIT
         if reason is None:

@@ -49,18 +49,19 @@ from ..jobs import (
     format_promoted_notice,
 )
 from ..process_cleanup import await_cleanup, start_cleanup
-from ..todo_tool import TodoReview
+from ..todo_tool import TodoReadTool, TodoReview, TodoWriteTool
 from ..execution_result_tool import EXECUTION_RESULT_TOOL_NAME, ExecutionReview, ReportExecutionResultTool
-from ..file_change_receipts import persist_file_change
+from ..file_change_receipts import persist_file_change, receipt_without_artifact
 from ..delegated_budget import DelegatedBudget, current_budgets
 from ..local_tool_exposure import PLANNING_TOOL_NAMES
 from ..sub_agent_capabilities import DELEGATION_TOOLS, MAX_DELEGATION_DEPTH, active_delegation, delegation_depth
 from ..bash_tool import BashTool
 from ..jupyter_tool import JupyterSandboxTool
 from ..file.apply_patch_tool import ApplyPatchTool
-from ..file_tools import AppendTool, EditTool, ReadTool, WriteTool
-from ..staged_file_write_tool import StagedFileWriteTool
+from ..file_tools import AppendTool, EditTool, ReadTool, SearchFilesTool, WriteTool
 from ..image_generation_tool import GenerateImageTool
+from ..publish_artifact_tool import PublishArtifactTool
+from ..staged_file_write_tool import StagedFileWriteTool
 from ..browser_result_adapter import (
     _prepare_browser_snapshot_output, _prepare_browser_screenshot_output,
     _persist_browser_snapshot_output, _persist_browser_screenshot_output,
@@ -73,10 +74,12 @@ from ..file_result_adapter import (
     _model_history_placeholder_recovery_error, _model_history_recovery_target,
     _record_model_history_placeholder_recovery_result,
 )
+from ..ripgrep_tool import GlobTool, GrepTool
+from ..skill_catalog_tool import ListSkillsTool
 from ..skill_tool import GetSkillTool
 from ..web_search_policy import SearchBatch, WebSearchPolicy
 from .artifact_results import (
-    _RESULT_ONLY_TOOLS, _RECEIPT_TOOLS, _receipt_signatures,
+    _RESULT_ONLY_TOOLS, _RECEIPT_TOOLS, _bind_write_artifact, _read_artifact_references, _receipt_signatures,
     _snapshot_workspace_signatures, _detect_tool_artifacts, _detect_artifacts_in_chunks,
     _detect_regex_artifacts, _detect_changed_files, _detect_file_artifacts, _detect_text_artifacts,
 )
@@ -107,11 +110,60 @@ async def _discover_files(operation, *args, fallback=None, **kwargs):
         return fallback
 
 
-def _needs_workspace_diff(call: ToolCallRecord) -> bool:
+# Match exact implementations. Names and parallel safety say nothing about
+# a plugin's side effects or whether it reports every path it writes.
+_NO_WORKSPACE_OUTPUT = (
+    ReadTool, SearchFilesTool, GlobTool, GrepTool, GetSkillTool, ListSkillsTool,
+    TodoReadTool, TodoWriteTool,
+)
+# Native single-file writes supply the committed path in their result.
+_NATIVE_WRITES = (WriteTool, AppendTool, EditTool)
+_ARTIFACT_WRITERS = _NATIVE_WRITES + (PublishArtifactTool, StagedFileWriteTool, GenerateImageTool)
+
+
+def _is_web_extract(call: ToolCallRecord) -> bool:
+    if call.name != "web_extract" and call.server_name != "box-agent-web-extract":
+        return False
+    from ..mcp_loader import MCPTool
+    from ..web_tools import FirstPartyWebTool, WebExtractTool
+
+    tool = call.target
+    return type(tool) is WebExtractTool or (
+        type(tool) in (FirstPartyWebTool, MCPTool)
+        and tool.server_name == "box-agent-web-extract" and tool.remote_name == "web_extract"
+        and not getattr(tool, "mcp_connector_id", None)
+    )
+
+
+def _needs_workspace_diff(call: ToolCallRecord, context: ToolRunContext) -> bool:
+    if _is_web_extract(call):
+        return False
+    # Result hooks can export files and return bare paths. Inherited no-op
+    # handlers on lifecycle hooks don't require a workspace scan.
+    if type(call.target) in _NO_WORKSPACE_OUTPUT + _NATIVE_WRITES:
+        handlers = getattr(context.hooks, "has_result_handlers", None)
+        return bool(context.hooks.hooks) if handlers is None else handlers
     # A host extension can reuse a built-in name without its result contract.
     return bool(call.server_name) or call.name not in _RESULT_ONLY_TOOLS or not (
         type(call.target).__module__.startswith("box_agent.tools.")
     )
+
+
+def _artifact_reference_text(call: ToolCallRecord, content: str) -> str:
+    # A hook can wrap a read in a label or append a new export. References
+    # carried over verbatim from the source itself still aren't outputs.
+    if type(call.target) in _NO_WORKSPACE_OUTPUT and call.execution_result is not None:
+        source = call.execution_result.content
+        if source:
+            return content.replace(source, "\n")
+    return content
+
+
+def _delivery_scope(context: ToolRunContext):
+    # A stop still sets cancelled immediately. Let the already completed operation
+    # finish its receipt and artifact events before the next invocation is gated.
+    control = context.run_control
+    return control.own_invocations(lambda: None) if control is not None else nullcontext()
 
 
 class DefaultToolEngine:
@@ -907,19 +959,20 @@ class DefaultToolEngine:
                     WriteTool, EditTool, AppendTool, StagedFileWriteTool, ApplyPatchTool, ReadTool,
                 ))):
             self._todo_review.observe(call.name, result, control.step, workspace_dir=call.target.workspace_dir)
-        outcome = await run_session_write(context.session_log, process_tool_result, ToolResultPipelineInput(
-            messages=context.messages, tool_call_id=call.call_id, tool_name=call.name,
-            arguments=call.arguments, result=result, visible_content=content, visible_error=error,
-            result_storage=context.result_storage, tool=call.target, session_id=context.session_id,
-            resource_ledger=context.resource_ledger, web_search_seen_result_keys=self._search.seen_result_keys,
-            framework_error_counts=self._framework_errors, user_visible=call.user_visible,
-            emit_legacy_permission_request=not context.permission_negotiator,
-            policy_decision=call.policy_decision, tool_id=call.tool_id, server_name=call.server_name,
-            turn_id=context.turn_id, step=control.step, started_at=call.started_at,
-            parallel=call.parallel, commit_result=context.commit_result,
-            hook_text_modified=hook_text_modified,
-            correction_observer=context.correction_observer, executed=call.executed,
-        ))
+        with _delivery_scope(context):
+            outcome = await run_session_write(context.session_log, process_tool_result, ToolResultPipelineInput(
+                messages=context.messages, tool_call_id=call.call_id, tool_name=call.name,
+                arguments=call.arguments, result=result, visible_content=content, visible_error=error,
+                result_storage=context.result_storage, tool=call.target, session_id=context.session_id,
+                resource_ledger=context.resource_ledger, web_search_seen_result_keys=self._search.seen_result_keys,
+                framework_error_counts=self._framework_errors, user_visible=call.user_visible,
+                emit_legacy_permission_request=not context.permission_negotiator,
+                policy_decision=call.policy_decision, tool_id=call.tool_id, server_name=call.server_name,
+                turn_id=context.turn_id, step=control.step, started_at=call.started_at,
+                parallel=call.parallel, commit_result=context.commit_result,
+                hook_text_modified=hook_text_modified,
+                correction_observer=context.correction_observer, executed=call.executed,
+            ))
         if outcome.correction_notice is not None:
             summary.correction_notices.append(outcome.correction_notice)
         if (call.name == "tool_search" and call.requested_name == "tool_search"
@@ -941,16 +994,38 @@ class DefaultToolEngine:
             except asyncio.CancelledError:
                 if not preserve_result_on_cancel or not context.is_cancelled():
                     raise
-        artifacts, after = await self._collect_artifacts(call, result, content, outcome.visible_content, emitted_paths)
-        if not call.parallel and not deferred:
-            self._observe_script_result(
-                call, result, {Path(artifact.abs_path) for artifact in artifacts},
-                call.before_files, after,
-            )
-        for event in outcome.events:
-            yield event
-        for artifact in artifacts:
-            yield artifact
+        with _delivery_scope(context):
+            artifacts, after = await self._collect_artifacts(call, result, content, outcome.visible_content, emitted_paths)
+            raw = result.raw_output or {}
+            write_artifact = None
+            changed = False
+            if (self._options.artifact_detection_enabled and result.success and context.workspace_dir
+                    and raw.get("type") == "artifact" and raw.get("temporary") is not True
+                    and type(call.target) in _ARTIFACT_WRITERS):
+                # Verify after log I/O and hooks, before either the structured
+                # receipt or the artifact can be delivered.
+                artifacts, write_artifact, changed = await run_session_io(
+                    _bind_write_artifact, artifacts, raw, context.workspace_dir,
+                )
+                if changed:
+                    self._budget.pending_deliverable_guidance.append(
+                        f"The file from {call.call_id} changed before delivery. "
+                        "Its artifact was withheld. Check the current file before retrying."
+                    )
+            if not call.parallel and not deferred:
+                self._observe_script_result(
+                    call, result, {Path(artifact.abs_path) for artifact in artifacts},
+                    call.before_files, after,
+                )
+            for event in outcome.events:
+                if isinstance(event, ToolCallResult) and event.raw_output:
+                    if changed:
+                        event = replace(event, raw_output=receipt_without_artifact(event.raw_output))
+                    elif write_artifact is not None:
+                        event = replace(event, write_artifact=write_artifact)
+                yield event
+            for artifact in artifacts:
+                yield artifact
 
     async def _collect_artifacts(
         self, call: ToolCallRecord, result: ToolResult, content: str, visible_content: str, emitted_paths: set[str],
@@ -968,13 +1043,26 @@ class DefaultToolEngine:
         after = None
         temporary = raw.get("temporary") is True
         if self._options.artifact_detection_enabled and result.success and context.workspace_dir and not temporary:
-            if content == result.content:
+            # Explicit local reference lists remain discoverable. Page text
+            # and ordinary mentions in a document aren't output evidence.
+            web_extract = _is_web_extract(call)
+            unchanged_read = type(call.target) in _NO_WORKSPACE_OUTPUT and content == result.content
+            if web_extract or unchanged_read:
+                references = _read_artifact_references(content) if type(call.target) is ReadTool else ""
+                if not references and raw.get("type") not in ("artifact", "intermediate_asset"):
+                    return [], None
+                content = visible_content = references
+            elif type(call.target) in _NATIVE_WRITES and content == result.content:
+                visible_content = ""
+            else:
+                visible_content = _artifact_reference_text(call, visible_content)
+            if not web_extract and content == result.content:
                 call.artifact_evidence_files = result._artifact_evidence_files
             # Shared delivery may bound a large tool result after hooks have
             # filtered it. Scan that already-existing text in bounded chunks.
             if (call.name != "web_search" and len(content) > 65536
                     and len(visible_content) < len(content)):
-                call.artifact_evidence_text = content
+                call.artifact_evidence_text = _artifact_reference_text(call, content)
             if call.parallel:
                 if call.user_visible:
                     artifacts, paths = await _discover_files(
@@ -984,7 +1072,7 @@ class DefaultToolEngine:
                     )
                     emitted_paths.update(paths)
             else:
-                if _needs_workspace_diff(call):
+                if _needs_workspace_diff(call, context):
                     after = await _discover_files(_snapshot_workspace_signatures, context.workspace_dir)
                 elif call.name in _RECEIPT_TOOLS:
                     call.before_files = {}
@@ -1150,7 +1238,7 @@ class DefaultToolEngine:
             else:
                 # A reclassified call can wait for a preceding parallel batch.
                 if (self._options.artifact_detection_enabled and call.allowed
-                        and call.user_visible and context.workspace_dir and _needs_workspace_diff(call)):
+                        and call.user_visible and context.workspace_dir and _needs_workspace_diff(call, context)):
                     call.before_files = await _discover_files(_snapshot_workspace_signatures, context.workspace_dir)
                 result = ToolResult(success=False, error="Tool execution interrupted — no result returned.")
                 async with aclosing(self._scheduler.invoke_serial(self._request(call, prepared))) as records:
@@ -1183,7 +1271,7 @@ class DefaultToolEngine:
             # a producer that actually needs workspace change evidence.
             diff_calls = {
                 call.call_id for call in parallel
-                if call.allowed and call.user_visible and _needs_workspace_diff(call)
+                if call.allowed and call.user_visible and _needs_workspace_diff(call, context)
             }
             before = None
             if diff_calls and self._options.artifact_detection_enabled and context.workspace_dir:
@@ -1229,7 +1317,7 @@ class DefaultToolEngine:
                                 # Partial failures may still have committed usable outputs.
                                 if call.call_id in diff_calls and not (event.raw_output or {}).get("temporary"):
                                     artifact_results[call.call_id] = (
-                                        event.content,
+                                        _artifact_reference_text(call, event.content),
                                         call.artifact_evidence_files,
                                         call.artifact_evidence_text,
                                         call.name,
@@ -1240,29 +1328,20 @@ class DefaultToolEngine:
                             yield event
                     async for event in finish_duplicates(call):
                         yield event
-            if artifact_results and before is not None:
-                after = await _discover_files(_snapshot_workspace_signatures, context.workspace_dir)
-                for call_id, (content, evidence_files, evidence_text, tool_name, call_artifacts) in artifact_results.items():
-                    changed_paths = observed_paths.setdefault(call_id, set())
-                    for artifact in await _discover_files(
-                        _detect_changed_files, call_id, before, after, emitted, context.workspace_dir, content=content,
-                        changed_paths=changed_paths, fallback=[],
-                    ):
-                        emitted.add(artifact.abs_path)
-                        call_artifacts.append(artifact)
-                        yield artifact
-                    extra = await _discover_files(
-                        _detect_file_artifacts, call_id, tool_name, evidence_files,
-                        context.workspace_dir, before, after, emitted,
-                        changed_paths=changed_paths, fallback=[],
-                    )
-                    for artifact in extra:
-                        emitted.add(artifact.abs_path)
-                        call_artifacts.append(artifact)
-                        yield artifact
-                    if evidence_text:
+            with _delivery_scope(context):
+                if artifact_results and before is not None:
+                    after = await _discover_files(_snapshot_workspace_signatures, context.workspace_dir)
+                    for call_id, (content, evidence_files, evidence_text, tool_name, call_artifacts) in artifact_results.items():
+                        changed_paths = observed_paths.setdefault(call_id, set())
+                        for artifact in await _discover_files(
+                            _detect_changed_files, call_id, before, after, emitted, context.workspace_dir, content=content,
+                            changed_paths=changed_paths, fallback=[],
+                        ):
+                            emitted.add(artifact.abs_path)
+                            call_artifacts.append(artifact)
+                            yield artifact
                         extra = await _discover_files(
-                            _detect_text_artifacts, call_id, tool_name, evidence_text,
+                            _detect_file_artifacts, call_id, tool_name, evidence_files,
                             context.workspace_dir, before, after, emitted,
                             changed_paths=changed_paths, fallback=[],
                         )
@@ -1270,7 +1349,17 @@ class DefaultToolEngine:
                             emitted.add(artifact.abs_path)
                             call_artifacts.append(artifact)
                             yield artifact
-                    changed_paths.update(Path(artifact.abs_path) for artifact in call_artifacts)
+                        if evidence_text:
+                            extra = await _discover_files(
+                                _detect_text_artifacts, call_id, tool_name, evidence_text,
+                                context.workspace_dir, before, after, emitted,
+                                changed_paths=changed_paths, fallback=[],
+                            )
+                            for artifact in extra:
+                                emitted.add(artifact.abs_path)
+                                call_artifacts.append(artifact)
+                                yield artifact
+                        changed_paths.update(Path(artifact.abs_path) for artifact in call_artifacts)
             for call in parallel:
                 if call.execution_result is not None:
                     self._observe_script_result(

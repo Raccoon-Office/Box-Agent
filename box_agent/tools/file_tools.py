@@ -1743,11 +1743,11 @@ class AppendTool(FileChangeReceiptMixin, Tool):
             result = ToolResult(
                 success=True,
                 content=f"Successfully appended to {file_path}",
-                raw_output={"type": "artifact", "path": str(file_path)},
+                raw_output={"type": "artifact", "path": str(file_path), "sha256": digest},
             )
             return file_change_result(result, self.workspace_dir.resolve(), file_path,
                                       hashlib.sha256(original).hexdigest() if existed else None,
-                                      hashlib.sha256(expected).hexdigest(), verify_current=True)
+                                      digest, verify_current=True)
         except ToolInvocationRejected:
             raise
         except Exception as e:
@@ -2152,7 +2152,7 @@ class EditTool(FileChangeReceiptMixin, Tool):
         result = file_change_result(
             ToolResult(
                 success=True,
-                raw_output={"type": "artifact", "path": str(file_path), "replacements": count},
+                raw_output={"type": "artifact", "path": str(file_path), "replacements": count, "sha256": digest},
             ),
             self.workspace_dir.resolve(), target, edit.before_sha256,
             digest, verify_current=True,

@@ -6,7 +6,7 @@ from types import SimpleNamespace
 
 import httpx
 import pytest
-from openai import AsyncOpenAI, BadRequestError
+from openai import APIError, AsyncOpenAI, BadRequestError
 
 from box_agent.llm.openai_client import OpenAIClient
 from box_agent.retry import RetryConfig
@@ -20,6 +20,12 @@ TOKEN_ERROR = {
     "type": "invalid_request_error",
     "param": "max_tokens",
     "code": "unsupported_parameter",
+}
+GATEWAY_TOKEN_ERROR = {
+    "message": f"Provider returned 400: {TOKEN_ERROR['message']} (request id: test)",
+    "type": "invalid_request_error",
+    "param": None,
+    "code": "400",
 }
 
 
@@ -75,10 +81,13 @@ async def generate(client, stream, **kwargs):
 @pytest.mark.asyncio
 @pytest.mark.parametrize("stream", [False, True])
 @pytest.mark.parametrize("model", [MODEL, "private-deployment"])
-async def test_explicit_token_rejection_retries_with_same_budget_and_remembers_binding(stream, model):
+@pytest.mark.parametrize("error", [TOKEN_ERROR, GATEWAY_TOKEN_ERROR])
+async def test_explicit_token_rejection_retries_with_same_budget_and_remembers_binding(
+    stream, model, error,
+):
     def respond(payload):
         if "max_tokens" in payload:
-            return httpx.Response(400, json={"error": TOKEN_ERROR})
+            return httpx.Response(400, json={"error": error})
 
     async with wire_client(respond) as (client, requests):
         client.model = model
@@ -148,6 +157,15 @@ async def test_output_override_survives_openai_parameter_fallback_without_leakin
     {**TOKEN_ERROR, "param": "temperature"},
     {**TOKEN_ERROR, "code": "context_length_exceeded"},
     {**TOKEN_ERROR, "message": "Unsupported parameter: 'max_tokens'."},
+    {**GATEWAY_TOKEN_ERROR, "type": "billing_error"},
+    {**GATEWAY_TOKEN_ERROR, "code": "context_length_exceeded"},
+    {**GATEWAY_TOKEN_ERROR, "code": 400},
+    {**GATEWAY_TOKEN_ERROR, "param": "temperature"},
+    {key: value for key, value in GATEWAY_TOKEN_ERROR.items() if key != "param"},
+    {**GATEWAY_TOKEN_ERROR, "message": None},
+    {**GATEWAY_TOKEN_ERROR, "message": "max_tokens and max_completion_tokens must be positive"},
+    {**GATEWAY_TOKEN_ERROR, "message": TOKEN_ERROR["message"].replace("max_tokens", "temperature")},
+    {**GATEWAY_TOKEN_ERROR, "message": "Unsupported parameter: 'max_tokens'."},
     {"message": "Malformed request"},
 ])
 async def test_other_bad_requests_are_not_rewritten_or_retried(stream, error):
@@ -159,14 +177,35 @@ async def test_other_bad_requests_are_not_rewritten_or_retried(stream, error):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("stream", [False, True])
-async def test_second_rejection_stops_after_one_parameter_retry(stream):
-    async with wire_client(lambda payload: httpx.Response(400, json={"error": TOKEN_ERROR})) as (client, requests):
+@pytest.mark.parametrize("error", [TOKEN_ERROR, GATEWAY_TOKEN_ERROR])
+async def test_second_rejection_stops_after_one_parameter_retry(stream, error):
+    async with wire_client(lambda payload: httpx.Response(400, json={"error": error})) as (client, requests):
         client.retry_config = RetryConfig(max_retries=2, initial_delay=0, max_delay=0)
         with pytest.raises(BadRequestError):
             await generate(client, stream)
         assert len(requests) == 2
         assert "max_tokens" in requests[0]
         assert "max_tokens" not in requests[1]
+
+
+@pytest.mark.asyncio
+async def test_gateway_rejection_after_output_does_not_replay_stream():
+    first = {"choices": [{"index": 0, "delta": {"content": "partial"}}]}
+    failure = {"error": GATEWAY_TOKEN_ERROR}
+    response = httpx.Response(
+        200, headers={"content-type": "text/event-stream"},
+        text=f"data: {json.dumps(first)}\n\ndata: {json.dumps(failure)}\n\n",
+    )
+    async with wire_client(lambda payload: response) as (client, requests):
+        client.retry_config = RetryConfig(max_retries=2, initial_delay=0, max_delay=0)
+        text = []
+        with pytest.raises(APIError) as caught:
+            async for event in client.generate_stream([Message(role="user", content="hi")]):
+                if event.type == "text":
+                    text.append(event.delta)
+        assert caught.value.body == GATEWAY_TOKEN_ERROR
+        assert text == ["partial"]
+        assert len(requests) == 1
 
 
 @pytest.mark.asyncio

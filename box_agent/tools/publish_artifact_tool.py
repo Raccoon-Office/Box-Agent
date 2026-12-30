@@ -20,7 +20,7 @@ from box_agent.tools.base import Tool, ToolResult, ToolInvocationRejected, check
 from box_agent.tools.chat_references import check_web_resources
 from box_agent.tools.schema_validation import ToolArgumentIssue
 from box_agent.tools.file_change_receipts import (
-    FileWriteInvocationContext, abefore_write, destination_lock, file_change_result,
+    FileWriteInvocationContext, abefore_write, destination_lock, file_change_result, file_hash,
 )
 from box_agent.tools.safety import builtin_skill_write_error
 
@@ -221,9 +221,16 @@ class PublishArtifactTool(Tool):
             if file.suffix.lower() in {".htm", ".html", ".css"}:
                 await asyncio.to_thread(check_web_resources, file, file, self.workspace_dir)
                 check_tool_cancellation()
+            # Pin the selected version before hooks or another session can replace
+            # it. Publication of an existing file still creates no write receipt.
+            digest = await asyncio.to_thread(file_hash, file)
+            check_tool_cancellation()
+            if not digest or self._file(path or "") != file:
+                raise ValueError("Artifact changed before publication")
             write_metadata(file, {**read_metadata(file, self.workspace_dir), "type": "artifact"}, self.workspace_dir)
             return ToolResult(success=True, content=f"Published {file.relative_to(self.workspace_dir).as_posix()}.",
-                              raw_output={"type": "artifact", "abs_path": str(file), "placement": "primary"})
+                              raw_output={"type": "artifact", "abs_path": str(file),
+                                          "placement": "primary", "sha256": digest})
         except ToolInvocationRejected:
             raise
         except (OSError, RuntimeError, ValueError) as exc:

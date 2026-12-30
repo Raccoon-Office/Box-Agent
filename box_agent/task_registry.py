@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import stat
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -122,15 +123,30 @@ def finish_task(
     return path
 
 
-def _content_sha256(path: Path, fallback: str) -> str:
+class ArtifactRevisionChanged(ValueError):
+    """The path no longer contains the version observed by the tool."""
+
+
+def _content_sha256(artifact: ArtifactEvent) -> str:
+    path = Path(artifact.abs_path)
+    mismatch = f"Artifact changed before registration: {artifact.rel_path}"
     try:
-        digest = hashlib.sha256()
-        with path.open("rb") as handle:
+        flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_NOFOLLOW", 0)
+        with os.fdopen(os.open(path, flags), "rb") as handle:
+            info = os.fstat(handle.fileno())
+            if not stat.S_ISREG(info.st_mode) or (artifact.size >= 0 and info.st_size != artifact.size):
+                raise ArtifactRevisionChanged(mismatch)
+            digest = hashlib.sha256()
             for chunk in iter(lambda: handle.read(1 << 20), b""):
                 digest.update(chunk)
-        return digest.hexdigest()
-    except OSError:
-        return fallback
+            if not os.path.samestat(info, path.lstat()):
+                raise ArtifactRevisionChanged(mismatch)
+    except OSError as exc:
+        raise ArtifactRevisionChanged(mismatch) from exc
+    actual = digest.hexdigest()
+    if len(artifact.sha256) in (16, 64) and not actual.startswith(artifact.sha256):
+        raise ArtifactRevisionChanged(mismatch)
+    return actual
 
 
 @dataclass(frozen=True, slots=True)
@@ -147,6 +163,7 @@ def register_artifact_revision(
     artifact: ArtifactEvent,
 ) -> ArtifactLineage:
     """Register one emitted file and return stable artifact/revision ids."""
+    content_sha256 = _content_sha256(artifact)
     registry_path = begin_task(
         workspace_dir,
         context,
@@ -155,7 +172,6 @@ def register_artifact_revision(
     rel_path = artifact.rel_path or artifact.filename
     artifact_key = f"{context.task_id}\0{rel_path}"
     artifact_id = f"artifact_{hashlib.sha256(artifact_key.encode()).hexdigest()[:24]}"
-    content_sha256 = _content_sha256(Path(artifact.abs_path), artifact.sha256)
     revision_key = f"{artifact_id}\0{content_sha256}\0{artifact.size}"
     revision_id = f"revision_{hashlib.sha256(revision_key.encode()).hexdigest()[:24]}"
     revision = {
@@ -203,6 +219,7 @@ def register_artifact_revision(
 
 __all__ = [
     "ArtifactLineage",
+    "ArtifactRevisionChanged",
     "begin_task",
     "finish_task",
     "register_artifact_revision",

@@ -387,7 +387,28 @@ def test_native_write_replaces_fifo_without_blocking_for_optional_evidence(tmp_p
 
 
 @pytest.mark.asyncio
-async def test_acp_wire_binds_actual_write_to_its_original_tool_and_turn(tmp_path):
+@pytest.mark.parametrize('replace_at_registration', [False, True])
+@pytest.mark.parametrize('publish', [False, True])
+async def test_acp_wire_binds_actual_write_to_its_original_tool_and_turn(
+    tmp_path, monkeypatch, replace_at_registration, publish,
+):
+    from box_agent import acp
+
+    register = acp.register_artifact_revision
+    registrations = []
+
+    def register_once(workspace, context, artifact):
+        registrations.append(artifact.rel_path)
+        if replace_at_registration:
+            (tmp_path / 'own.txt').write_bytes(b'new')
+        return register(workspace, context, artifact)
+
+    monkeypatch.setattr(acp, 'register_artifact_revision', register_once)
+    if publish:
+        (tmp_path / 'own.txt').write_bytes(b'own')
+    tool_name = 'publish_artifact' if publish else 'write_file'
+    arguments = {'path': 'own.txt'} if publish else {'path': 'own.txt', 'content': 'own'}
+
     class Connection:
         updates = []
         async def session_update(self, session_id, update, **meta):
@@ -399,9 +420,7 @@ async def test_acp_wire_binds_actual_write_to_its_original_tool_and_turn(tmp_pat
             self.calls += 1
             if self.calls == 1:
                 yield StreamEvent(type='finish', finish_reason='tool', tool_calls=[
-                    ToolCall(id='writer', type='function', function=FunctionCall(name='write_file', arguments={
-                        'path': 'own.txt', 'content': 'own',
-                    })),
+                    ToolCall(id='writer', type='function', function=FunctionCall(name=tool_name, arguments=arguments)),
                 ])
             else:
                 yield StreamEvent(type='text', delta='done')
@@ -418,6 +437,12 @@ async def test_acp_wire_binds_actual_write_to_its_original_tool_and_turn(tmp_pat
     response = await adapter.prompt(**acp_params(SimpleNamespace(sessionId=session.sessionId, prompt=[{'text': 'write'}], field_meta={})))
     assert response.field_meta['ok'] is True
     start = next(u for u in conn.updates if u.sessionUpdate == 'tool_call' and u.toolCallId == 'writer')
+    if publish:
+        outputs = [u.rawOutput for u in conn.updates if u.sessionUpdate == 'tool_call_update'
+                   and u.toolCallId == 'writer' and isinstance(u.rawOutput, dict)]
+        assert registrations == ['own.txt']
+        assert any(raw.get('type') == 'artifact' for raw in outputs) is not replace_at_registration
+        return
     finish = next(u for u in conn.updates if u.sessionUpdate == 'tool_call_update' and
                   u.toolCallId == 'writer' and isinstance(u.rawOutput, dict) and u.rawOutput.get('fileChangesVersion') == 2)
     assert start.model_dump(by_alias=True)['_meta']['toolName'] == 'write_file'
@@ -425,6 +450,14 @@ async def test_acp_wire_binds_actual_write_to_its_original_tool_and_turn(tmp_pat
     assert finish.rawOutput['turnId'] == start.field_meta['turnId']
     assert finish.rawOutput['sessionId'] == session.sessionId
     assert finish.rawOutput['fileChanges'] == [{'path': 'own.txt', 'beforeSha256': None, 'afterSha256': digest(b'own')}]
+    assert registrations == ['own.txt']
+    if replace_at_registration:
+        assert not any(
+            isinstance(raw := getattr(update, 'rawOutput', None), dict) and raw.get('type') == 'artifact'
+            for update in conn.updates
+        )
+    else:
+        assert finish.rawOutput['type'] == 'artifact'
 
 
 @pytest.mark.asyncio

@@ -24,6 +24,8 @@ from .tools.web_search_runtime import _normalize_web_search_query
 _log = logging.getLogger(__name__)
 DEFAULT_MAX_RESULT_SIZE_CHARS = 20_000
 DEFAULT_TOOL_RESULTS_BUDGET_CHARS = 50_000
+# Do not expand exploratory multi-file reads with the model context window.
+DEFAULT_READ_BATCH_BUDGET_CHARS = 48_000
 PREVIEW_SIZE_CHARS = 2_000
 # Leave room for both the start of a log and the final failure/exit status.
 # A large aggregate overage can otherwise leave only the very last character.
@@ -128,6 +130,53 @@ class ToolResultBudgetOutcome:
     original_chars: int = 0
     remaining_chars: int = 0
     edits: dict[int, dict[str, Any]] = field(default_factory=dict)
+
+
+def _read_page_preview(message: Message, max_chars: int = PREVIEW_SIZE_CHARS) -> str | None:
+    """Keep whole numbered rows and point at the actual gap, never the next page."""
+    page = message._default_file_read
+    if not page or not isinstance(message.content, str):
+        return None
+    end, total = page
+    # ReadTool prefixes even blank lines. A blank separator starts the tool's
+    # original pagination hint or EOF note, not a line from the user's file.
+    body, _, notes = message.content.partition("\n\n")
+    lines = body.split("\n")
+    if end < 3 or len(lines) < end or total < end:
+        return None
+    header, rows = lines[:-end], lines[-end:]
+    if not all(row.startswith(f"{i:6d}|") for i, row in enumerate(rows, 1)):
+        return None
+
+    def gap(start: int, stop: int) -> str:
+        return (
+            f"[Omitted lines {start}-{stop}. Re-read the original path with a smaller offset/limit: "
+            f"offset={start}, limit={stop - start + 1}.]"
+        )
+
+    footer = []
+    if end < total:
+        footer.append(f"[Lines {end + 1}-{total} have not been read.]")
+    eof = notes.split("\n\n")[-1]
+    if eof.startswith("[File EOF newline:"):
+        footer.append(eof)
+    # Reserve the labels and enough digits for any missing range on this page.
+    overhead = len("\n".join([*header, gap(end, end), *footer])) + len(str(end)) - 1
+
+    def fit(sequence: Iterator[str]) -> int:
+        left = (max_chars - overhead) // 2
+        count = 0
+        for row in sequence:
+            left -= len(row) + 1
+            if left < 0:
+                break
+            count += 1
+        return count
+
+    head, tail = fit(iter(rows)), fit(reversed(rows))
+    if not head or not tail or head + tail >= end:
+        return None
+    return "\n".join([*header, *rows[:head], gap(head + 1, end - tail), *rows[-tail:], *footer])
 
 
 def generate_preview(
@@ -766,6 +815,7 @@ class ToolResultStorage:
 
         candidates: list[tuple[int, int, Message]] = []
         original_chars = 0
+        reads_only = True
         # User/host injections can follow a tool batch before it is first sent.
         # Only a model response closes that batch; a local reply has not sent it.
         last_assistant = next(
@@ -773,7 +823,13 @@ class ToolResultStorage:
         )
         for index in range(last_assistant + 1, len(messages)):
             message = messages[index]
-            if message.role != "tool" or not message.tool_call_id or message._tool_result_submitted:
+            if message.role != "tool":
+                continue
+            # A write, script or plugin in this step could have replaced an
+            # earlier source. A saved copy may be outside the tool's grants.
+            if message._default_file_read is None:
+                reads_only = False
+            if not message.tool_call_id or message._tool_result_submitted:
                 continue
             size = _content_size(message.content)
             # Protected text still consumes context even when it cannot be rewritten.
@@ -808,12 +864,26 @@ class ToolResultStorage:
                     searches[index] = search, capacity
                     reducible += capacity
 
+        # A single read, explicit pagination and caller-supplied batch limits
+        # retain their existing policy. Never shrink other tools to fund reads.
+        read_excess = 0
+        if reads_only and self._contextual_aggregate_budget and original_chars > DEFAULT_READ_BATCH_BUDGET_CHARS:
+            reads = [size for size, _, message in candidates if message._default_file_read]
+            if len(reads) > 1:
+                read_excess = sum(reads) - DEFAULT_READ_BATCH_BUDGET_CHARS
+
         remaining_chars = original_chars
         edits: dict[int, dict[str, Any]] = {}
         for size, index, message in sorted(candidates, key=lambda item: -item[0]):
-            if remaining_chars <= self.aggregate_budget:
+            if remaining_chars <= self.aggregate_budget and read_excess <= 0:
                 break
             required_reduction = remaining_chars - self.aggregate_budget
+            if message._default_file_read:
+                # When several large pages must shrink, keep a useful head
+                # and tail on each unless the general budget is tighter.
+                required_reduction = max(required_reduction, min(read_excess, size - PREVIEW_SIZE_CHARS))
+            if required_reduction <= 0:
+                continue
             target_replacement_size = max(1, size - required_reduction)
             if index in searches:
                 search, capacity = searches[index]
@@ -829,8 +899,13 @@ class ToolResultStorage:
                     continue
                 replacement = search.render(path, target_replacement_size)
             else:
+                preview = None
+                if read_excess > 0 and message._default_file_read:
+                    preview = _read_page_preview(message)
+                    if preview is None and remaining_chars <= self.aggregate_budget:
+                        continue  # No safe whole-line split. Retain the original page.
                 proposal = self._budget_replacement(
-                    message, target_replacement_size, session_id=session_id,
+                    message, target_replacement_size, session_id=session_id, read_preview=preview,
                     pinned_field=getattr(tools.get(message.name or ""), "preview_pinned_field", None),
                 )
                 if proposal is None:
@@ -841,6 +916,8 @@ class ToolResultStorage:
                 continue
             messages[index] = message.model_copy(update={"content": replacement, "tool_result_budget_exempt": True})
             remaining_chars += replacement_size - size
+            if message._default_file_read:
+                read_excess -= size - replacement_size
             edits[index] = {"reason": "tool_result_budget", "originalChars": size}
             if path is not None:
                 edits[index]["persistedPath"] = str(path)
@@ -878,6 +955,7 @@ class ToolResultStorage:
 
     def _budget_replacement(
         self, message: Message, target_replacement_size: int, *, session_id: str, pinned_field: str | None,
+        read_preview: str | None = None,
     ) -> tuple[str, str | None] | None:
         if isinstance(message.content, str) and is_persisted_output(message.content):
             return _shorten_receipt(message.content, len(message.content) - target_replacement_size)
@@ -893,6 +971,18 @@ class ToolResultStorage:
             if isinstance(failure_text, str):
                 return _unsaved_preview(failure_text, target_replacement_size), None
             return None
+        if read_preview is not None:
+            label = "Partial first page"
+            # Tight aggregate limits include the receipt itself. Re-fit whole
+            # rows before consuming the next result to pay for that receipt.
+            replacement = build_persisted_output(replace(persisted, preview=read_preview), preview_label=label)
+            if len(replacement) > target_replacement_size:
+                available = target_replacement_size - (len(replacement) - len(read_preview))
+                preview = _read_page_preview(message, available) or (
+                    "[Page omitted. Re-read the original path from offset=1 with a smaller limit.]"
+                )
+                replacement = build_persisted_output(replace(persisted, preview=preview), preview_label=label)
+            return replacement, str(persisted.path)
         recovery = ""
         if message.name == "read_file":
             recovery = (
