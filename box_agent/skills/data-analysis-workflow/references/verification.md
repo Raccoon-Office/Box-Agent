@@ -8,6 +8,8 @@ Use `verify_excel` directly on the saved file. For CSV/TSV models, compare to th
  "summary":{"sheet":"Regions","by":"region","sum":["net","due"],"chart":"due"}}
 ```
 
+If a header was renamed, keep the original CSV, `key`, expressions and grouping fields. Map only renamed fields to their exact saved labels. For example, add `"header_map":{"id":"编号","due":"金额"}` to the request for the detail sheet and `"header_map":{"region":"区域","due":"合计金额"}` inside `summary` for the summary sheet. Each label must identify one distinct column. Unchanged headers need no mapping.
+
 The tool checks every original row by ID, every named formula, grouped sums and the requested chart links. It supports numeric expressions with + - * /, parentheses, ceil, floor, abs, round, min and max. With only `path` it checks workbook structure and formula errors, leaving business logic unchecked. Add `preserve` with the original .xlsx for append-only edits.
 
 Compare `acceptance.verified` with the user’s request. For an append-only edit inspect `added_formulas` for saved formulas, formats and results. For grouped models, use `group_totals` when present. Compare `text_review` to records in `text_key_facts`. Resolve `compare` hints against the cited row. A pass covers the listed checks only. For an incorrect optional example, remove it or regenerate it from that row. Do not rewrite correct formulas. Review omitted text only when necessary.

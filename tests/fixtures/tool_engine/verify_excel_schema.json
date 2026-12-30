@@ -2,7 +2,7 @@
   "verify_excel": {
     "schema": {
       "name": "verify_excel",
-      "description": "Verify a saved .xlsx on a copy. Scans formulas, errors, chart links and filters. For editable CSV/TSV models supply source, sheet, key and rules together to check ALL inputs and formula cells by ID. Derive rules from the request, not the saved formulas. This is the independent readback for the checked rules. Reuse it instead of writing a checker.",
+      "description": "Verify a saved .xlsx on a copy. Scans formulas, errors, chart links and filters. For editable CSV/TSV models supply source, sheet, key and rules together to check ALL inputs and formula cells by ID. For renamed columns use header_map on the relevant sheet. Derive rules from the request, not the saved formulas. This is the independent readback for the checked rules. Reuse it instead of writing a checker.",
       "input_schema": {
         "type": "object",
         "properties": {
@@ -25,6 +25,16 @@
             "minLength": 1,
             "description": "Unique source ID column."
           },
+          "header_map": {
+            "type": "object",
+            "minProperties": 1,
+            "maxProperties": 128,
+            "additionalProperties": {
+              "type": "string",
+              "minLength": 1
+            },
+            "description": "Source or rule name -> actual header on this sheet, only for renamed columns."
+          },
           "rules": {
             "type": "object",
             "minProperties": 1,
@@ -38,6 +48,7 @@
           },
           "summary": {
             "type": "object",
+            "description": "Use a source column for by. Only include columns defined in rules in sum.",
             "properties": {
               "sheet": {
                 "type": "string",
@@ -46,6 +57,16 @@
               "by": {
                 "type": "string",
                 "minLength": 1
+              },
+              "header_map": {
+                "type": "object",
+                "minProperties": 1,
+                "maxProperties": 128,
+                "additionalProperties": {
+                  "type": "string",
+                  "minLength": 1
+                },
+                "description": "Source or rule name -> actual header on this sheet, only for renamed columns."
               },
               "sum": {
                 "type": "array",

@@ -56,6 +56,149 @@ requires_calc = pytest.mark.skipif(
 
 @requires_calc
 @pytest.mark.asyncio
+async def test_header_mismatch_explains_row_check_without_approving_a_copy(tmp_path, example):
+    from box_agent.tools.base import ToolInvocationContext
+    from box_agent.tools.completion_checks import CompletionContext
+
+    tool = _tool(tmp_path)
+    gate = await tool.create_completion_gate(CompletionContext((), lambda: False))
+    context = ToolInvocationContext(completion_gate=gate)
+    path = tmp_path / example["path"]
+    copy = tmp_path / "copy.xlsx"
+    shutil.copyfile(path, copy)
+    book = load_workbook(path)
+    book["销售"]["A1"] = "编号"
+    book.save(path)
+    result = await tool.invoke(example, context=context)
+    assert not result.success
+    assert result.raw_output["business"] == "incomplete"
+    assert "原始列名" in result.content and "最终工作簿" in result.content
+    assert (await tool.invoke({**example, "path": copy.name}, context=context)).success
+    assert (await gate.check_delivery({path.name})).code == "WORKBOOK_UNVERIFIED"
+    mapped = await tool.invoke({**example, "header_map": {"id": "编号"}}, context=context)
+    assert mapped.success and mapped.raw_output["business"]["rows"] == 2
+    assert not await gate.check_delivery({path.name})
+    book["销售"]["A1"] = "id"
+    book.save(path)
+    wrong_summary = {**example["summary"], "sum": ["qty", "amount"]}
+    result = await tool.invoke({**example, "summary": wrong_summary}, context=context)
+    assert not result.success and "summary.sum" in result.content and "rules" in result.content
+    assert (await tool.invoke(example, context=context)).success
+    assert not await gate.check_delivery({path.name})
+
+
+@requires_calc
+@pytest.mark.asyncio
+async def test_explicit_headers_check_original_rows_formulas_summary_and_chart(tmp_path, example):
+    tool = _tool(tmp_path)
+    path = tmp_path / example["path"]
+    book = load_workbook(path)
+    book["销售"]["A1"] = "编号"
+    book["销售"]["C1"] = "数量"
+    book["销售"]["G1"] = "金额"
+    book["By team"]["A2"] = "组别"
+    book["By team"]["B2"] = "合计金额"
+    book.save(path)
+    args = {**example, "header_map": {"id": "编号", "qty": "数量", "amount": "金额"},
+            "summary": {**example["summary"], "header_map": {"team": "组别", "amount": "合计金额"}}}
+    original = path.read_bytes()
+    result = await tool.invoke(args)
+    assert result.success
+    business = result.raw_output["business"]
+    assert business["rows"] == 2 and business["chart"] == "amount"
+    assert business["headers"][0] == "编号" and business["summary_columns"] == ["组别", "合计金额"]
+    assert business["group_totals"] == {"A": {"amount": 0}, "B": {"amount": 10}}
+    assert path.read_bytes() == original
+    assert not (await tool.invoke({**args, "header_map": {"id": "编号"}})).success
+    book["销售"]["C2"] = 6
+    book.save(path)
+    wrong = await tool.invoke(args)
+    assert not wrong.success
+    assert {"input_mismatch", "cell_mismatch"} <= {x["code"] for x in wrong.raw_output["issues"]}
+
+
+@requires_calc
+@pytest.mark.asyncio
+async def test_same_rule_on_another_header_cannot_clear_a_failed_amount(tmp_path):
+    from box_agent.tools.base import ToolInvocationContext
+    from box_agent.tools.completion_checks import CompletionContext
+
+    (tmp_path / "data.csv").write_text("id,qty,price,discount\nA,2,50,10\n")
+    path = tmp_path / "sales.xlsx"
+    book = Workbook()
+    book.active.append(["id", "qty", "price", "discount", "优惠前金额", "优惠后金额"])
+    book.active.append(["A", 2, 50, 10, "=B2*C2+1", "=B2*C2-D2"])
+    book.save(path)
+    tool = _tool(tmp_path)
+    gate = await tool.create_completion_gate(CompletionContext((), lambda: False))
+    context = ToolInvocationContext(completion_gate=gate)
+    args = dict(path=path.name, source="data.csv", sheet="Sheet", key="id")
+    gross = dict(args, header_map={"amount": "优惠前金额"}, rules={"amount": "qty*price"})
+    net = dict(args, header_map={"amount": "优惠后金额"}, rules={"amount": "qty*price-discount"})
+
+    failed = await tool.invoke(gross, context=context)
+    assert not failed.success and failed.raw_output["issues"][0]["cell"] == "E2"
+    assert (await tool.invoke(net, context=context)).success
+    issue = await gate.check_delivery({path.name})
+    assert issue and issue.code == "WORKBOOK_CHECK_FAILED" and "E2" in issue.message
+
+    book.active["E2"] = "=B2*C2"
+    book.save(path)
+    assert (await tool.invoke(net, context=context)).success
+    assert (await gate.check_delivery({path.name})).code == "WORKBOOK_CHECK_STALE"
+    corrected = dict(args, header_map={"gross": "优惠前金额"}, rules={"gross": "qty*price"})
+    assert (await tool.invoke(corrected, context=context)).success
+    assert not await gate.check_delivery({path.name})
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("code", "field", "summary"), [
+    ("input_mismatch", "qty", False),
+    ("cell_mismatch", "amount", True),
+    ("chart_mismatch", "amount", True),
+])
+async def test_mapped_input_summary_and_chart_keep_separate_findings(tmp_path, example, monkeypatch, code, field, summary):
+    from box_agent.tools.base import ToolInvocationContext
+    from box_agent.tools.completion_checks import CompletionContext
+
+    tool = _tool(tmp_path)
+    ctx = CompletionContext((), lambda: False)
+    gate = await tool.create_completion_gate(ctx)
+    sheet = example["summary"]["sheet"] if summary else example["sheet"]
+    report = {"status": "invalid", "issues": [{"code": code, "sheet": sheet, "field": field}]}
+
+    async def worker(directory):
+        return dict(report)
+
+    monkeypatch.setattr(tool, "_run", worker)
+    original = {**example, "header_map": {field: "原列"}}
+    if summary:
+        original = {**example, "summary": {**example["summary"], "header_map": {field: "原列"}}}
+    assert not (await tool.invoke(original, context=ToolInvocationContext(completion_gate=gate))).success
+    gate = await tool.restore_completion_gate(ctx, json.loads(json.dumps(gate.snapshot())))
+    context = ToolInvocationContext(completion_gate=gate)
+    report = {"status": "valid", "business": {"rows": 2, "groups": 2}, "issues": []}
+    assert (await tool.invoke(example, context=context)).success
+    issue = await gate.check_delivery({example["path"]})
+    assert issue and issue.code == "WORKBOOK_CHECK_FAILED"
+    assert (await tool.invoke(original, context=context)).success
+    assert not await gate.check_delivery({example["path"]})
+
+
+@pytest.mark.parametrize("mapping", [
+    {"unknown": "备注"}, {"qty": "备注"}, {"qty": "price"}, {"qty": "缺失"},
+    {"qty": "数量", "price": "数量"},
+])
+def test_header_mapping_rejects_unknown_ambiguous_and_shadowed_names(verifier, mapping):
+    sheet = Workbook().active
+    sheet.append(["id", "qty", "price", "备注", "数量"])
+    sheet.append(["A", 1, 3, 2, 4])
+    with pytest.raises(ValueError, match="header_map"):
+        verifier._index(sheet, "id", ["id", "qty", "price"], header_map=mapping)
+
+
+@requires_calc
+@pytest.mark.asyncio
 async def test_field_verification_reuses_only_unchanged_evidence(tmp_path, example):
     tool = _tool(tmp_path)
     path = tmp_path / example["path"]
@@ -852,6 +995,7 @@ def test_verified_scope_keeps_real_gaps_distinct_from_normal_empty_caches(measur
     report = verifier.verify(options)
     passed = _acceptance(report, None, None, "")
     assert "formulas_recalculated" in passed["verified"] and "chart_links" in passed["verified"]
+    assert "validate_xlsx.py" in passed["scope"] and "结构校验" in passed["scope"]
     assert "缓存" in passed["scope"] and not passed["review"]
     report["status"] = "invalid"
     report["issues"] = [{"code": "saved_cache_mismatch", "sheet": "Sales", "cell": "D2"}]
