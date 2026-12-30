@@ -1091,6 +1091,13 @@ def _session_busy_error(session_id: str | None, *, rebinding: bool = False) -> R
     return RequestError(-32010, message, data)
 
 
+def _restore_prompt_busy_error(session_id: str) -> RequestError:
+    # Only this prompt was refused. Earlier turns may still own resources.
+    error = _session_busy_error(session_id, rebinding=True)
+    error.data["promptAccepted"] = False
+    return error
+
+
 def _validate_session_thinking_meta(meta: dict[str, Any]) -> None:
     try:
         if "reasoning_effort" in meta:
@@ -4174,7 +4181,7 @@ class BoxACPAgent:
             if error.data is None or isinstance(error.data, dict):
                 data = dict(error.data or {})
                 data.pop("sessionWritesStopped", None)
-                if state is not None and not (
+                if data.get("promptAccepted") is not False and state is not None and not (
                     self._session_in_use(session_id, state)
                     or state._closing or state._mcp_apps_closing
                     or session_id in self._retirements
@@ -4219,7 +4226,10 @@ class BoxACPAgent:
         # infer the external task from these blocks, even for text-only turns.
         if isinstance(assistant, dict) and not _meta_string(context.get("input_context"), "userRequest"):
             raise RequestError(-32602, "CODE_ASSISTANT_USER_REQUEST_REQUIRED")
-        if session_id in self._waking_prompts:
+        waking = self._waking_prompts.get(session_id)
+        if waking is not None:
+            if waking[1].is_set():
+                raise _restore_prompt_busy_error(session_id)
             raise _session_busy_error(session_id, rebinding=True)
         current = self._sessions.get(session_id)
         next_turn = _meta_string(meta, "turn_id", "turnId")
@@ -4263,7 +4273,14 @@ class BoxACPAgent:
             await asyncio.wait({binding, cancellation}, return_when=asyncio.FIRST_COMPLETED)
             if cancelled.is_set():
                 return PromptResponse(stop_reason="cancelled", field_meta={"turnId": waking[0]})
-            state = binding.result()
+            try:
+                state = binding.result()
+            except RequestError as error:
+                # A previous binding may have timed out while retirement or
+                # cleanup is still pending. This turn has not acquired the session.
+                if error.code == -32010 and isinstance(error.data, dict) and error.data.get("code") == "SESSION_BUSY":
+                    raise _restore_prompt_busy_error(session_id) from error
+                raise
             handoff_template = None
             if meta.get("cloudHandoff") is True:
                 handoff_template = await asyncio.to_thread(
@@ -4284,7 +4301,7 @@ class BoxACPAgent:
             return PromptResponse(stop_reason="cancelled", field_meta={"turnId": waking[0]})
         self._require_accepting_requests()
         if any(session_id in binding.handles for binding in self._session_bindings_in_progress.values()):
-            raise _session_busy_error(session_id, rebinding=True)
+            raise _restore_prompt_busy_error(session_id)
         if state is None and self._is_session_handle(session_id):
             raise RequestError(-32012, "SESSION_RESUME_REQUIRED", {"code": "SESSION_RESUME_REQUIRED"})
         if not state:
