@@ -889,11 +889,12 @@ def _workspace_tool_registrations(
         session_mode == "code_agent" and bypass_dangerous_command_approval
         and allow_full_access and permission_engine is None
         and config.tools.enable_bash and config.tools.enable_file_tools
-        and config.tools.enable_sub_agent and config.tools.codex_acp_path
+        and config.tools.enable_sub_agent
+        and (config.tools.codex_acp_path or os.environ.get("BOX_AGENT_CODEX_ACP_JS"))
     ):
-        from .codex_tool import CodexTool
+        from .code_assistant_tool import CodeAssistantTool
 
-        yield CodexTool.name, lambda: CodexTool(workspace_dir, config.tools.codex_acp_path, builtin_skills_dir)
+        yield CodeAssistantTool.name, lambda: CodeAssistantTool(workspace_dir, config.tools.codex_acp_path)
 
     if config.tools.enable_todo:
         todo_store = None

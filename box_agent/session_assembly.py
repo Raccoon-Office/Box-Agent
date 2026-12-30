@@ -369,11 +369,10 @@ async def prepare_tools(resources: SessionResources) -> None:
         # Version protection is independent of filesystem permission mode.
         from .tools import ReadTool, WriteTool, AppendTool, EditTool, ApplyPatchTool, StagedFileWriteTool
         from .tools.bash_tool import BashTool
-        from .tools.codex_tool import CodexTool
         from .tools.jupyter_tool import JupyterSandboxTool
         for tool in resources.tools:
             if isinstance(tool, (ReadTool, WriteTool, AppendTool, EditTool, ApplyPatchTool,
-                                 StagedFileWriteTool, BashTool, CodexTool, JupyterSandboxTool)):
+                                 StagedFileWriteTool, BashTool, JupyterSandboxTool)):
                 tool._attachment_versions = grant_store.attachment_versions
     resources.tools.extend(host.extra_tools)
     from .plugins.repl import prepare_repl

@@ -53,7 +53,8 @@ class CLIPermissionNegotiator:
         if path:
             print(f"   路径: \033[36m{path}\033[0m")
         if command:
-            print(f"   命令: \033[36m{command}\033[0m")
+            label = "将要发送的任务" if requested_scope == "code_assistant" else "命令"
+            print(f"   {label}: \033[36m{command}\033[0m")
         print(f"   原因: {reason}")
         print()
         choices: dict[str, str] = {}

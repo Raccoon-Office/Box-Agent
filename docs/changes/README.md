@@ -6,15 +6,17 @@ must compare with the current target branch: compatibility, migration,
 security, release, rollback, and follow-up constraints. It is not a changelog
 of every commit.
 
-## 2026-12-30 — Optional Codex delegation in code sessions
+## 2026-12-30 — Code assistants in local code sessions
 
-[Codex ACP](../INTEGRATION.md#委托本机-codex) adds an outbound tool without changing
-the host protocol or session log. Only a full-access code session with a
-configured `tools.codex_acp_path` can expose it. Codex has its own credentials,
-usage and command execution. A missing reply does not rule out file changes.
-Remove the setting and restart to disable delegation. The adapter is external
-to the runtime. Verify the tool and configuration with `tests/test_codex_tool.py`
-and `tests/test_cli_config.py`.
+[Code assistants](../INTEGRATION.md#委托本机-codex) add optional
+`codeAssistantVersions` and a one-message `codeAssistant` selection.
+Older hosts can omit both. Explicit selections store `code_assistant_tool`
+with the original input so history can replay results without resending tasks.
+Require a trusted host adapter or `tools.codex_acp_path`, full-access code
+mode and one-time approval. Codex uses its own credentials and quota.
+Only the parent applies requested edits under existing file policies.
+To disable, remove the host adapter setting and explicit path, then restart.
+See `tests/test_codex_tool.py` and `tests/test_cli_config.py`.
 
 ## 2026-12-29 — Native execution reports
 

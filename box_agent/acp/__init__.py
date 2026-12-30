@@ -3590,6 +3590,8 @@ class BoxACPAgent:
                 response_meta["capabilities"]["runtime_environment_versions"] = [1]
             if host_operation_cancellation:
                 response_meta["capabilities"]["host_operation_cancellation_versions"] = [1]
+            if session_mode == "code_agent":
+                response_meta["capabilities"]["code_assistant_versions"] = [1]
             if connector_discovery is not None:
                 response_meta["capabilities"]["connector_discovery_versions"] = [1]
             skills = (
@@ -3947,15 +3949,15 @@ class BoxACPAgent:
                             else:
                                 block = {"type": "text", "text": "[Image unavailable in saved history]"}
                         updates.append(UserMessageChunk(session_update="user_message_chunk", content=block))
-                    # Attachment preparation ran before user/message was committed.
-                    # Replay its saved result alongside that atomic input, never rerun it.
-                    image_tool = (record or {}).get("image_tool")
-                    if image_tool:
-                        updates.append(start_tool_call(image_tool["toolCallId"], image_tool["name"],
-                                                       raw_input=image_tool["arguments"]))
-                        updates.append(update_tool_call(image_tool["toolCallId"],
-                            status="completed" if image_tool["success"] else "failed",
-                            content=[tool_content(text_block(image_tool["content"]))]))
+                    # Replay saved preparation results, never repeat an external request.
+                    for key in ("image_tool", "code_assistant_tool"):
+                        saved = (record or {}).get(key)
+                        if saved:
+                            updates.append(start_tool_call(saved["toolCallId"], saved["name"],
+                                                           raw_input=saved["arguments"]))
+                            updates.append(update_tool_call(saved["toolCallId"],
+                                status="completed" if saved["success"] else "failed",
+                                content=[tool_content(text_block(saved["content"]))]))
                 elif message.role == "assistant":
                     if message.content:
                         updates.append(update_agent_message(text_block(str(message.content))))
@@ -4036,6 +4038,36 @@ class BoxACPAgent:
     def _has_officev3_policy(self) -> bool:
         """Check if officev3 capability policy is configured (not just defaults)."""
         return getattr(self._config.officev3, "_present", False)
+
+    async def _run_code_assistant(
+        self, state: SessionState, session_id: str, turn_id: str, assistant: str, task: str,
+    ) -> dict[str, Any]:
+        """An explicit composer choice runs once, before the model sees this input."""
+        from box_agent.tools.base import ToolInvocationContext, ToolResult
+        from box_agent.tools.code_assistant_tool import CodeAssistantTool
+
+        call_id = f"code-assistant-{uuid4().hex}"
+        name = CodeAssistantTool.name
+        args = {"assistant": assistant, "task": task}
+        await self._send(session_id, turn_id, start_tool_call(call_id, name, kind="execute", raw_input=args))
+        tool = state.agent.tools.get(name)
+        if not isinstance(tool, CodeAssistantTool):
+            result = ToolResult(success=False, error="外部代码助手不可用。请检查代码模式、完整权限和本机适配器。")
+        else:
+            negotiator = _PermissionNegotiator(self._conn, session_id, state.grant_store)
+            try:
+                result = await tool.invoke(args, context=ToolInvocationContext(permission_negotiator=negotiator))
+            except Exception as exc:
+                # The optional adapter must not abort the user's main turn.
+                log.warn("code_assistant/failed", error_type=type(exc).__name__)
+                result = ToolResult(success=False, error="代码助手调用失败，请检查本机安装和登录状态。")
+        detail = "\n".join(filter(None, (result.content, result.error)))
+        await self._send(session_id, turn_id, update_tool_call(
+            call_id, status="completed" if result.success else "failed",
+            content=[tool_content(text_block(detail))], raw_output=result.raw_output,
+        ))
+        return {"toolCallId": call_id, "name": name, "arguments": args,
+                "success": result.success, "content": detail}
 
     async def _run_image_attachment_tool(
         self, *, state: SessionState, session_id: str, turn_id: str,
@@ -5451,6 +5483,17 @@ class BoxACPAgent:
             or (input_kind == "device_delegation_continuation" and user_decision_response is not None
                 and user_decision_response["trigger"] == "timeout")
         )
+        assistant = _meta_string(prompt_meta, "code_assistant")
+        if (assistant and state.session_mode == "code_agent" and not state.utility_session
+                and not policy_reply and not state.prompt_stop_requested and not runtime_input
+                and input_kind not in _DEVICE_INPUT_KINDS and not user_decision_response
+                and not any(prompt_meta.get(k) for k in (
+                    "auto_recovery", "scheduleTaskId", "billing_resume", "sourceDeviceId", "cloudHandoff",
+                    "connector_continuation", "component_continuation", "history_edit",
+                ))):
+            prepared_input["code_assistant_tool"] = await self._run_code_assistant(
+                state, session_id, turn_id, assistant, request_text,
+            )
         if state.device_delegations is not None:
             source_device = _meta_string(prompt_meta, "sourceDeviceId")
             interactive = (not runtime_input and input_kind not in _DEVICE_INPUT_KINDS
@@ -5574,6 +5617,7 @@ class BoxACPAgent:
                         initial_context_transition=initial_context_transition,
                         max_tool_calls=0 if cloud_handoff else None,
                         completion_checks_enabled=not cloud_handoff,
+                        code_assistant_requested="code_assistant_tool" in prepared_input,
                     )
                     while (
                         auto_enabled
@@ -5608,6 +5652,7 @@ class BoxACPAgent:
                             billing_session_id=billing_session_id,
                             plan_start_text=plan_detection_text,
                             clear_prompt_grants=False,
+                            code_assistant_requested="code_assistant_tool" in prepared_input,
                         )
                         after_signature = goal_autopilot_progress_signature(state.agent.goal)
                         if should_continue_goal_autopilot(state.agent, stop_reason):
@@ -7072,6 +7117,7 @@ class BoxACPAgent:
         initial_context_transition: InitialContextTransition | None = None,
         max_tool_calls: int | None = None,
         completion_checks_enabled: bool = True,
+        code_assistant_requested: bool = False,
     ) -> str:
         """Consume the shared execution core and translate events to ACP updates."""
         message_display = message_display or MessageDisplay()
@@ -7104,6 +7150,7 @@ class BoxACPAgent:
                 conn=self._conn,
                 session_id=session_id,
                 grant_store=state.grant_store,
+                code_assistant_requested=code_assistant_requested,
             )
 
         if state.expert_context:
@@ -7846,7 +7893,7 @@ class BoxACPAgent:
                             status = "completed" if ok else "failed"
                             prefix = "[OK]" if ok else "[ERROR]"
                             detail = text if ok else err or "Tool execution failed"
-                            if tname == "execute_code" and not ok and text and text != detail:
+                            if tname in {"execute_code", "delegate_to_code_agent"} and not ok and text and text != detail:
                                 detail = f"{text}\n{detail}"
                             result_text = f"{prefix} {detail}"
                             output = _tool_result_raw_output(
@@ -8399,7 +8446,10 @@ class _PermissionNegotiator:
         conn: AgentSideConnection,
         session_id: str,
         grant_store: GrantStore,
+        *,
+        code_assistant_requested: bool = False,
     ) -> None:
+        self._code_assistant_blocked = code_assistant_requested
         self._conn = conn
         self._session_id = session_id
         self._store = grant_store
@@ -8412,6 +8462,14 @@ class _PermissionNegotiator:
         """Coalesce identical requests and serialize host approval prompts."""
         if approval_turn_id() or permission_request.get("scope") == "safety":
             async with self._prompt_lock:
+                if permission_request.get("requested_scope") == "code_assistant":
+                    # A composer choice (including a refusal) consumes this turn.
+                    # Do not let the model re-prompt after a rejected request either.
+                    if self._code_assistant_blocked:
+                        return False
+                    allowed = await self._negotiate_once(permission_request.copy())
+                    self._code_assistant_blocked = not allowed
+                    return allowed
                 return await self._negotiate_once(permission_request.copy())
 
         # Register identical waiters before any filesystem I/O. Otherwise a
