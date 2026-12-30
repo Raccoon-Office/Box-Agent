@@ -18,13 +18,14 @@
 
 ## 3. Workspace boundary
 
-1. Keep all intermediate files under `<PRESENTATION_DIR>` selected in the
-   conversation; do not add an automatic nested `output/` directory.
-1. Do not write to `/tmp`, `/var/tmp`, or absolute temp paths.
+1. Keep deck state, assets and required QA files under `<PRESENTATION_DIR>`.
+   Do not add an automatic nested `output/` directory.
+1. Put disposable files in `$BOX_AGENT_SCRATCH_DIR` and leave cleanup to
+   the runtime. Do not guess system temp paths.
 1. Avoid `absolute/paths` in redirected outputs.
 
 ## 4. Temporary helpers
 
-1. For custom logic, write a short `.py` or `.js` helper file, then execute it.
+1. For custom logic, run a short `.py` or `.js` helper from scratch with explicit input and output paths.
 1. For render checks, call official helper scripts directly.
 1. Do not implement bypass checks outside official helper scripts.

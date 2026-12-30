@@ -124,7 +124,9 @@ def test_system_prompt_lets_the_model_choose_a_task_directory():
     assert "新建交付物前，先用 `search_files` 查看 cwd" in prompt
     assert "默认用 cwd" in prompt
     assert "只有较多无关文件时才建语义化任务目录" in prompt
-    assert "交付物、运行依赖和需保留的 QA 报告" in prompt
+    assert "交付物、运行依赖和需保留的中间成果及 QA 证据" in prompt
+    assert "临时目录不可用时优先在内存中处理" in prompt
+    assert "文件工具使用展开后的绝对路径" in prompt
     assert "cwd 空、文件少或均属本任务时直接使用 cwd" in prompt
     assert "PPT 与深度研究共用该目录" in prompt
 

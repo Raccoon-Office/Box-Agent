@@ -24,7 +24,7 @@ Wait for the report before scheduling other checks. Use `acceptance.chart_series
 
 ## Checks outside the tool's scope
 
-Only when the tool is unavailable or a distinct requirement needs it, use `"$BOX_AGENT_PYTHON" "<Skill Root Directory>/scripts/validate_xlsx.py" <excel_file>` with optional `--preserve original.xlsx` and `--expect checks.json`. Derive expected values from the input. Example for a specific edit on a temporary copy
+Only when the tool is unavailable or a distinct requirement needs it, use `"$BOX_AGENT_PYTHON" "<Skill Root Directory>/scripts/validate_xlsx.py" <excel_file>` with optional `--preserve original.xlsx` and `--expect "$BOX_AGENT_SCRATCH_DIR/checks.json"`. When needed, write the check file there first. Use a fresh filename for concurrent checks. Derive expected values from the input. Example for a specific edit on a temporary copy
 
 ```json
 {"change":{"set_inputs":[["Sales","B2",2],["Sales","C2",5]],"cells":["Sales","D2"],"expected":[[10]]}}

@@ -208,6 +208,10 @@ def test_multi_sheet_preview_after_verification_uses_isolated_outputs():
     assert "普通 Excel 交付不需要截图" in guide
     assert "等 `verify_excel` 返回" in guide
     assert "独立的临时输出目录" in guide
+    assert '--output-dir "$BOX_AGENT_SCRATCH_DIR/' in guide
+    verification = (SKILL_DIR / "references/verification.md").read_text(encoding="utf-8")
+    assert '--expect "$BOX_AGENT_SCRATCH_DIR/checks.json"' in verification
+    assert "--expect checks.json" not in verification
     assert "run_in_background=true" in guide
 
 
@@ -264,6 +268,11 @@ def test_large_excel_reference_helpers_execute_cleanly_including_csv_fallback(tm
 
     # Test CSV fallback when pyarrow is unavailable
     monkeypatch.setattr(ns["importlib"].util, "find_spec", lambda name: None if name == "pyarrow" else __import__("importlib.util").util.find_spec(name))
+    scratch = tmp_path / "session scratch"
+    scratch.mkdir()
+    monkeypatch.setenv("BOX_AGENT_SCRATCH_DIR", str(scratch))
+    default_cache = ns["stream_excel_to_cache"](str(xlsx_path), chunk_size=5)
+    assert default_cache.is_file() and default_cache.parent == scratch
     cache_dir = tmp_path / "cache"
     cache_path = ns["stream_excel_to_cache"](str(xlsx_path), cache_dir=cache_dir, chunk_size=5)
     assert cache_path.suffix == ".csv"

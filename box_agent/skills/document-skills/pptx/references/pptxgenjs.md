@@ -176,7 +176,7 @@ Do not use PowerPoint shapes to draw people, faces, portraits, athletes, celebri
 - Do not reuse mutable option objects across many shapes. Return a fresh object from a helper.
 - Never use negative `w`/`h` for line-like shapes. Encode direction with coordinates, then normalize to non-negative geometry before calling `addShape`.
 - Do not call `addShape` with unsupported names such as an assumed `shield`; PptxGenJS will throw before writing the deck.
-- In Office Raccoon, avoid shell checks that rely on `rm -rf`, `/dev/null`, absolute redirects, `/tmp`, or heredocs. Keep logs, previews, generated images, and QA outputs in the current workspace or requested output folder.
+- In Office Raccoon, avoid shell checks that rely on `rm -rf`, `/dev/null`, absolute redirects, `/tmp`, or heredocs. Keep required QA reports, linked images and requested previews with the deck. Put disposable scripts, logs and inspection copies in `$BOX_AGENT_SCRATCH_DIR` for runtime cleanup.
 - Avoid excessive shadows, transparency, and rounded cards unless they are part of the actual design language.
 - Render every deck when a render runtime is available. Valid OOXML can still be visually broken.
 - Do not stop QA after `unzip -t`, file size, slide count, or one extracted title. Run package validation, full text extraction, placeholder scan, and render/preview generation when possible, then a slide-by-slide visual pass.

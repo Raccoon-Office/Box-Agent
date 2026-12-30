@@ -30,6 +30,23 @@ def test_default_system_prompt_keeps_skill_metadata_slot_at_tail() -> None:
     assert prompt.index("## Attention") < prompt.index("{SKILLS_METADATA}")
 
 
+def test_builtin_skills_direct_disposable_files_to_session_scratch() -> None:
+    root = Path(__file__).resolve().parents[1] / "box_agent" / "skills"
+    manifest = json.loads((root / "_manifest.json").read_text(encoding="utf-8"))
+    for skill in manifest["skills"]:
+        if skill["name"] == "visual-design":
+            # The shared style reference delegates all file work to the calling Skill.
+            continue
+        guide = (root / skill["path"]).read_text(encoding="utf-8")
+        assert "$BOX_AGENT_SCRATCH_DIR" in guide, skill["name"]
+
+    refs = root / "document-skills" / "pptx" / "references"
+    for filename in ("qa.md", "runtime-office-raccoon.md", "shell-safety.md"):
+        guide = (refs / filename).read_text(encoding="utf-8")
+        assert "$BOX_AGENT_SCRATCH_DIR" in guide, filename
+        assert "<PRESENTATION_DIR>" in guide, filename
+
+
 def test_move_skill_slot_to_end_preserves_prefix_and_single_slot() -> None:
     prompt = f"prefix\n\n{SKILL_SLOT_SENTINEL}\n\nsuffix\n"
 

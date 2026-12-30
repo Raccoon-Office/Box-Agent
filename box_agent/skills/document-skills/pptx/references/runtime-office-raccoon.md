@@ -43,10 +43,11 @@ ${BOX_AGENT_NPM:-npm} install --prefix "$OFFICE_RACCOON_NODE_PREFIX" playwright
 
 ## 5. Workspace boundary
 
-1. Keep temporary logs, previews, generated images, and QA outputs inside the
-   `<PRESENTATION_DIR>` selected in the conversation. Do not add an automatic
-   `output/` prefix.
-2. Do not create or delete outside workspace unless explicitly requested.
+1. Keep the deck, assets, requested previews and required QA outputs inside
+   `<PRESENTATION_DIR>` without an automatic `output/` prefix.
+2. Use `$BOX_AGENT_SCRATCH_DIR` for disposable logs, scripts and inspection
+   copies. Leave cleanup to the runtime. Do not write elsewhere unless
+   explicitly requested and permitted.
 3. Never `npm install` in deliverable workspace folders.
 
 ## 6. API exposure

@@ -8,6 +8,8 @@ keywords: [dashboard, 数据看板, 经营看板, 看板, 仪表盘, 交互式�
 
 用于以数据分析、比较、筛选或图表为核心的网页。普通网页、菜单和活动邀请使用 html-templates。不要因为交付 HTML 或内容里有数字就套用看板。
 
+一次性脚本、数据副本和自检截图放在 `$BOX_AGENT_SCRATCH_DIR`，由运行时清理。交付 HTML、运行依赖和跨 Agent 共享的构建输入保留在任务目录，不为收尾删除。
+
 ## 规模、交付顺序与内容验收
 
 - 默认由一个 Agent 生成紧凑报告，用单页分组与锚点导航承载相关内容；只有内容确需独立浏览时才拆页。用户明确要求的页数与结构优先，不要把每项验收要求都扩成一个页面，也不要为了并行而增加页面。
@@ -49,12 +51,12 @@ keywords: [dashboard, 数据看板, 经营看板, 看板, 仪表盘, 交互式�
 
 **使用 ECharts 或分片合并时**，在草稿或模板 head 中保留唯一的 `<!-- DASHBOARD_RUNTIME:ECHARTS -->`，不要手写库源码。模板自带此标记。
 
-**单页使用 ECharts 时**，将草稿写入 `drafts/dashboard.html`，再执行以下命令生成最终文件。多页 fragment 模式使用下文合并命令，已包含相同的打包步骤，无需二次处理。
+**单页使用 ECharts 时**，将一次性草稿写入 `$BOX_AGENT_SCRATCH_DIR/dashboard.html`，再执行以下命令生成最终文件。多页 fragment 模式使用下文合并命令，已包含相同的打包步骤，无需二次处理。
 
 ```bash
 DATA_DASHBOARD_SKILL_DIR="${BOX_AGENT_DATA_DASHBOARD_SKILL_DIR:-${DATA_DASHBOARD_SKILL_DIR:-{skill_dir}}}"
 "${BOX_AGENT_NODE:-node}" "$DATA_DASHBOARD_SKILL_DIR/scripts/merge_dashboard_fragments.js" \
-  --standalone drafts/dashboard.html --out dashboard.html
+  --standalone "$BOX_AGENT_SCRATCH_DIR/dashboard.html" --out dashboard.html
 ```
 
 对于上述打包流程，只验收和发布打包成功的 `dashboard.html`。修改时编辑草稿或 fragment 后重新打包。打包失败时保留草稿并反馈错误，不要交付缺少图表库的文件。

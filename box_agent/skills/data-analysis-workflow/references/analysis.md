@@ -28,7 +28,7 @@ print(f"Sheets: {sheet_rows}, total_rows={total_rows}")
 | `total_rows` | Strategy | Action |
 |---|---|---|
 | `< 10,000` | Direct read | `pd.read_excel(file_path, sheet_name=target_sheet)` |
-| `10,000 – 99,999` | Cache once | Convert once to Parquet (or CSV fallback if `pyarrow` is unavailable) in `tempfile.gettempdir()` / `$BOX_AGENT_SCRATCH_DIR`, then query from cache |
+| `10,000 – 99,999` | Cache once | Convert once to Parquet (or CSV fallback if `pyarrow` is unavailable) in `$BOX_AGENT_SCRATCH_DIR`, then query from cache |
 | `>= 100,000` | **Streaming required** | Read `references/large-excel.md` relative to the Skill root first and stream with `iter_rows` in chunks; **never** call full `pd.read_excel()` |
 
 ### Step 3 — Sample, clean, analyze, and export

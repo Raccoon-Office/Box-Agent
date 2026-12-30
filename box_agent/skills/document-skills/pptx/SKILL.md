@@ -111,6 +111,8 @@ directory for a research-backed deck. Use the literal path quoting rules below
 for every directory prefix. Keep private build, `qa/`, `assets/`, and
 final output paths inside it; do not add an automatic `output/` layer.
 
+Keep deck inputs needed for edits, referenced assets, required QA reports and requested previews in the presentation directory. Put one-off helper scripts, conversion copies and extra inspection screenshots in `$BOX_AGENT_SCRATCH_DIR`. The runtime manages scratch cleanup. Do not delete workspace files for housekeeping.
+
 ## New controlled deck
 
 ### 1. Content and outline

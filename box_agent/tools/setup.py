@@ -194,7 +194,7 @@ def build_sandbox_info_prompt(tools: Collection[str] | None = None) -> str:
 - 使用 execute_code 执行确定性计算、批量数据处理、可视化、文件生成与内容验证。
 - 默认复用当前会话的 Python 环境，无需指定解释器或会话 ID。
 - 大量数据在 Python 内完成处理，只向上下文返回必要的计算结果、关键证据、校验结论和有限样例。
-- 需保留的结果和交付物保存到工作目录，生成后按需验证。
+- 交付物和需保留的中间结果保存到工作目录，生成后按需验证。一次性文件用 Python 的 `os.environ['BOX_AGENT_SCRATCH_DIR']` 定位临时目录。
 - 执行失败或中断时，先检查已有结果和可能产生的副作用，避免重复执行。
 """
     if tools is None or "bash" in tools:
@@ -219,7 +219,7 @@ def build_file_delivery_prompt(tools: Collection[str] | None = None) -> str:
     )
     prompt = (
         "- **目录**：所有工具" + ("（含 `generate_image`）" if image else "") + "的相对路径均从当前会话工作目录开始。"
-        "交付物位置由用户要求和任务决定；不要默认创建或使用 `output/`，也不写到 `~/.box-agent/` 等内部目录。"
+        "交付物位置由用户要求和任务决定；不要默认创建或使用 `output/`，交付物不得放在会话临时目录或 `~/.box-agent/` 等内部目录。"
         "独立产物用简短语义化名称，不覆盖或重命名无关文件。\n"
         "- **附件定位**：优先原样使用 host 提供的完整路径；只有文件名或路径报 `FileNotFoundError` 时，"
         "不要猜测 `../` 层级，调用 `search_files`（`path` 为 Current workspace，`pattern` 为原文件名，"
@@ -229,7 +229,7 @@ def build_file_delivery_prompt(tools: Collection[str] | None = None) -> str:
         "Markdown、TXT、CSV 等简单文件也适用。用户要求仅保存或不发布时跳过发布。"
         + ("构建器已登记的成品和 `generate_image(publish_artifact=True)` 已发布，无需重复登记；"
            if image else "构建器已登记的成品已发布，无需重复登记；")
-        + "仅作辅助的大纲、补丁、素材、QA、源文件等配套文件不登记，保留并说明位置。"
+        + "后续编辑或复核需要的大纲、补丁、素材、QA、源文件等配套文件不登记，保留并说明位置。一次性文件不发布。"
         "写入成功或给出路径不代表已发布。发布成功后说明文件名和工作目录内相对位置即可。用户需要单一下载包时才打包 ZIP。"
         + (preview_guidance if background_shell else "")
     )

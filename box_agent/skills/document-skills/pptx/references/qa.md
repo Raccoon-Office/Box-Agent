@@ -5,10 +5,9 @@ or creating/editing a `.pptx` export.
 
 ## Required Checks
 
-Keep every temporary report, helper script, extracted text file, and rendered
-image inside `<PRESENTATION_DIR>` selected in the conversation. Do
-not add another `output/` prefix, and do not write to `/tmp`, `/var/tmp`, or an
-unrelated absolute temp path.
+Keep required reports, linked images and requested previews under
+`<PRESENTATION_DIR>` without another `output/` prefix. Use
+`$BOX_AGENT_SCRATCH_DIR` for disposable text extracts and inspection images.
 
 For the default controlled HTML route, outline and design-plan validation precede
 scaffold. Core deck structure/design and HTML rendering are hard prerequisites.
@@ -120,7 +119,7 @@ missing, emit `Rendering: BLOCKED`.
 
 The permission engine may block common shell habits. Avoid them.
 
-- Do not write QA logs to `/tmp`, `/dev/null`, `/var/tmp`, or absolute output paths.
+- Keep required QA logs under `qa/`. Use scratch for disposable logs.
 - Do not use shell redirects for QA output. The permission engine can block
   redirects before it proves whether the path is safe, especially for absolute
   paths. Instead, run helpers that write files directly or pass explicit output
@@ -133,10 +132,8 @@ The permission engine may block common shell habits. Avoid them.
   provided Python helper scripts.
 - Do not manually probe Quick Look with `qlmanage -h >/dev/null`; run
   `scripts/render_pptx.py` and let it decide whether Quick Look is available.
-- Prefer the provided helper scripts. If custom logic is needed, create a short
-  `.py` or `.js` helper file inside the workspace, run it, and let that helper
-  write outputs to paths such as `qa/package_check.txt`,
-  `qa/text_extract.txt`, or `rendered/`.
+- Prefer the provided helper scripts. If custom logic is needed, save the
+  `.py` or `.js` helper in `$BOX_AGENT_SCRATCH_DIR` and pass explicit paths.
 
 For package tests, prefer Python `zipfile` or Node zip readers over extracting
 the deck to a temporary directory.
@@ -145,11 +142,11 @@ the deck to a temporary directory.
 
 Before final handoff, inspect the output folder.
 
-- Remove `.DS_Store`, editor caches, temporary scratch scripts, failed downloads,
-  and unreferenced intermediate files.
-- Remove or replace empty QA artifacts such as 0-byte `.json`, `.txt`, or `.md`
-  files.
-- Keep the final deck, source file(s), and rendered previews.
+- Keep disposable scripts and inspection copies in `$BOX_AGENT_SCRATCH_DIR`.
+  Leave cleanup to the runtime. Exclude caches, failed downloads and unused
+  files from delivery without deleting them from the workspace.
+- Regenerate required QA reports if empty. Omit empty optional files from delivery.
+- Keep the final deck, source files and previews needed for delivery or review.
 - Do not create a ZIP archive unless the user asked for one. Normal delivery
   should list the `.pptx`, source file(s), and speaker notes paths.
 

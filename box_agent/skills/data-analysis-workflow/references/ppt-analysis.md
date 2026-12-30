@@ -12,6 +12,7 @@ retry another executable path, alias, wrapper or subprocess to bypass the denial
 ```python
 import shutil
 import subprocess
+import os
 import tempfile
 from pathlib import Path
 from pptx import Presentation
@@ -24,7 +25,7 @@ def load_pptx(path: str) -> tuple[Presentation, str]:
         soffice = shutil.which("soffice") or shutil.which("libreoffice")
         if not soffice:
             raise RuntimeError("Legacy .ppt requires LibreOffice (soffice), which is not installed.")
-        out_dir = Path(tempfile.mkdtemp(prefix="ppt_conv_"))
+        out_dir = Path(tempfile.mkdtemp(dir=os.environ["BOX_AGENT_SCRATCH_DIR"], prefix="ppt_conv_"))
         subprocess.run(
             [soffice, "--headless", "--convert-to", "pptx", "--outdir", str(out_dir), str(p)],
             check=True,
@@ -179,6 +180,7 @@ def extract_chart_data(pptx_path: str) -> list[dict]:
 ```python
 import shutil
 import subprocess
+import os
 import tempfile
 from pathlib import Path
 from pptx.enum.shapes import MSO_SHAPE_TYPE
@@ -186,7 +188,7 @@ from pptx.enum.shapes import MSO_SHAPE_TYPE
 
 def extract_slide_images_for_inspection(pptx_path: str, slide_numbers: list[int] | None = None) -> list[str]:
     """Render target slides via LibreOffice+fitz when available, else extract picture shapes."""
-    out_dir = Path(tempfile.mkdtemp(prefix="ppt_imgs_"))
+    out_dir = Path(tempfile.mkdtemp(dir=os.environ["BOX_AGENT_SCRATCH_DIR"], prefix="ppt_imgs_"))
     soffice = shutil.which("soffice") or shutil.which("libreoffice")
     if soffice:
         import pymupdf

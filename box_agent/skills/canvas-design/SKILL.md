@@ -7,6 +7,8 @@ license: Complete terms in LICENSE.txt
 
 These are instructions for creating design philosophies and expressing them visually. Use PNG or PDF for the artwork and Markdown for the design philosophy by default. Produce every format the user requests, including a single-file HTML page when requested.
 
+Store disposable render scripts, measurement files and inspection screenshots in `$BOX_AGENT_SCRATCH_DIR`. Leave cleanup to the runtime. Keep the requested artwork, source files and linked assets in the workspace.
+
 Complete these stages in order:
 
 1. List the requested files and write the design philosophy. For data-driven work, check the data and use one set of results for all files.

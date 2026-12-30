@@ -2,12 +2,12 @@
 
 只在用户要求看效果，或明确的排版要求需要看图时使用。工作簿的公式、格式和图表取数由 `verify_excel` 核对。普通 Excel 交付不需要截图。
 
-用技能自带的脚本预览指定的可见工作表。把示例中的路径和表名替换成实际值。图片写到临时目录，随后用 `inspect_images` 查看返回的 `images` 中需要的图片。
+用技能自带的脚本预览指定的可见工作表。把示例中的路径和表名替换成实际值。仅供自检的图片写到 `$BOX_AGENT_SCRATCH_DIR`，用户要求交付的预览保存在工作目录，随后用 `inspect_images` 查看返回的 `images` 中需要的图片。
 
 确实需要看多张表时，等 `verify_excel` 返回且工作簿不再改写，再按表分别调用 `bash`，每张表用独立的临时输出目录。前一张设置 `run_in_background=true`，同时启动下一张，避免用 `&&` 串起来。收到各自结果后再看图。只看一张表时直接在前台执行。
 
 ```bash
-"$BOX_AGENT_PYTHON" "<Skill Root Directory>/scripts/preview_excel.py" "output/report.xlsx" --sheet "汇总" --output-dir "$BOX_AGENT_SCRATCH_DIR"
+"$BOX_AGENT_PYTHON" "<Skill Root Directory>/scripts/preview_excel.py" "output/report.xlsx" --sheet "汇总" --output-dir "$BOX_AGENT_SCRATCH_DIR/preview-summary"
 ```
 
 - 脚本在临时副本上使用 LibreOffice 整表导出，覆盖数据和浮动对象。它忽略打印范围，不模拟 Excel 窗口或实际打印分页。原件、公式和打印设置保持不变。检测到宏、外部数据依赖等内容时跳过渲染，保留原件并说明未能预览。

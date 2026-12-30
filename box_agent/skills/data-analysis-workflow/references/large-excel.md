@@ -54,6 +54,7 @@ Uses `pyarrow.parquet.ParquetWriter` when available (strings avoid cross-chunk s
 import csv
 import gc
 import importlib.util
+import os
 import tempfile
 from pathlib import Path
 import openpyxl
@@ -65,7 +66,7 @@ def _has_pyarrow() -> bool:
 
 
 def _new_cache_path(cache_dir: str | Path | None, ext: str) -> Path:
-    base = Path(cache_dir) if cache_dir else Path(tempfile.gettempdir())
+    base = Path(cache_dir) if cache_dir else Path(os.environ["BOX_AGENT_SCRATCH_DIR"])
     base.mkdir(parents=True, exist_ok=True)
     with tempfile.NamedTemporaryFile(dir=base, prefix="sheet-", suffix=ext, delete=False) as f:
         return Path(f.name)

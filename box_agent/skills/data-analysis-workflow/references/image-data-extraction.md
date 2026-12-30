@@ -5,10 +5,11 @@ Use Box-Agent's native **`inspect_images(image_paths=[...], question=...)`** too
 ## Rules
 - **Never** bypass `inspect_images` with external API scripts or hardcode API keys/URLs.
 - **Never** guess chart values from PIL pixel heights/colors.
-- **Never** write caches or temp files inside builtin skill directories; use `tempfile.gettempdir()` or `$BOX_AGENT_SCRATCH_DIR` for temporary conversions.
+- **Never** write caches or temp files inside builtin skill directories; use `$BOX_AGENT_SCRATCH_DIR` for temporary conversions.
 - `inspect_images` accepts local **PNG, JPEG, and WebP** files. Convert `.bmp`, `.gif`, or `.tiff` into temporary PNGs first:
 
 ```python
+import os
 import tempfile
 from pathlib import Path
 from PIL import Image
@@ -19,7 +20,7 @@ def ensure_inspectable_image(image_path: str) -> str:
     p = Path(image_path)
     if p.suffix.lower() in {".png", ".jpg", ".jpeg", ".webp"}:
         return str(p)
-    out_dir = Path(tempfile.mkdtemp(prefix="img_conv_"))
+    out_dir = Path(tempfile.mkdtemp(dir=os.environ["BOX_AGENT_SCRATCH_DIR"], prefix="img_conv_"))
     out_path = out_dir / f"{p.stem}.png"
     with Image.open(p) as im:
         im.convert("RGB").save(out_path, format="PNG")

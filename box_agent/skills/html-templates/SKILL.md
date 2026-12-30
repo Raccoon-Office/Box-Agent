@@ -15,6 +15,8 @@ before composing slides unless that workflow is already active. Choose a visual 
 - 以比较指标、筛选、图表或数据分析为主的看板和报告，使用 `get_skill(skill_name="data-dashboard")` 负责数据、交互与验收。若已在该流程中，沿用现有方案，只补所需网页建议，跳过模板匹配。
 - 普通网页直接按下文制作。自主设计先复用 `visual-design`，尚未读取时用 `get_skill(skill_name="visual-design")`。已有品牌、样式或原稿优先。建议不可用时继续按需求制作。
 
+一次性样式试验和自检截图放在 `$BOX_AGENT_SCRATCH_DIR`，由运行时回收。交付的 HTML 和引用的资源一起保存在任务目录。
+
 ## 从内容排版
 
 1. 首屏给出读者最关心的内容。列表用共同的列、基线和间距，文章用连续正文。只给有独立操作或需要明确边界的对象加容器。标题已说清判断时不再做结论卡。

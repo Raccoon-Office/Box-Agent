@@ -7,6 +7,7 @@ Full-document extraction for Word files, including body-order paragraphs + table
 ```python
 import shutil
 import subprocess
+import os
 import tempfile
 from pathlib import Path
 from docx import Document
@@ -19,7 +20,7 @@ def load_doc(path: str) -> Document:
         soffice = shutil.which("soffice") or shutil.which("libreoffice")
         if not soffice:
             raise RuntimeError("Legacy .doc requires LibreOffice (soffice), which is not installed.")
-        out_dir = Path(tempfile.mkdtemp(prefix="doc_conv_"))
+        out_dir = Path(tempfile.mkdtemp(dir=os.environ["BOX_AGENT_SCRATCH_DIR"], prefix="doc_conv_"))
         subprocess.run(
             [soffice, "--headless", "--convert-to", "docx", "--outdir", str(out_dir), str(p)],
             check=True,
@@ -127,6 +128,7 @@ def check_font_sizes(doc_path: str) -> list[dict]:
 Extract images from `word/media/` into a temp folder (converting `.gif`/`.bmp` to `.png` via Pillow) and inspect them with native **`inspect_images(image_paths=[...], question=...)`**:
 
 ```python
+import os
 import tempfile
 import zipfile
 from pathlib import Path
@@ -134,7 +136,7 @@ from PIL import Image
 
 
 def extract_docx_images_for_inspection(doc_path: str) -> list[str]:
-    out_dir = Path(tempfile.mkdtemp(prefix="docx_imgs_"))
+    out_dir = Path(tempfile.mkdtemp(dir=os.environ["BOX_AGENT_SCRATCH_DIR"], prefix="docx_imgs_"))
     saved = []
     with zipfile.ZipFile(doc_path, "r") as zf:
         for name in sorted(zf.namelist()):

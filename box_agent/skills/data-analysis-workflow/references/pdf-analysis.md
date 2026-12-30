@@ -77,9 +77,10 @@ def extract_tables_pdf(pdf_path: str) -> list[dict]:
 
 ## Method 3: Scanned / Hybrid Pages & Embedded Charts (via `inspect_images`)
 
-1. Render pages with `needs_visual=True` (or extract embedded images) into a temporary directory under `tempfile.gettempdir()`:
+1. Render pages with `needs_visual=True` (or extract embedded images) into a temporary directory under `$BOX_AGENT_SCRATCH_DIR`:
 
 ```python
+import os
 import tempfile
 from pathlib import Path
 import pymupdf
@@ -87,7 +88,7 @@ import pymupdf
 
 def render_pdf_pages_for_inspection(pdf_path: str, page_numbers: list[int] | None = None, dpi: int = 150) -> list[str]:
     """Render selected 1-based PDF pages to temporary PNGs for inspect_images."""
-    out_dir = Path(tempfile.mkdtemp(prefix="pdf_pages_"))
+    out_dir = Path(tempfile.mkdtemp(dir=os.environ["BOX_AGENT_SCRATCH_DIR"], prefix="pdf_pages_"))
     doc = pymupdf.open(pdf_path)
     image_paths = []
     try:
@@ -105,7 +106,7 @@ def render_pdf_pages_for_inspection(pdf_path: str, page_numbers: list[int] | Non
 
 def extract_pdf_embedded_images(pdf_path: str, min_width: int = 100, min_height: int = 100) -> list[str]:
     """Extract embedded images/charts from PDF to temporary PNGs for inspect_images."""
-    out_dir = Path(tempfile.mkdtemp(prefix="pdf_imgs_"))
+    out_dir = Path(tempfile.mkdtemp(dir=os.environ["BOX_AGENT_SCRATCH_DIR"], prefix="pdf_imgs_"))
     doc = pymupdf.open(pdf_path)
     saved = []
     try:

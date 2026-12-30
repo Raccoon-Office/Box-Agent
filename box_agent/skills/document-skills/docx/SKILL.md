@@ -85,7 +85,7 @@ Use the bundled creator below. It uses the managed Python environment's `python-
    {"title": "Document title", "paragraphs": ["First paragraph.", "Second paragraph."]}
    ```
 
-   A complete small file needs only `path` and `content`; the default `final=true` commits it in one call. If writing disposable inputs outside scratch, declare `temporary=true` when creating them.
+   A complete small file needs only `path` and `content`; the default `final=true` commits it in one call. Use a fresh scratch path for each new disposable input. Do not delete workspace files for housekeeping.
 3. Run `scripts/create_simple_docx.py` with a new output path in the user's workspace. Use the managed Python command from the runtime context in place of `python`, quote the expanded script path, and adapt environment variable syntax to the active shell:
 
    ```bash
