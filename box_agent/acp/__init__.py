@@ -1250,6 +1250,10 @@ class SessionState(AgentSession):
     mcp_runtime_updates_requested: bool = False
 
     @property
+    def is_local_code_session(self) -> bool:
+        return self.session_mode == "code_agent" and not self.utility_session and self.device_expert_id is None
+
+    @property
     def needs_retirement(self) -> bool:
         # A failed model request can leave the same outstanding writers as a user stop.
         control = self.run_handle._control
@@ -3598,7 +3602,7 @@ class BoxACPAgent:
                 response_meta["capabilities"]["runtime_environment_versions"] = [1]
             if host_operation_cancellation:
                 response_meta["capabilities"]["host_operation_cancellation_versions"] = [1]
-            if session_mode == "code_agent" and code_assistant_configured(self._config):
+            if state.is_local_code_session and code_assistant_configured(self._config):
                 from box_agent.tools.code_assistant_tool import CodeAssistantTool
 
                 legacy = state.agent.tools.get(CodeAssistantTool.name)
@@ -4305,6 +4309,9 @@ class BoxACPAgent:
                 return PromptResponse(stop_reason="refusal")
 
         meta = getattr(params, "field_meta", None) or {}
+        if state.device_expert_id and isinstance(assistant, dict):
+            # Device experts forward the entire prompt to a different executor.
+            raise RequestError(-32602, "CODE_ASSISTANT_LOCAL_SESSION_REQUIRED")
         if state.device_expert_id and wake_turn is None and not _meta_string(meta, "sourceDeviceId"):
             raise RequestError(-32602, "DEVICE_NOT_SELECTED")
         continuation = meta.get("session_continuation")
@@ -5194,6 +5201,31 @@ class BoxACPAgent:
                         },
                     )
             state.continuation_applied = True
+        input_kind = prepared_input.get("kind")
+        runtime_input = (
+            device_wake or input_kind in _DEVICE_RUNTIME_INPUT_KINDS
+            or (input_kind == "device_delegation_continuation" and user_decision_response is not None
+                and user_decision_response["trigger"] == "timeout")
+        )
+        assistant = _code_assistant_choice(prompt_meta)
+        assistant_receipt = None
+        if assistant and policy_reply is None:
+            # A matching receipt can be reported even when this request
+            # cannot start work. Never transfer a v2 task to the parent.
+            store = state.agent.session_log
+            if store is not None:
+                assistant_receipt = await run_session_write(store, store.code_assistant_receipt, turn_id)
+            if assistant_receipt is None and (
+                not state.is_local_code_session or runtime_input
+                or input_kind in _DEVICE_INPUT_KINDS or user_decision_response
+                or any(prompt_meta.get(k) for k in (
+                    "auto_recovery", "scheduleTaskId", "billing_resume", "sourceDeviceId", "cloudHandoff",
+                    "connector_continuation", "component_continuation", "history_edit",
+                ))
+            ):
+                if isinstance(assistant, dict):
+                    policy_reply = "本轮未派发给代码助手，小浣熊也未代为执行。请重新选择代码助手后发送。"
+                assistant = ""
         state.turn_counter += 1
         if policy_reply is not None:
             await run_session_write(
@@ -5306,28 +5338,6 @@ class BoxACPAgent:
         state.pending_llm_binding = None
         if state.memory_extractor is not None and hasattr(state.memory_extractor, "set_turn_id"):
             state.memory_extractor.set_turn_id(turn_id)
-        input_kind = prepared_input.get("kind")
-        runtime_input = (
-            device_wake or input_kind in _DEVICE_RUNTIME_INPUT_KINDS
-            or (input_kind == "device_delegation_continuation" and user_decision_response is not None
-                and user_decision_response["trigger"] == "timeout")
-        )
-        assistant = _code_assistant_choice(prompt_meta)
-        # The turn binding already matched both the original input and the
-        # selection. A retry can recover a receipt even when it cannot dispatch.
-        assistant_receipt = None
-        store = state.agent.session_log
-        if assistant and store is not None:
-            assistant_receipt = await run_session_write(store, store.code_assistant_receipt, turn_id)
-        if assistant_receipt is None and (
-            state.session_mode != "code_agent" or state.utility_session or policy_reply or runtime_input
-            or input_kind in _DEVICE_INPUT_KINDS or user_decision_response
-            or any(prompt_meta.get(k) for k in (
-                "auto_recovery", "scheduleTaskId", "billing_resume", "sourceDeviceId", "cloudHandoff",
-                "connector_continuation", "component_continuation", "history_edit",
-            ))
-        ):
-            assistant = ""
         # The selected assistant owns execution. The parent may only report
         # its result, even after an error or an interrupted dispatch.
         summary_only = cloud_handoff or isinstance(assistant, dict)

@@ -87,12 +87,12 @@ box-agent config --get tools.codex_acp_path
 只有为本地代码会话配置了适配器，Agent 才会在握手时声明 `codeAssistantVersions`。三档权限都支持直接执行，返回 `[2]`。若会话同时可用旧版只读委托工具，则返回 `[1, 2]`。未提供适配器的客户端继续使用原有会话。该声明不校验本机 Codex 登录状态。
 
 - 在 `session/new` 指定 `{"sessionMode":"code_agent"}`，查看响应 `_meta.capabilities.codeAssistantVersions`。仅在包含版本 2 时允许用户直接选择执行。用户点击发送后，将 `{"codeAssistant":{"id":"codex","mode":"execute"},"inputContext":{"schemaVersion":1,"userRequest":"修复求和错误，运行测试并返回结果"}}` 写入本次 `session/prompt._meta`。这是可信宿主对用户选择的声明，不能从模型输出、插件、历史、定时任务或远程请求中复制。旧版字符串 `"codex"` 仍按版本 1 的只读分析和逐次确认处理，不能把旧选择自动转为执行。
-- 版本 2 必须单独传入非空的 `inputContext.userRequest`。缺少独立原文或内容空白时，宿主收到 `CODE_ASSISTANT_USER_REQUEST_REQUIRED`，不会启动助手或由主模型接手。结构不合法时沿用输入校验错误。
+- 版本 2 必须单独传入非空的 `inputContext.userRequest`。缺少独立原文或内容空白时，宿主收到 `CODE_ASSISTANT_USER_REQUEST_REQUIRED`，不会启动助手或由主模型接手。结构不合法时沿用输入校验错误。生成标题等辅助会话和设备专家会话不声明此能力。将版本 2 的本机任务发给设备专家时，返回 `CODE_ASSISTANT_LOCAL_SESSION_REQUIRED`，不会转发到设备。
 - Box-Agent 使用本轮用户原始任务和当前项目启动独立的临时 ACP 会话，不附带完整历史、剪贴板、Box-Agent 模型密钥或 MCP 列表。执行方式由助手决定。Codex 适配器收到原始任务时不指定 `INITIAL_AGENT_MODE`，不主动切换模式或自动批准任何操作。
 - Codex 自身的 `session/request_permission` 通过父会话转发，`toolCall._meta.codeAssistant` 标明来源。展示 `title`、`locations`、实际输入和 `options`，原样返回选中的 `optionId` 或 `cancelled`。选项可以有相同的 `kind`。这些选择不写入 Box-Agent 的会话授权。`permissionDenied` 表示曾拒绝或取消操作，Codex 仍可正常返回本轮结果。
 - 通过 `session/update` 的工具事件展示处理状态和最后一条文本回复，最长等待 15 分钟，回复最多 10 万字符。支持展示事件协商时，只有启用展示事件的客户端会收到额外的执行进度。进度只发送活动类别，不回传内部思考或逐条命令输出。助手的实际提问和最终结果始终返回。`rawOutput` 包含 `mode`、`stopReason`、`permissionDenied` 和 `truncated`。正常返回仅表示对话完成，改动和测试是否成功以实际结果为准。
 - 显式执行后，主模型本轮仅总结回复，不调用本地工具或继续执行原有目标。执行失败、复用结果或中断后状态未知时同样适用。下一条普通消息沿用原有工具设置。
-- 每条消息使用独立 `turnId`。同一轮传输重试须保留原始选择和输入。`autoRecovery` 不会发起新委托。已有执行记录时，恢复后只汇报已保存的结果或说明状态未知，助手和主模型都不会重做任务。打开历史仅回放结果。详见[执行记录](SESSION_LOG_FORMAT_CN.md#本轮代码助手的执行记录)。
+- 每条消息使用独立 `turnId`。同一轮传输重试须保留原始选择和输入。`autoRecovery` 不会发起新委托，主模型也不会接手执行。尚无派发记录时，客户端收到“未派发”的本地回复。若仍需执行，请重新选择助手并用新的 `turnId` 发送。已有派发记录时，只汇报已保存的结果或说明状态未知。打开历史仅回放结果。详见[执行记录](SESSION_LOG_FORMAT_CN.md#本轮代码助手的执行记录)。
 
 **用户没有预选助手时**
 

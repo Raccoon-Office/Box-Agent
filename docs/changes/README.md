@@ -595,6 +595,9 @@ with the original input so history can replay results without resending tasks.
 Bind the selected assistant to the turn ID. Flush an `input/code_assistant`
 receipt before a possible dispatch and its outcome before notifying the host.
 A retry with an unfinished receipt reports an unknown outcome without resending.
+If automatic recovery finds no dispatch receipt for a v2 turn, record a local
+reply and end the turn. Neither the parent nor the assistant starts work.
+Utility and device expert sessions do not advertise local code assistants.
 An explicit v2 choice in a local code prompt delegates the original task
 directly to the configured ACP assistant at any Box permission level. Require
 non-empty `inputContext.userRequest` instead of forwarding mixed host text.

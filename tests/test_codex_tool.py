@@ -219,6 +219,33 @@ async def test_session_only_advertises_available_assistant_versions(tmp_path, ad
         await host.aclose()
 
 
+@pytest.mark.parametrize("options", [
+    {"utility": True},
+    {"device": {"version": 1}, "deviceExpert": {"id": "remote"}},
+])
+async def test_noninteractive_or_remote_sessions_do_not_offer_local_execution(tmp_path, adapter, options):
+    from unittest.mock import AsyncMock
+
+    from acp import RequestError
+
+    llm = DummyLLM()
+    conn = DummyConn()
+    conn.ext_method = AsyncMock()
+    host = BoxACPAgent(conn, config(tmp_path, adapter), llm, [], "system")
+    try:
+        s = await host.new_session(str(tmp_path), sessionMode="code_agent", **options)
+        assert "codeAssistantVersions" not in s.field_meta["capabilities"]
+        if "deviceExpert" in options:
+            with pytest.raises(RequestError, match="CODE_ASSISTANT_LOCAL_SESSION_REQUIRED"):
+                await host.prompt(session_id=s.session_id, prompt=[text_block("fix")], turnId="remote",
+                                  sourceDeviceId="phone", codeAssistant=NATIVE, inputContext=request_context("fix"))
+            assert not host._sessions[s.session_id].agent.session_log.turn_binding("remote")
+        conn.ext_method.assert_not_awaited()
+        assert not llm.calls and not (tmp_path / "methods").exists()
+    finally:
+        await host.aclose()
+
+
 async def test_codex_returns_final_text_only_and_limits_model_inputs(tmp_path, adapter, caplog, capfd):
     tool = CodeAssistantTool(tmp_path, adapter)
     for args in ({"task": "  "}, {"task": "/logout"}, {"task": "\x1b[2Khide"}, {"task": "x", "mode": "agent-full-access"},
@@ -886,7 +913,7 @@ async def test_only_the_native_assistants_actual_decisions_are_relayed(tmp_path,
         await host.aclose()
 
 
-@pytest.mark.parametrize("lost", ["notification", "receipt"])
+@pytest.mark.parametrize("lost", ["start", "dispatch", "notification", "receipt"])
 async def test_auto_recovery_reports_the_bound_native_turn_without_repeating_work(tmp_path, adapter, monkeypatch, lost):
     from acp import RequestError
     from box_agent.session_log import SessionLogDurabilityError
@@ -896,6 +923,8 @@ async def test_auto_recovery_reports_the_bound_native_turn_without_repeating_wor
 
     class Offline(DummyConn):
         async def session_update(self, session_id, update, **meta):
+            if lost == "start" and isinstance(update, schema.ToolCallStart):
+                raise ConnectionError("lost start")
             if getattr(update, "status", "") == "completed" and "answer native" in str(update.content):
                 raise ConnectionError("lost completion")
             await super().session_update(session_id, update, **meta)
@@ -920,23 +949,25 @@ async def test_auto_recovery_reports_the_bound_native_turn_without_repeating_wor
         turn = dict(session_id=session.session_id, prompt=[text_block("fix")], turnId="retry",
                     codeAssistant=NATIVE, inputContext=request_context("fix"))
         store = host._sessions[session.session_id].agent.session_log
-        if lost == "receipt":
+        if lost in {"dispatch", "receipt"}:
             append = store.append
 
-            def fail_result(kind, data, **kwargs):
-                if kind == "input/code_assistant" and "success" in data:
+            def fail_write(kind, data, **kwargs):
+                if kind == "input/code_assistant" and ("success" in data) == (lost == "receipt"):
                     raise SessionLogDurabilityError("lost receipt")
                 return append(kind, data, **kwargs)
 
-            monkeypatch.setattr(store, "append", fail_result)
+            monkeypatch.setattr(store, "append", fail_write)
             with pytest.raises(RequestError, match="SESSION_STORAGE_UNAVAILABLE"):
                 await host.prompt(**turn)
         else:
-            with pytest.raises(ConnectionError, match="lost completion"):
+            with pytest.raises(ConnectionError, match="lost start" if lost == "start" else "lost completion"):
                 await host.prompt(**turn)
-        assert not seen and not store.has_committed_input("retry")
+        assert not seen and store.turn_binding("retry") and not store.has_committed_input("retry")
         receipt = store.code_assistant_receipt("retry")
-        assert ("success" in receipt) == (lost == "notification")
+        assert (receipt is None) == (lost in {"start", "dispatch"})
+        if receipt is not None:
+            assert ("success" in receipt) == (lost == "notification")
         await host.aclose()
 
         host = BoxACPAgent(DummyConn(), config(tmp_path, adapter), Parent(), [], "system")
@@ -946,10 +977,21 @@ async def test_auto_recovery_reports_the_bound_native_turn_without_repeating_wor
         monkeypatch.setattr("box_agent.acp.should_continue_goal_autopilot",
                             lambda *_: continuations.append(True) or False)
         assert (await host.prompt(**turn, autoRecovery=True)).stop_reason == "end_turn"
-        assert (tmp_path / "methods").read_text().count("session/prompt") == 1
-        assert (tmp_path / "result").read_text().splitlines() == ["written by adapter"]
         assert not (tmp_path / "duplicate.txt").exists()
         assert not continuations
+        if receipt is None:
+            assert not seen and not (tmp_path / "methods").exists()
+            assert state.agent.session_log.code_assistant_receipt("retry") is None
+            assert state.agent.session_log.has_committed_input("retry")
+            assert "未派发" in state.agent.messages[-1].content
+            await host.load_session(str(tmp_path), session.session_id, **mode)
+            assert "未派发" in host._sessions[session.session_id].agent.messages[-1].content
+            with pytest.raises(ValueError, match="TURN_ALREADY_ACCEPTED"):
+                await host.prompt(**turn)
+            assert not seen and not (tmp_path / "methods").exists()
+            return
+        assert (tmp_path / "methods").read_text().count("session/prompt") == 1
+        assert (tmp_path / "result").read_text().splitlines() == ["written by adapter"]
         assert ("answer native" if lost == "notification" else "状态未知") in seen[0]
         message = next(m for m in state.agent.messages if m.role == "user" and m.source != "runtime")
         restored = message.input_facts["code_assistant_tool"]
