@@ -49,6 +49,32 @@ SDK 包版本与 ACP 线协议版本是两回事：`initialize.protocolVersion` 
 - 扩展涵盖模型活动、进度、完整输出、用量、上下文压缩、建议追问、专家团和子代理进度、产物与搜索的附加通知。真实工具结果按原样发送，即使其 `rawOutput.type` 与展示事件同名。建议追问还需开启会话选项 `_meta.followUpSuggestions`。未协商时不会为建议追问额外请求模型。
 - 需要读取 `turn_usage` 等结构化通知的宿主应显式声明。客户端连接旧版 Agent 时若响应缺少该能力，仍按旧版实际发送的事件处理。切换程序后重建 ACP 连接即可，无需迁移会话。详见[事件格式](host-progress-events.md#display-update-negotiation)。
 
+## Python 执行环境
+
+`BOX_AGENT_HOME` 决定配置、登录和会话存储的位置。默认的 `uv sync --extra runtime` 把依赖装在 Agent 自己的虚拟环境中。`execute_code` 还需要一个能启动 `ipykernel` 的专用 Python，与展示事件协商无关。接入新产品时，为每个产品选择[独立的状态目录](../isolated-runtime-profile.md)，按部署方式准备 Python。
+
+### 普通 ACP 客户端
+
+- **产品已有 Python**。启动 `box-agent-acp` 时将 `BOX_AGENT_SANDBOX_PYTHON` 设为产品管理的 Python 可执行文件绝对路径。只对该子进程设置，更新后重建连接。单独设置 `PATH` 或 `BOX_AGENT_PYTHON` 不会指定执行代码的内核。
+- **产品未自带 Python**。可在安装阶段用仓库锁定的依赖准备专用环境。将 `BOX_AGENT_HOME` 设为该产品新建的绝对目录，再从仓库根目录运行以下命令。若目标环境已存在，应先检查它，无需覆盖。
+
+```bash
+venv="${BOX_AGENT_HOME:?请先设置产品的独立目录}/sandbox/venv"
+test ! -e "$venv" &&
+  UV_PROJECT_ENVIRONMENT="$venv" uv sync --frozen --no-default-groups --extra runtime --no-install-project
+```
+
+使用源码或 Python 包启动时，向 Agent 传入相同的 `BOX_AGENT_HOME` 即可发现这个环境。使用[打包的 Agent](../PRODUCTION_GUIDE.md) 时，显式传入 `BOX_AGENT_SANDBOX_PYTHON`，指向该环境中的 `bin/python`（Windows 为 `Scripts\python.exe`）。构建产物需匹配目标系统和架构。不要把构建机器上的虚拟环境路径写进客户端。
+
+### 由产品管理会话环境
+
+宿主能构造 `session/new` 时，也可在会话级提供环境。下面两种方式按需选择，普通客户端无需实现扩展。
+
+- **启动会话时已就绪**。在 `_meta.envContext.runtimes.python` 传入 `{"ready":true,"path":"/opt/product/python/bin/python","sandboxPath":"/opt/product/python/bin/python"}`。用产品实际路径替换示例，其中 `sandboxPath` 指定执行代码的解释器。
+- **支持按需准备环境**。实现运行环境回调后，在 `_meta.hostCapabilities` 声明 `{"runtimeEnvironment":1}`，检查响应 `_meta.capabilities.runtimeEnvironmentVersions` 包含 `1`。执行前，Agent 通过 `_session/runtime_environment` 查询 `capability=python`、`action=status`。就绪时返回 `{"status":"ready","env":{"BOX_AGENT_SANDBOX_PYTHON":"/opt/product/python/bin/python"}}`。尚未准备好就返回实际状态，安装由宿主按其授权流程处理。
+
+**接入验收**。新建连接，要求调用一次 `execute_code` 执行 `print(6 * 7)`，核对同一工具调用的 `status=completed` 和输出 `42`。若出现 `RUNTIME_NOT_READY`，检查启动进程的环境、专用解释器和宿主返回的状态。`pwd` 成功或对话正常结束都无法证明这次 Python 调用成功。
+
 ## Skill 自进化开关
 
 支持此扩展的 Box-Agent 在 `initialize` 响应的 `_meta.selfEvolve` 中返回协议版本与当前配置的默认值。宿主可据此初始化两个独立开关。旧运行时或插件配置无效时可能缺少该字段，宿主可隐藏开关并继续正常对话。

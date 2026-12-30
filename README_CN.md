@@ -360,7 +360,8 @@ Box Agent 支持 [Agent Client Protocol](https://agentclientprotocol.com/)，可
 
 1. 在本仓库根目录运行 `uv sync --frozen --extra runtime`，再用 `printf '%s\n' "$PWD/.venv/bin/box-agent-acp"` 查看命令路径。使用此路径时需保留仓库和虚拟环境。也可以填写已安装且支持该能力的程序绝对路径。
 2. 在 Alma 添加自定义 ACP 服务提供商，命令填上述路径，参数留空。若已登录商汤小浣熊，可将该服务的 `BOX_AGENT_HOME` 设为 `printf '%s\n' "$HOME/Library/Application Support/office-raccoon/agent"` 输出的绝对路径。这样会共用小浣熊的登录状态、模型配置和本地会话存储。留空则使用 Box-Agent 自己的配置。
-3. 重新获取模型并启用 `default`。新建对话选中该服务，先让它直接回复一句话，再让它执行一次 `pwd`。应当只有第二轮显示工具结果。
+3. 如需执行 Python，在服务的环境变量中设置 `BOX_AGENT_SANDBOX_PYTHON`，填入已安装 `ipykernel` 的专用 Python 可执行文件绝对路径。使用小浣熊时，可检查上一步的目录下是否有可执行的 `box-agent-runtime/runtime/python/bin/python3`。也可[独立准备 Python 环境](docs/integration/acp-sdk-0.12.md#python-执行环境)，无需安装小浣熊。
+4. 重新获取模型并启用 `default`，新建连接。先测试纯文本回复和 `pwd`，只有后者应显示工具卡片。如已启用 Python，再让它通过 `execute_code` 执行 `print(6 * 7)`，确认工具卡片显示成功且输出为 `42`。
 
 **独立运行时** — 用于 Electron 应用和其他宿主：
 
