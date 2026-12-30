@@ -67,7 +67,7 @@ async def test_title_is_delivered_once_after_first_turn_even_across_resume(tmp_p
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("private", [True, False])
-async def test_session_scope_only_for_automatic_titles_on_private_proxy(tmp_path, monkeypatch, private):
+async def test_automatic_title_uses_first_turn_on_private_and_cloud_endpoints(tmp_path, monkeypatch, private):
     url = "https://tenant.example/v1" if private else "https://code-test.xiaohuanxiong.com/v1"
     monkeypatch.setenv("RACCOON_PRIVATE_DEPLOYMENT", "true" if private else "false")
     monkeypatch.setenv("RACCOON_PRIVATE_OFFICE_URL", url)
@@ -84,12 +84,9 @@ async def test_session_scope_only_for_automatic_titles_on_private_proxy(tmp_path
         assert update["_meta"]["turnId"] == "first"
         (title,) = [r.headers for r in requests if r.headers.get("X-RACCOON-Call-Kind") == "title_generate"]
         assert title["X-RACCOON-Session-ID"] == sid
-        if private:
-            assert title["X-Call-Scope"] == "session"
-            assert "X-RACCOON-Turn-ID" not in title and "X-Turn-Id" not in title
-        else:
-            assert "X-Call-Scope" not in title
-            assert title["X-RACCOON-Turn-ID"] == "first"
+        assert title["X-RACCOON-Turn-ID"] == "first"
+        assert "X-Turn-Id" not in title
+        assert "X-Call-Scope" not in title
         chat = [r.headers for r in requests if r.headers.get("X-RACCOON-Call-Kind") != "title_generate"]
         assert chat and all("X-Call-Scope" not in h and h["X-RACCOON-Turn-ID"] == "first" for h in chat)
 
@@ -110,7 +107,7 @@ async def test_private_title_403_preserves_first_turn_and_falls_back(tmp_path, m
 
     async def respond(req):
         if req.headers.get("X-RACCOON-Call-Kind") == "title_generate":
-            return httpx.Response(403, json={"error": {"message": "session scope denied"}})
+            return httpx.Response(403, json={"error": {"message": "title request denied"}})
         return completion(req, LLMProvider.OPENAI)
 
     async with wire_agent(tmp_path, api_base=url, respond=respond, on_update=updates.append) as (rpc, host, requests, _):
@@ -119,8 +116,9 @@ async def test_private_title_403_preserves_first_turn_and_falls_back(tmp_path, m
         await asyncio.gather(*tuple(host._session_title_tasks.values()))
         assert (await prompt(rpc, sid, turnId="second"))["stopReason"] == "end_turn"
         (title,) = [r.headers for r in requests if r.headers.get("X-RACCOON-Call-Kind") == "title_generate"]
-        assert title["X-Call-Scope"] == "session" and title["X-RACCOON-Session-ID"] == sid
-        assert "X-RACCOON-Turn-ID" not in title and "X-Turn-Id" not in title
+        assert title["X-RACCOON-Session-ID"] == sid
+        assert title["X-RACCOON-Turn-ID"] == "first"
+        assert "X-Call-Scope" not in title
         (update,) = [p["update"] for p in updates if p["update"]["sessionUpdate"] == "session_info_update"]
         assert update["title"] == "hello" and update["_meta"]["turnId"] == "first"
         saved = host._sessions[sid].agent.session_log.events_of_type("session/title")

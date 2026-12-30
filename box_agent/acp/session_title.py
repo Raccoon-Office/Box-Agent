@@ -8,9 +8,7 @@ from pathlib import Path
 from typing import Any
 
 from box_agent.acp.debug_logger import acp_logger as log
-from box_agent.auth import is_private_service_url
 from box_agent.input_context import original_request
-from box_agent.llm.base import SESSION_SCOPED_TITLE
 from box_agent.llm.lightweight import LightweightContentFiltered, LightweightPromptError, run_lightweight_prompt
 from box_agent.llm.model_routing import ModelRoutingError, resolve_model_client
 from box_agent.llm.task_budgets import TITLE_MAX_OUTPUT_TOKENS
@@ -118,7 +116,6 @@ async def generate_session_title(
             llm, task=source[:2000], strategy="utility", task_tags=("summary", "rewrite", "fast"),
             required_ability_level=1, max_output_tokens_cap=TITLE_MAX_OUTPUT_TOKENS,
         )
-        private_title = is_private_service_url(getattr(client, "api_base", ""))
         result = await run_lightweight_prompt(
             client, json.dumps(source, ensure_ascii=False),
             system_prompt=(
@@ -127,7 +124,7 @@ async def generate_session_title(
                 "one line, at most 32 characters, without quotes, markup, or a prefix."
             ),
             session_id=session_id, turn_id=turn_id, timeout=30,
-            call_kind=SESSION_SCOPED_TITLE if private_title else "title_generate",
+            call_kind="title_generate",
         )
     except LightweightContentFiltered:
         return ""

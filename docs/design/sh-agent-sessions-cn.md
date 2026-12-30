@@ -26,20 +26,20 @@
 - 实例重启后使用相同用户目录与原 sessionId。恢复和查询沿用 Session Log 中的 turn/binding 和 input_facts.id，不重新提交历史问题。旧日志缺少输入 ID 时生成的确定性游标仅用于展示和定位。下文 T1、T26 等是示意，实际游标原样传回。
 - replayRequestId 只关联一次查询，historyRevisionId 用于版本校验。查询期间不得改变当前运行轮次或任何模型请求上下文。即使回放旧页，下一次模型请求仍携带正在执行的问题 ID。
 
-### 自动生成标题的会话级计量
+### 自动生成标题的请求头
 
-客户网关要求自动生成的会话标题计入会话公共用量。按第 2.3、2.4 节，`X-Call-Scope: session` 与 `X-Turn-Id` 同传会返回 400。由 Box-Agent 在[自动标题入口](../../box_agent/acp/session_title.py)标识请求，在[模型请求头组装处](../../box_agent/llm/base.py)省略问题号。ACP 标题通知和 Session Log 仍关联首轮 TurnId，历史分页及输入幂等不变。
+SH 按当前 Backend 模型代理的要求，[自动标题请求](../../box_agent/acp/session_title.py)沿用触发标题生成的首轮 TurnId，保留 `title_generate` 用途标识。[模型请求头](../../box_agent/llm/base.py)只发送一组会话号和问题号，不发送 `X-Call-Scope`。非可信地址仍遵守原有请求头限制。ACP 标题通知和 Session Log 继续关联同一轮次。
 
-SH 分支复用[私有化可信服务判断](../../box_agent/auth.py)。当 `RACCOON_PRIVATE_DEPLOYMENT=true` 且标题模型实际地址匹配 `RACCOON_PRIVATE_OFFICE_URL` 的可信范围时自动生效，无需新增环境变量。使用该分支镜像的所有匹配部署都会启用此行为。公有云沿用原协议，非可信地址继续遵守原有请求头限制。部署时需核对客户对会话公共任务的授权。
+这与客户网关规范第 2.3、2.4 节的会话公共计量方式有差异。Backend 要求问题号非空，标题调用可能计入首轮问题，联调时需核对实际计量归属。
 
 | Box-Agent 发给 Backend 的请求 | X-RACCOON-Session-ID | X-RACCOON-Turn-ID | X-RACCOON-Call-Kind | X-Call-Scope |
 | --- | --- | --- | --- | --- |
-| 自动生成标题，可信私有代理 | S1 | 省略 | title_generate | session |
+| 自动生成标题，可信私有代理 | S1 | T1 | title_generate | 省略 |
 | 自动生成标题，受信任公有云 | S1 | T1 | title_generate | 省略 |
 | 普通推理及工具结果续推 | S1 | T1 | 省略 | 省略 |
 | 本轮记忆提取 | S1 | T1 | memory_extract | 省略 |
 
-Backend 透传 `X-Call-Scope` 并转换会话号，不补发问题号。通用 `_llm/prompt` 的调用方也可以传入带有 title 的用途，不能仅凭 `title_generate` 推断会话级计量。标题请求被拒绝（如 403）时沿用本地标题回退，主对话可继续。联调时核对网关最终收到的请求头、标题通知中的 TurnId 和普通对话的计量归属。回归用例见[会话标题测试](../../tests/test_acp_session_title.py)。
+标题请求被拒绝时沿用本地标题回退，主对话可继续。回归用例见[会话标题测试](../../tests/test_acp_session_title.py)。
 
 ## 断线和恢复
 
