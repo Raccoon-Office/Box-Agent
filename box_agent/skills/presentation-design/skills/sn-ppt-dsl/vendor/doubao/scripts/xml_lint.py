@@ -3676,7 +3676,8 @@ def detect_line_text_crossings(
                     "message": (
                         f"line {element_label(line)} crosses text {element_label(text_element)}"
                     ),
-                    "hint": "Move the line off the text glyphs so it no longer cuts through the letterforms.",
+                    "hint": "Match both line endpoints to the submitted XML, including shared header/footer lines. "
+                            "Move both endpoints clear of the text, or omit a purely decorative line.",
                 }
             )
     return issues
@@ -4676,6 +4677,10 @@ def related_object(element: dict[str, Any]) -> dict[str, Any]:
         related["element_id"] = source_element_id(element)
     if element.get("xml_path"):
         related["xml_path"] = element["xml_path"]
+    if element["kind"] == "line":
+        related["endpoints"] = {key: element[key] for key in ("startX", "startY", "endX", "endY")}
+    if element.get("text"):
+        related["text_excerpt"] = element["text"][:64]
     return related
 
 

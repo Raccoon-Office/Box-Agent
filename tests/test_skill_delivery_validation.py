@@ -58,6 +58,186 @@ def test_line_chart_review_reports_only_data_wholly_outside_an_explicit_axis(tmp
     reviews = {item["page"]: item["review"] for item in report["chart_verification"] if "review" in item}
     assert set(reviews) == {1, 2}
     assert all(text in reviews[1] for text in ("0.88", "0.96", "85", "100", "纵轴"))
+    data = report["chart_verification"][5]["data"]["series"]
+    assert data == [
+        {"name": "Rate", "labels": ["A", "B"], "values": ["0.4", "0.5"]},
+        {"name": "Other", "labels": ["A", "B"], "values": ["0.4", "0.5"]},
+    ]
+
+
+def test_fast_readback_uses_slide_order_and_distinguishes_label_overrides(tmp_path):
+    from pptx.chart.data import CategoryChartData
+    from pptx.enum.chart import XL_CHART_TYPE
+    from pptx.oxml import parse_xml
+    from pptx.oxml.ns import nsdecls
+
+    deck = Presentation()
+    deck.slide_width, deck.slide_height = 12191695, 6858000
+    slide = deck.slides.add_slide(deck.slide_layouts[6])
+    slide.shapes.add_textbox(0, 0, Inches(3), Inches(1)).text = "渠道比较"
+    data = CategoryChartData()
+    data.categories = ["网点", "合伙人"]
+    data.add_series("达成率", [0.725, 0.81])
+    chart = slide.shapes.add_chart(XL_CHART_TYPE.COLUMN_CLUSTERED, Inches(1), Inches(1),
+                                   Inches(6), Inches(3), data).chart
+    chart.plots[0].has_data_labels = True
+    chart.plots[0].data_labels.number_format = "0.00%"
+    chart.value_axis.tick_labels.number_format = "0%"
+    chart._chartSpace.xpath(".//c:dLbls")[0].append(parse_xml(
+        f'<c:dLbl {nsdecls("c", "a")}><c:idx val="1"/><c:tx><c:rich>'
+        '<a:p><a:r><a:t>计划 97%</a:t></a:r></a:p></c:rich></c:tx></c:dLbl>'))
+    other = deck.slides.add_slide(deck.slide_layouts[6])
+    other.shapes.add_table(1, 1, 0, 0, Inches(3), Inches(1)).table.cell(0, 0).text = "年度目标 TODO"
+    order = deck.slides._sldIdLst
+    order.insert(0, order[-1])
+    path = tmp_path / "readback.pptx"
+    deck.save(path)
+    output = invoke(tmp_path, QUICK, path, "--readback")
+    result = json.loads(output.splitlines()[0])
+    assert result["slides"] == 2 and result["aspect_ratio"] == pytest.approx(16 / 9, rel=1e-4)
+    first, second = result["pages"]
+    assert first["tables"] == 1 and first["text"] == ["年度目标 TODO"] and first["placeholder_candidates"] == ["TODO"]
+    assert second["text_shapes"] == 1 and second["text"] == ["渠道比较"]
+    saved = second["charts"][0]
+    assert saved["series"] == [{"name": "达成率", "labels": ["网点", "合伙人"], "values": ["0.725", "0.81"]}]
+    assert saved["label_formats"] == ["0.00%"] and saved["axis_formats"] == ["0%"]
+    assert "计划 97%" in str(saved["custom_labels"]) and "review" in saved
+    assert "PASSED" in output
+    assert invoke(tmp_path, QUICK, path).strip() == "PASSED"
+
+
+def test_large_chart_readback_signals_incomplete_evidence(tmp_path):
+    from pptx.chart.data import CategoryChartData
+    from pptx.enum.chart import XL_CHART_TYPE
+
+    deck = Presentation()
+    slide = deck.slides.add_slide(deck.slide_layouts[6])
+    data = CategoryChartData()
+    data.categories = ["Category " + str(i) for i in range(90)]
+    data.add_series("Calls", list(range(90)))
+    slide.shapes.add_chart(XL_CHART_TYPE.LINE, 0, 0, Inches(6), Inches(3), data)
+    path = tmp_path / "large.pptx"
+    deck.save(path)
+    record = json.loads(invoke(tmp_path, QUICK, path, "--readback").splitlines()[0])
+    chart = record["pages"][0]["charts"][0]
+    assert chart["truncated"] and len(chart["series"][0]["values"]) < 90
+
+
+def test_fast_readback_does_not_move_a_later_value_into_a_blank_point(tmp_path):
+    from pptx.chart.data import CategoryChartData
+    from pptx.enum.chart import XL_CHART_TYPE
+
+    deck = Presentation()
+    slide = deck.slides.add_slide(deck.slide_layouts[6])
+    data = CategoryChartData()
+    data.categories = ["A", "B", "C"]
+    data.add_series("Count", [1, None, 3])
+    slide.shapes.add_chart(XL_CHART_TYPE.LINE, 0, 0, Inches(6), Inches(3), data)
+    path = tmp_path / "gap.pptx"
+    deck.save(path)
+    record = json.loads(invoke(tmp_path, QUICK, path, "--readback").splitlines()[0])
+    saved = record["pages"][0]["charts"][0]
+    assert saved["truncated"] and "values" not in saved["series"][0]
+    assert "unverified" in saved["series"][0]
+
+
+def test_failed_page_submission_identifies_the_actual_line_and_text_without_saving(tmp_path):
+    slides = tmp_path / "slides"
+    slides.mkdir()
+    target = slides / "slide_03.xml"
+    target.write_text("previous version")
+    xml = """<slide xmlns="https://www.larkoffice.com/sml/2.0">
+      <style><fill><fillColor color="rgb(255,255,255)"/></fill></style><data>
+      <shape type="text" topLeftX="48" topLeftY="380" width="700" height="35">
+        <content fontFamily="Arial" fontSize="20" color="rgb(0,0,0)"><p>季度计划与负责人</p></content>
+      </shape>
+      <line startX="850" startY="391" endX="30" endY="391">
+        <border color="rgb(10,10,10)" width="1"/>
+      </line></data></slide>"""
+    proc = subprocess.run([sys.executable, DSL / "dsl.py", "submit", tmp_path, "--pages", "3"],
+                          input=xml, text=True, capture_output=True, timeout=30)
+    assert proc.returncode == 1
+    result = json.loads(proc.stderr)
+    assert not result["saved"] and target.read_text() == "previous version"
+    issue = next(i for i in result["pages"][0]["diagnostics"] if "crosses text" in i["message"])
+    line, body = issue["related_objects"]
+    assert line["endpoints"] == {"startX": 850, "startY": 391, "endX": 30, "endY": 391}
+    assert body["text_excerpt"] == "季度计划与负责人"
+    assert "本次提交" in result["repair_hint"]
+
+
+def test_design_receipt_leads_with_pending_work_and_saved_slide_properties(tmp_path):
+    from pptx.dml.color import RGBColor
+
+    deck = Presentation()
+    slide = deck.slides.add_slide(deck.slide_layouts[6])
+    slide.background.fill.solid()
+    slide.background.fill.fore_color.rgb = RGBColor.from_string("ECEFF1")
+    slide.shapes.add_textbox(0, 0, Inches(6), Inches(1)).text = "财务复盘"
+    deck.slides.add_slide(deck.slide_layouts[6])
+    path = tmp_path / "brief.pptx"
+    deck.save(path)
+    raw = invoke(tmp_path, DSL / "dsl.py", "verify", path)
+    result = json.loads(raw)
+    assert raw.index('"next_action"') < raw.index('"pages"')
+    assert result["next_action"] == "preview" and result["pending_pages"] == [1, 2]
+    assert result["aspect_ratio"] == pytest.approx(deck.slide_width / deck.slide_height, rel=1e-5)
+    assert result["pages"][0]["background_rgb"] == "ECEFF1"
+    assert result["pages"][0]["text_shapes"] == 1
+    assert "background_rgb" not in result["pages"][1] and "delivery_path" not in result
+
+
+def test_next_inspection_uses_full_risk_images_and_never_reopens_reviewed_pages(monkeypatch):
+    monkeypatch.syspath_prepend(str(DSL))
+    select = runpy.run_path(str(DSL / "verify.py"))["next_inspection"]
+    pages = [{"page": i, "inspect": f"/deck/{i}.jpg", "risks": ["chart_rendering"] if i in (3, 6) else []}
+             for i in range(1, 7)]
+    batches = [{"pages": [1, 2, 3], "inspect": "/deck/group1.jpg"},
+               {"pages": [4, 5, 6], "inspect": "/deck/group2.jpg"}]
+    remaining = [p for p in pages if p["page"] != 2]
+    first = select(remaining, batches)
+    assert first == {"pages": [1, 3, 4, 5], "image_paths": ["/deck/1.jpg", "/deck/3.jpg", "/deck/4.jpg", "/deck/5.jpg"]}
+    assert select(remaining[4:], batches) == {"pages": [6], "image_paths": ["/deck/6.jpg"]}
+    pages[2]["risks"] = []
+    assert select(pages, batches) == {"pages": [1, 2, 3], "image_paths": ["/deck/group1.jpg"]}
+    assert select(pages[1:], batches)["image_paths"][0] == "/deck/2.jpg"
+
+
+def test_preview_fonts_are_private_and_leave_export_and_existing_embeddings_alone(tmp_path, monkeypatch):
+    import zipfile
+    from xml.etree import ElementTree as ET
+
+    pytest.importorskip("fontTools")
+    monkeypatch.syspath_prepend(str(DSL))
+    scratch = runpy.run_path(str(DSL / "render_scratch.py"))
+    original = tmp_path / "input.pptx"
+    deck = Presentation()
+    page = deck.slides.add_slide(deck.slide_layouts[6])
+    page.shapes.add_textbox(0, 0, Inches(4), Inches(1)).text = "Monthly briefing"
+    deck.save(original)
+    data = original.read_bytes()
+    font = SKILLS.parent / "assets/fonts/BebasNeue-Regular.ttf"
+    office = tmp_path / "office"
+    office.mkdir()
+    # The DSL serializes its next source page without a prefix in this same process.
+    monkeypatch.setattr(ET, "_namespace_map", ET._namespace_map.copy())
+    ET.register_namespace("", "urn:page-source")
+    source_page = ET.Element("{urn:page-source}slide")
+    expected = ET.tostring(source_page)
+    copy = scratch["preview_with_fonts"](original, office, {font})
+    assert ET.tostring(source_page) == expected
+    assert copy == office / original.name and original.read_bytes() == data
+    with zipfile.ZipFile(original) as source, zipfile.ZipFile(copy) as rendered:
+        assert source.read("ppt/slides/slide1.xml") == rendered.read("ppt/slides/slide1.xml")
+        listing = ET.fromstring(rendered.read("ppt/presentation.xml"))
+        assert listing.find(".//{*}embeddedFont/{*}font").get("typeface") == "Bebas Neue"
+        assert rendered.read("ppt/fonts/font1.fntdata").endswith(font.read_bytes())
+    other = tmp_path / "other"
+    other.mkdir()
+    assert scratch["preview_with_fonts"](copy, other, {font}) == copy
+    assert not (other / original.name).exists()
+    assert scratch["preview_with_fonts"](original, other, {tmp_path / "missing.ttf"}) == original
+    assert original.read_bytes() == data
 
 
 def test_exported_rate_is_checked_against_the_adjacent_explicit_division(tmp_path):

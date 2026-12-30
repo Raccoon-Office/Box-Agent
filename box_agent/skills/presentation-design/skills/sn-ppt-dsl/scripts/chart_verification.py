@@ -10,6 +10,7 @@ import zipfile
 
 
 NS = {
+    "a": "http://schemas.openxmlformats.org/drawingml/2006/main",
     "c": "http://schemas.openxmlformats.org/drawingml/2006/chart",
     "r": "http://schemas.openxmlformats.org/officeDocument/2006/relationships",
     "x": "http://schemas.openxmlformats.org/spreadsheetml/2006/main",
@@ -52,6 +53,75 @@ def _relationships(archive, part):
 def _cached_values(node):
     points = sorted(node.findall(".//c:pt", NS), key=lambda item: int(item.get("idx")))
     return [point.findtext("c:v", default="", namespaces=NS) for point in points]
+
+
+def chart_readback(chart):
+    """Describe the saved chart cache and formatting, independently of workbook verification."""
+    result = {"series": []}
+
+    def sample(values, limit):
+        if len(values) > limit or any(len(value) > 100 for value in values[:limit]):
+            result["truncated"] = True
+        return [value[:100] for value in values[:limit]]
+
+    for item in chart.findall(".//c:ser", NS):
+        if len(result["series"]) == 4:
+            result["truncated"] = True
+            break
+        row = {}
+        for tag, key in (("tx", "name"), ("cat", "labels"), ("val", "values")):
+            node = item.find(f"c:{tag}", NS)
+            if node is None:
+                result["truncated"] = True
+                continue
+            # A blank point may have no c:pt node. Compacting a sparse series would
+            # attribute every later value to the wrong category.
+            points = node.findall(".//c:pt", NS)
+            count = node.find(".//c:ptCount", NS)
+            if ((count is not None and count.get("val") != str(len(points)))
+                    or any(p.get("idx") != str(i) for i, p in enumerate(points))):
+                result["truncated"] = True
+                row["unverified"] = "图表缓存存在空点或索引不连续，请按原索引对照内嵌数据。"
+                continue
+            values = [point.findtext("c:v", default="", namespaces=NS) for point in points]
+            if tag == "tx":
+                row[key] = sample(values or [node.findtext("c:v", default="", namespaces=NS)], 1)[0]
+            else:
+                row[key] = sample(values, 12)
+                if not values:
+                    result["truncated"] = True
+        result["series"].append(row)
+    for tag, key in (("dLbls", "label_formats"), ("valAx", "axis_formats")):
+        formats = dict.fromkeys(n.get("formatCode", "") for n in chart.findall(f".//c:{tag}/c:numFmt", NS))
+        if formats:
+            result[key] = sample(list(formats), 4)
+    custom = []
+    for label in chart.findall(".//c:dLbls/c:dLbl", NS):
+        text = label.find("c:tx", NS)
+        if text is not None:
+            index = label.find("c:idx", NS)
+            value = "".join(n.text or "" for n in text.findall(".//a:t", NS) + text.findall(".//c:v", NS))
+            custom.append(f"{index.get('val') if index is not None else '?'}: {value or '[未读到文本]'}")
+    if custom:
+        result["custom_labels"] = sample(custom, 12)
+        result["review"] = "存在自定义数据标签。请核对它们与对应数据点的含义，不能仅凭系列值判断。"
+    return result
+
+
+def slide_chart_caches(archive, slide_name, root):
+    """Read only embedded chart parts referenced by this slide, without opening linked files."""
+    refs = root.findall(".//c:chart", NS)
+    if not refs:
+        return []
+    targets = _relationships(archive, slide_name)
+    records = []
+    for ref in refs:
+        part = targets.get(ref.get(f"{{{NS['r']}}}id"))
+        if not part:
+            records.append({"unverified": "未找到内置图表关系"})
+        else:
+            records.append(chart_readback(ET.fromstring(archive.read(part))))
+    return records
 
 
 def _column_number(value):
@@ -180,7 +250,7 @@ def verify_charts(archive, slide_names, expected_pages=None):
                     if not _equal_values(baseline, cached, numeric) or not _equal_values(baseline, cells, numeric):
                         raise ValueError(f"第 {page} 页第 {number + 1} 张图表系列 {index + 1} 的 {key} 与源数据或工作簿不符")
             checked.append({"page": page, "chart": number + 1, "series": len(series), "workbook": workbook,
-                            "source_checked": wanted is not None})
+                            "source_checked": wanted is not None, "data": chart_readback(chart)})
             if review := _line_axis_review(chart):
                 checked[-1]["review"] = review
     return checked

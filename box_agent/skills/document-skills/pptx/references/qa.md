@@ -61,7 +61,7 @@ previews alone are not enough.
    - This is QA evidence, not an editable-export gate. Passing it does not mean the slide looks good.
 
 1. Package validation:
-   - Run `"$BOX_AGENT_PYTHON" scripts/validate_pptx_package.py output.pptx`.
+   - Run `"$BOX_AGENT_PYTHON" scripts/validate_pptx_package.py output.pptx --readback`. Include `--source` for each original text with dates or ordered rates.
    - Fix zip, relationship, missing part, or invalid XML errors before delivery.
    - For a technical-diagram export, inspect the slide relationship/drawing:
      the primary picture must use an SVG image relationship (PowerPoint may
@@ -69,7 +69,7 @@ previews alone are not enough.
      present in the `pptx-bg` background bitmap.
 
 2. Text extraction:
-   - Run `"$BOX_AGENT_PYTHON" scripts/extract_text.py output.pptx`.
+   - Review the same report's ordered `pages`. Use `"$BOX_AGENT_PYTHON" scripts/extract_text.py output.pptx` for omitted text. Series values come from the saved chart cache. Compare them and any custom labels with the corresponding source categories. Use the rendered result to judge readability.
    - Verify slide count, slide order, expected titles, and requested content.
    - Verify visible page numbers against actual slide order. Use a consistent
      `NN / TOTAL` style such as `03 / 08`; non-cover slides should not silently

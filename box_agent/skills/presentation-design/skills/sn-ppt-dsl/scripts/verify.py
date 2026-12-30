@@ -8,13 +8,14 @@ from pathlib import Path
 import re
 import shutil
 import subprocess
+import sys
 import xml.etree.ElementTree as ET
 import zipfile
 from chart_verification import verify_charts
 from check_numbers import check_numbers
 from text_verification import checker_fingerprint, compare_rendered_pages, extract_pdf_pages, pdf_text_extractor, pptx_text_pages
 from review import _manifest, file_hash, make_review_images, managed_preview_name, reconcile_review, save_json
-from render_scratch import fontconfig_env, office_scratch, staging_directory
+from render_scratch import fontconfig_env, office_scratch, preview_with_fonts, staging_directory
 
 NS = {"a": "http://schemas.openxmlformats.org/drawingml/2006/main", "p": "http://schemas.openxmlformats.org/presentationml/2006/main"}
 
@@ -64,7 +65,17 @@ def verify_pptx(path: Path, expected_pages: int | None = None, expected_texts: l
                 w, h = int(extent.get("cx")), int(extent.get("cy"))
                 if min(x, y) < -12700 or x + w > canvas[0] + 12700 or y + h > canvas[1] + 12700:
                     raise ValueError(f"第 {number + 1} 页存在越出画布的实际 PPTX 元素")
-            pages.append({"page": number + 1, "text_runs": len(root.findall(".//a:t", NS)), "pictures": len(root.findall(".//p:pic", NS)), "tables": len(root.findall(".//a:tbl", NS))})
+            page = {
+                "page": number + 1, "text_runs": len(root.findall(".//a:t", NS)),
+                "text_shapes": sum(any((t.text or "").strip() for t in shape.findall(".//a:t", NS))
+                                   for shape in root.findall(".//p:sp", NS)),
+                "pictures": len(root.findall(".//p:pic", NS)), "tables": len(root.findall(".//a:tbl", NS)),
+            }
+            # Only report an explicit solid colour. Inherited and transformed fills need the render.
+            rgb = root.find("p:cSld/p:bg/p:bgPr/a:solidFill/a:srgbClr", NS)
+            if rgb is not None and not len(rgb) and rgb.get("val"):
+                page["background_rgb"] = rgb.get("val")
+            pages.append(page)
         charts = [name for name in names if re.fullmatch(r"ppt/charts/chart\d+\.xml", name)]
         chart_check = verify_charts(archive, slides, expected_charts)
         for name in names:
@@ -78,6 +89,7 @@ def verify_pptx(path: Path, expected_pages: int | None = None, expected_texts: l
                                 font_faces.add((family, 700 if run.get("b") == "1" else 400,
                                                 "italic" if run.get("i") == "1" else "normal"))
     return {"ok": True, "file": str(path), "slides": len(slides), "native_charts": len(charts), "pages": pages,
+            "aspect_ratio": round(canvas[0] / canvas[1], 6) if canvas[1] else None,
             "number_review": check_numbers(path, sources, numeric_dates=numeric_dates),
             "chart_verification": chart_check, "sha256": file_hash(path), "visual_review": "not_performed"}
 
@@ -91,6 +103,18 @@ def review_targets(output, manifest):
     return {"contact_sheet": str(output / overview.get("view_file", overview["file"])),
             "batches": [target(item) for item in manifest["batches"]],
             "risk_images": [target(item) for item in manifest["pages"] if item["page"] in manifest["risk_pages"]]}
+
+
+def next_inspection(pages, batches):
+    """One evidence set a reviewer can inspect and register without reopening other pages."""
+    group = pages[:4]
+    numbers = [item["page"] for item in group]
+    for batch in batches:
+        count = len(batch["pages"])
+        if (2 <= count <= len(group) and batch["pages"] == numbers[:count]
+                and not any(item["risks"] for item in group[:count])):
+            return {"pages": batch["pages"], "image_paths": [batch["inspect"]]}
+    return {"pages": numbers, "image_paths": [item["inspect"] for item in group]}
 
 
 def preview_result(path: Path, output: Path, manifest: dict, *, reused: bool) -> dict:
@@ -115,6 +139,7 @@ def preview_result(path: Path, output: Path, manifest: dict, *, reused: bool) ->
     todo = [page for page in manifest["pages"] if page["page"] in pending]
     return {"directory": str(output), "slides": manifest["slide_count"], **review_targets(output, manifest),
             "manifest": str(output / "manifest.json"), "risk_pages": manifest["risk_pages"],
+            "text_verification": {"ok": True, "pages_checked": len(text_report.get("pages", []))},
             "source_sha256": manifest["source_sha256"], "visual_review": review["status"],
             "pending_pages": review["pending_pages"], "reviewed_pages": review["reviewed_final_pages"],
             "pages_to_inspect": [{"page": p["page"], "inspect": str(output / p.get("view_file", p["file"]))}
@@ -209,8 +234,10 @@ def preview_pptx(path: Path, output: Path, batch_size: int = 4) -> dict:
         staged = staging / "output"
         staged.mkdir()
         profile = folder / "profile"
-        with fontconfig_env(path.parent, font_faces, office_profile=profile) as env:
-            result = subprocess.run([office, f"-env:UserInstallation={profile.as_uri()}", "--headless", "--convert-to", "pdf", "--outdir", str(folder), str(path)], cwd=folder, text=True, capture_output=True, timeout=120, env=env)
+        preview_fonts = set() if sys.platform == "darwin" else None
+        with fontconfig_env(path.parent, font_faces, office_profile=profile, preview_fonts=preview_fonts) as env:
+            render_input = preview_with_fonts(path, folder, preview_fonts)
+            result = subprocess.run([office, f"-env:UserInstallation={profile.as_uri()}", "--headless", "--convert-to", "pdf", "--outdir", str(folder), str(render_input)], cwd=folder, text=True, capture_output=True, timeout=120, env=env)
         pdf = folder / (path.stem + ".pdf")
         if result.returncode or not pdf.is_file():
             raise ValueError(f"最终 PPTX 渲染失败：{result.stderr or result.stdout}")

@@ -25,7 +25,7 @@ def pending_file(directory, suffix):
                 path.unlink()
 
 
-def _render_fonts(project, faces):
+def _render_fonts(project, faces, preview_fonts=None):
     # Desktop skills can be updated separately from the runtime.
     helper = os.environ.get("BOX_AGENT_PROJECT_FONTS")
     if not helper:
@@ -56,10 +56,37 @@ def _render_fonts(project, faces):
             continue
         if not path.is_relative_to(runtime):
             directories.append(path.parent)
+        if preview_fonts is not None:
+            # Use only the runtime's fonts and its resolved catalog cache. Project uploads
+            # and local system fonts are never copied into the disposable presentation.
+            cache_root = fonts.get("_cache_root")
+            if (path.resolve().is_relative_to(runtime.resolve())
+                    or (cache_root and path.resolve().is_relative_to(cache_root().resolve()))):
+                preview_fonts.add(path)
         actual = fonts["font_family"](path)
         if actual and actual.casefold() != family.casefold():
             aliases[family] = actual
     return directories, defaults, aliases
+
+
+def preview_with_fonts(source, scratch, paths):
+    """macOS Office uses native fonts and can choose a different fallback on each render."""
+    if not paths:
+        return source
+    parents = Path(__file__).resolve().parents
+    if len(parents) <= 4 or parents[4].name != "skills":
+        return source
+    helper = parents[4] / "presentation-suite/skills/sn-ppt-standard/scripts/export_pptx/lib/embed_fonts.py"
+    if not helper.is_file():
+        return source
+    target = scratch / source.name
+    try:
+        writer = runpy.run_path(str(helper)).get("write_preview_copy")
+        if writer and writer(source, target, paths):
+            return target
+    except (OSError, ImportError, ValueError, KeyError, SyntaxError) as exc:
+        print(f"预览字体未载入，沿用原稿渲染：{exc}", file=sys.stderr)
+    return source
 
 
 def _office_font_aliases(profile, aliases):
@@ -84,11 +111,11 @@ def _office_font_aliases(profile, aliases):
 
 
 @contextmanager
-def fontconfig_env(project=None, faces=(), *, office_profile=None):
+def fontconfig_env(project=None, faces=(), *, office_profile=None, preview_fonts=None):
     """Use absolute font paths even in the renderer's private working directory."""
     template = Path(__file__).resolve().parents[1] / "assets/fonts/fonts.conf"
     config = ET.parse(template)
-    directories, defaults, aliases = _render_fonts(project, faces)
+    directories, defaults, aliases = _render_fonts(project, faces, preview_fonts)
     if aliases and office_profile is not None:
         _office_font_aliases(office_profile, aliases)
     # A localized catalog alias may be absent from the font's own name table.

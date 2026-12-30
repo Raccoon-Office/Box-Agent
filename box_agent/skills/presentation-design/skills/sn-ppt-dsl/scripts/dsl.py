@@ -339,6 +339,11 @@ def submit_page(deck, number, data, patch):
             if (target.read_bytes() if target.exists() else None) != before:
                 raise DeckError("检查期间本页已被其他写入更新，请对当前页重新应用修改")
             temporary.replace(target)
+        else:
+            result["repair_hint"] = (
+                "本次提交未保存，source 是目标路径。请按 diagnostics 修改刚提交的 XML 或生成它的脚本。"
+                "若相同坐标仍报错，核对实际输出和共用页眉页脚。"
+            )
         result["source"] = str(target)
         result["saved"] = result["ok"]
         return result
@@ -513,10 +518,15 @@ def main() -> int:
                                  "risks": page["risks"]}
                                 for page in manifest["pages"] if page["page"] in pending
                             ]
-                            from verify import review_targets
+                            from verify import next_inspection, review_targets
                             targets = review_targets(preview, manifest)
                             result["batches"] = [batch for batch in targets["batches"] if pending.intersection(batch["pages"])]
                             result["risk_images"] = [image for image in targets["risk_images"] if pending.intersection(image["pages"])]
+                            result["next_inspection"] = next_inspection(result["pages_to_inspect"], result["batches"])
+            # Keep the current decision and outstanding pages visible even for long evidence reports.
+            first = ("ok", "next_action", "visual_review", "delivery_path", "next_inspection", "pending_pages", "fix_pages",
+                     "unbuilt_pages", "reviewed_final_pages", "repair_issues", "slides", "native_charts")
+            result = {**{key: result[key] for key in first if key in result}, **result}
             if args.command == "preview":
                 save_json(args.report or source.parent / "qa" / "preview.json", result)
             if args.report:

@@ -9,7 +9,7 @@ import struct
 import sys
 from tempfile import TemporaryDirectory
 from xml.etree import ElementTree as ET
-from zipfile import ZIP_DEFLATED, ZipFile
+from zipfile import ZIP_DEFLATED, ZIP_STORED, ZipFile
 
 try:
     from fontTools.ttLib import TTFont, TTLibError
@@ -171,60 +171,98 @@ def _subsets(root: Path, used: dict[str, set[int]]) -> dict[str, dict[int, bytes
     return result
 
 
-def _xml(root: ET.Element, default: str = "") -> bytes:
-    if default:
-        ET.register_namespace("", default)
-    return ET.tostring(root, encoding="utf-8", xml_declaration=True)
-
-
 def embed_fonts(root: Path, output: Path) -> None:
     if not haveBrotli:
         print("[WARN] WOFF2 support unavailable (fonttools[woff]). Keeping PPTX without embedded fonts.",
               file=sys.stderr)
         return
-    ET.register_namespace("p", P)
-    ET.register_namespace("r", R)
-    ET.register_namespace("a", "http://schemas.openxmlformats.org/drawingml/2006/main")
+    _write_fonts(output, output, lambda deck: _subsets(root.resolve(), _used_faces(deck)), subset=True)
+
+
+def write_preview_copy(source: Path, output: Path, paths: set[Path]) -> bool:
+    """Use resolved static faces in a disposable renderer input only. Never alter the delivery."""
+    if source.resolve() == output.resolve() or output.exists():
+        return False
+    try:
+        from fontTools.ttLib import TTFont, TTLibError
+    except ImportError:
+        return False
+    fonts = {}
+    for path in sorted(paths):
+        try:
+            with TTFont(path, lazy=True) as font:
+                if font.flavor is not None or "fvar" in font or font["OS/2"].fsType & 0x306:
+                    continue
+                family = font["name"].getBestFamilyName()
+                os2 = font["OS/2"]
+                slot = int(os2.usWeightClass >= 600) + 2 * int(bool(os2.fsSelection & 1))
+                if family and slot not in fonts.get(family, {}):
+                    payload = _eot(path.read_bytes())
+                    fonts.setdefault(family, {})[slot] = payload
+        except (OSError, KeyError, ValueError, TTLibError, struct.error, AssertionError):
+            continue
+    return bool(fonts) and _write_fonts(source, output, lambda deck: fonts, subset=False)
+
+
+def _write_fonts(source: Path, output: Path, resolve, *, subset: bool) -> bool:
+    # Only the standalone exporter owns the process-wide namespace registry.
+    # The preview caller may still need its default namespace for the next page.
+    if subset:
+        xml = ET
+        ET.register_namespace("p", P)
+        ET.register_namespace("r", R)
+        ET.register_namespace("a", "http://schemas.openxmlformats.org/drawingml/2006/main")
+    else:
+        # Preserve the original namespace declarations in the runtime's preview.
+        from lxml import etree as xml
+
+    def serialize(root, default=""):
+        if subset and default:
+            ET.register_namespace("", default)
+        return xml.tostring(root, encoding="utf-8", xml_declaration=True)
+
     with TemporaryDirectory(dir=output.parent) as temp:
         target = Path(temp) / output.name
-        with ZipFile(output) as deck:
-            fonts = _subsets(root.resolve(), _used_faces(deck))
+        with ZipFile(source) as deck:
+            fonts = resolve(deck)
             if not fonts:
-                return
-            presentation = ET.fromstring(deck.read(PRESENTATION))
+                return False
+            presentation = xml.fromstring(deck.read(PRESENTATION))
             if presentation.find(f"{{{P}}}embeddedFontLst") is not None:
-                return
-            rels = ET.fromstring(deck.read(RELATIONSHIPS))
-            types = ET.fromstring(deck.read(CONTENT_TYPES))
+                return False
+            rels = xml.fromstring(deck.read(RELATIONSHIPS))
+            types = xml.fromstring(deck.read(CONTENT_TYPES))
             presentation.set("embedTrueTypeFonts", "1")
-            presentation.set("saveSubsetFonts", "1")
-            listing = ET.Element(f"{{{P}}}embeddedFontLst")
+            if subset:
+                presentation.set("saveSubsetFonts", "1")
+            listing = xml.Element(f"{{{P}}}embeddedFontLst")
             # CT_Presentation places embedded fonts after notesSz and optional smartTags.
             position = max(i for i, el in enumerate(presentation)
                            if el.tag in (f"{{{P}}}notesSz", f"{{{P}}}smartTags"))
             presentation.insert(position + 1, listing)
-            ET.SubElement(types, f"{{{TYPES}}}Default", Extension="fntdata", ContentType="application/x-fontdata")
+            xml.SubElement(types, f"{{{TYPES}}}Default", Extension="fntdata", ContentType="application/x-fontdata")
             updates = {}
             for family, slots in fonts.items():
-                entry = ET.SubElement(listing, f"{{{P}}}embeddedFont")
-                ET.SubElement(entry, f"{{{P}}}font", typeface=family)
+                entry = xml.SubElement(listing, f"{{{P}}}embeddedFont")
+                xml.SubElement(entry, f"{{{P}}}font", typeface=family)
                 for slot, payload in sorted(slots.items()):
                     number = len(updates) + 1
                     rid = f"rIdFont{number}"
                     path = f"fonts/font{number}.fntdata"
-                    ET.SubElement(entry, f"{{{P}}}{STYLES[slot]}", {f"{{{R}}}id": rid})
-                    ET.SubElement(rels, f"{{{RELS}}}Relationship", Id=rid, Type=f"{R}/font", Target=path)
+                    xml.SubElement(entry, f"{{{P}}}{STYLES[slot]}", {f"{{{R}}}id": rid})
+                    xml.SubElement(rels, f"{{{RELS}}}Relationship", Id=rid, Type=f"{R}/font", Target=path)
                     updates[f"ppt/{path}"] = payload
-            updates[PRESENTATION] = _xml(presentation)
-            updates[RELATIONSHIPS] = _xml(rels, RELS)
-            updates[CONTENT_TYPES] = _xml(types, TYPES)
+            updates[PRESENTATION] = serialize(presentation)
+            updates[RELATIONSHIPS] = serialize(rels, RELS)
+            updates[CONTENT_TYPES] = serialize(types, TYPES)
             with ZipFile(target, "w", compression=ZIP_DEFLATED) as result:
                 for item in deck.infolist():
                     if item.filename not in updates:
                         result.writestr(item, deck.read(item))
                 for name, payload in updates.items():
-                    result.writestr(name, payload)
+                    result.writestr(name, payload, compress_type=ZIP_DEFLATED if subset else ZIP_STORED)
         target.replace(output)
+        return True
 
 
 if __name__ == "__main__":
