@@ -6565,7 +6565,13 @@ class BoxACPAgent:
             if not self._config.tools.mcp.deferred_loading_enabled:
                 self._sync_mcp_registries(get_all_mcp_tools())
             injected = 0
-            for item in result.get("results", []):
+            # Local settings edits only update discovery and the registry.
+            # Enqueuing a status while the model is finishing would request another reply.
+            updates = result.get("results", [])
+            if (source == "standard-plugin"
+                    and Path(result.get("configPaths", {}).get(source, "")).name == "installed.json"):
+                updates = []
+            for item in updates:
                 name = item.get("name", "")
                 if not name:
                     continue
