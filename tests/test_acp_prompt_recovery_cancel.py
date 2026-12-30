@@ -132,6 +132,11 @@ async def test_stopped_dormant_prompt_owns_background_restore_and_allows_later_r
         assert running.result().stop_reason == "cancelled"
         assert restoring[0] in host._session_creation_tasks
         assert not restoring[0].cancelled()
+        with pytest.raises(RequestError) as rejected:
+            await prompt(host, a, "early retry", "duplicate-turn")
+        assert rejected.value.data == {
+            "code": "SESSION_BUSY", "sessionId": a.session_id, "promptAccepted": False,
+        }
         assert (await prompt(host, b, "peer", "peer-turn")).stop_reason == "end_turn"
         release.set()
         await asyncio.wait_for(asyncio.gather(*restoring, return_exceptions=True), 5)
@@ -146,6 +151,47 @@ async def test_stopped_dormant_prompt_owns_background_restore_and_allows_later_r
             await asyncio.gather(running, return_exceptions=True)
         await asyncio.gather(*tuple(host._session_creation_tasks), return_exceptions=True)
         await asyncio.gather(*tuple(host._cancelled_session_cleanup), return_exceptions=True)
+        await host.aclose()
+
+
+@pytest.mark.asyncio
+async def test_retry_after_cancelled_binding_times_out_does_not_own_old_cleanup(tmp_path, monkeypatch):
+    monkeypatch.setenv("BOX_AGENT_HOME", str(tmp_path))
+    llm = CaptureLLM()
+    host = adapter(tmp_path, llm)
+    release = asyncio.Event()
+    try:
+        session = await host.new_session(str(tmp_path))
+        sid = session.session_id
+        await prompt(host, session, "original", "A")
+        old = host._sessions[sid]
+        old.cancelled = True
+        control = old.run_handle._control = RunControl()
+        control.retain_cleanup_task(asyncio.create_task(release.wait()))
+        host._start_cancelled_retirement(sid, old)
+        await host._wait_for_retirement(sid)
+
+        running = asyncio.create_task(prompt(host, session, "stop while binding", "B"))
+        await asyncio.sleep(0)
+        assert sid in host._waking_prompts
+        await host.cancel(sid, cancelReason="user", turnId="B")
+        assert (await asyncio.wait_for(running, 1)).stop_reason == "cancelled"
+        # Let the real cleanup deadline expire, including the cancelled binding's callback.
+        await asyncio.wait_for(asyncio.gather(*tuple(host._session_creation_tasks), return_exceptions=True), 10)
+        assert sid not in host._waking_prompts
+        with pytest.raises(RequestError) as rejected:
+            await prompt(host, session, "too early", "C")
+        assert rejected.value.code == -32010
+        assert rejected.value.data == {"code": "SESSION_BUSY", "sessionId": sid, "promptAccepted": False}
+        assert len(llm.requests) == 1
+        assert not host._retired_cleanups[(sid, "A")].complete
+
+        release.set()
+        await asyncio.wait_for(asyncio.gather(*tuple(host._cancelled_cleanup_retries.values())), 10)
+        assert (await prompt(host, session, "retry", "D")).stop_reason == "end_turn"
+        assert "too early" not in str(llm.requests)
+    finally:
+        release.set()
         await host.aclose()
 
 
@@ -169,8 +215,9 @@ async def test_duplicate_prompt_does_not_take_cancellation_from_the_active_turn(
         a = await host.new_session(str(tmp_path), session_id="a")
         running = asyncio.create_task(prompt(host, a, "original", "active-turn"))
         await asyncio.wait_for(entered.wait(), 2)
-        with pytest.raises(RequestError):
+        with pytest.raises(RequestError) as active:
             await prompt(host, a, "duplicate", "duplicate-turn")
+        assert "promptAccepted" not in active.value.data
         assert a.session_id not in host._waking_prompts
         await host.cancel(a.session_id, cancelReason="user", turnId="active-turn")
         assert (await asyncio.wait_for(running, 3)).stop_reason == "cancelled"
