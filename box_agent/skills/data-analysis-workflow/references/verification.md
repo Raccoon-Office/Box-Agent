@@ -16,6 +16,8 @@ Compare `acceptance.verified` with the user’s request. For an append-only edit
 
 Treat `unverified_chart_links` as unresolved references. Named ranges can be valid even when a static check cannot resolve them. If active content or external dependencies prevent recalculation, report that limitation and keep the original workbook intact.
 
+For a formula error, read `issues[].formula_hint` when present. Fix the original formula and recheck the saved workbook with the same rules. If `acceptance.review` flags a detail row as the criterion, compare it with the intended summary label. Current totals alone cannot establish that edits will still work.
+
 For a grouped sum mismatch, check `issues[].reference_hint` when present. It compares the grouping and sum columns of a simple single-condition SUMIF or SUMIFS with the declared detail fields. Confirm the sheet and headers before editing. A missing hint gives no assurance that a formula is correct.
 
 For chart errors, compare the actual and expected references on the same series and repair only the incorrect range. An image cannot establish which cells the chart uses. For other discrepancies, correct the identified cell or rule and check the new version with the same scope. A path-only pass cannot resolve a failed row check. Use `refresh` for volatile formulas.

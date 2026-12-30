@@ -222,24 +222,69 @@ def _example_fact(identity, cells, values, review, rules):
     return fact
 
 
-def _summary_reference_hint(cell, header, detail, columns, by, field):
-    """Contrast simple conditional sums with the declared grouping, never decide validity."""
+def _formula_tokens(cell):
     formula = cell.value
-    if not isinstance(formula, str) or len(formula) > 2048:
-        return None
+    if cell.data_type != "f" or not isinstance(formula, str) or len(formula) > 2048:
+        return []
     try:
-        tokens = [t for t in Tokenizer(formula).items if t.type != "WHITE-SPACE"]
+        return [t for t in Tokenizer(formula).items if t.type != "WHITE-SPACE"]
     except (TokenizerError, IndexError, ValueError):
-        return None
-    if len(tokens) != 7 or [t.value for t in tokens[2::2]] != [",", ",", ")"]:
+        return []
+
+
+def _formula_hint(cell, error):
+    for token in _formula_tokens(cell):
+        if error == "#NAME?" and token.type == "FUNC" and token.value.upper() == "CEILING.MATH(":
+            return ("检查 XLSX 函数名。用 openpyxl 写入该函数时使用 _xlfn.CEILING.MATH。"
+                    "负数时 ROUNDUP 的方向可能不同，保留原取整规则。")
+        if error == "#VALUE!" and token.subtype == "RANGE":
+            match = re.fullmatch(r"('(?:[^']|'')+')(\$?[a-zA-Z]{1,3}\$?[1-9][0-9]{0,6})", token.value)
+            if match and match[1][1:-1].replace("''", "'") in cell.parent.parent.sheetnames:
+                return f"工作表名与地址间可能缺少 !，请核对 {match[1]}!{match[2]} 和同类引用。"
+    return None
+
+
+def _conditional_sum(cell):
+    """Only single-condition SUMIF/SUMIFS with a simple criterion, optionally &\"\"."""
+    tokens = _formula_tokens(cell)
+    if not tokens:
         return None
     function = tokens[0].value.upper()
-    if function == "SUMIF(":
-        condition, total = tokens[1], tokens[5]
-    elif function == "SUMIFS(":
-        condition, total = tokens[3], tokens[1]
-    else:
+    if len(tokens) == 9:
+        pos = 4 if function == "SUMIF(" else 6
+        if tokens[pos].value == "&" and tokens[pos + 1].value == '""':
+            del tokens[pos:pos + 2]
+    if len(tokens) != 7 or [t.value for t in tokens[2::2]] != [",", ",", ")"]:
         return None
+    if function == "SUMIF(":
+        return tokens[1], tokens[5], tokens[3]
+    if function == "SUMIFS(":
+        return tokens[3], tokens[1], tokens[5]
+    return None
+
+
+def _group_criterion_review(cell, label, detail, column, rows):
+    """A total can match today while its criterion follows a different row after sorting."""
+    parts = _conditional_sum(cell)
+    if not parts or parts[2].subtype != "RANGE" or detail is cell.parent:
+        return None
+    title, _, addr = parts[2].value.rpartition("!")
+    if title.casefold() not in (detail.title.casefold(), quote_sheetname(detail.title).casefold()):
+        return None
+    match = re.fullmatch(rf"\$?{get_column_letter(column)}\$?([1-9][0-9]{{0,6}})", addr, re.I)
+    if match and int(match[1]) in rows.values():
+        return (f"{cell.parent.title}!{cell.coordinate} 的分组条件引用明细 {parts[2].value}。"
+                f"排序或修改分组后可能错配。若要按汇总行标签统计，条件应引用本行 {label.coordinate}，"
+                "请一并核对同类公式。")
+    return None
+
+
+def _summary_reference_hint(cell, header, detail, columns, by, field):
+    """Contrast simple conditional sums with the declared grouping, never decide validity."""
+    parts = _conditional_sum(cell)
+    if not parts:
+        return None
+    condition, total, _ = parts
 
     def describe(sheet, column):
         row = header if sheet is cell.parent else 1
@@ -376,6 +421,11 @@ def _check_rows(book, calculated, options, charts, issues, review):
         for label, sums in groups.items():
             for field, value in sums.items():
                 compare(sheet, ids[label], cols, field, label, value, formula=True)
+                if "group_criterion_review" not in result:
+                    cell = sheet.cell(ids[label], cols[field])
+                    key_cell = sheet.cell(ids[label], cols[by])
+                    if hint := _group_criterion_review(cell, key_cell, detail, columns[by], rows):
+                        result["group_criterion_review"] = hint
         for field in group["sum"]:
             issue = mismatches.get((sheet.title, field, "cell_mismatch"))
             if issue and (hint := _summary_reference_hint(sheet[issue["cell"]], header, detail, columns, by, field)):
@@ -415,6 +465,10 @@ def _text_review(sheet):
 
 def verify(options):
     def inspect(book, calculated, issues):
+        for issue in issues:
+            if issue["code"] == "formula_error" and issue["result"] in {"#NAME?", "#VALUE!"}:
+                if hint := _formula_hint(book[issue["sheet"]][issue["cell"]], issue["result"]):
+                    issue["formula_hint"] = hint
         charts = list(chart_series(book))
         report = {
             "sheets": book.sheetnames, "charts": charts[:8], "business": "not_requested",

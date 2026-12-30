@@ -6,14 +6,15 @@ Paths are relative to the Skill root. Use the task's source headers and formulas
 
 - Use one self-contained `execute_code` call with openpyxl for small tables. For a large multi-sheet script, save it once with `write_file` so you can patch a failing line without resending the whole program. Preserve IDs as text. Parse decimal fields such as prices as numbers without rounding or converting them to integers. Use the first row for the ordered headings unless a template or the user specifies otherwise.
 - Give each requested sheet its own worksheet object. Keep a single data table in the checked columns. Put explanations in a separate notes sheet or outside those columns. Add a total or a second table only when requested.
-- Derive the first and last data rows from the rows actually written. Bind group criteria and sum ranges to those rows and the matching named columns. Use one stable label per source group. For interactive files use formulas that survive sorting and input edits.
+- Use local cell references on the same sheet. When writing a formula with openpyxl, use English XLSX functions. For nonnegative values rounded up to whole units, `=ROUNDUP(F2,0)` works. For CEILING.MATH use `_xlfn.CEILING.MATH` in XLSX. Negative values can round differently.
+- Derive the first and last data rows and columns from the actual data and headings. In a grouped total such as `=SUMIF('Detail'!$B$2:$B$51,$A2,'Detail'!$G$2:$G$51)`, `$A2` is the label on **this summary row**. Never tie that criterion to an example detail row. Reassigning a detail to another group must not relabel totals. Explain how to extend fixed ranges if mentioning new rows.
 - For a native chart compute `first = header_row + 1` and `last = first + len(group_labels) - 1` on the summary sheet. Use these same bounds for both label and metric references. Keep detail bounds inside the aggregation formulas. Keep formula explanations as text, including lines starting with `=`. If a real example is requested, look up the record ID once and interpolate its inputs and outputs from that same row. Describe other boundary cases as rules.
 - Leave print settings unchanged for workbook-only edits. For new sheets, set `print_area` only when a print layout is requested. Only for a requested print or PDF output, compare print bounds with the chart position and size if clipping occurs. Preserve correct chart references.
 - Save the requested file. Use the shared verification procedure in the Skill entry. Only repair the cells or checks implicated by a discrepancy.
 
 ### Native chart from grouped totals
 
-Use the actual saved headings for `group_header` and `metric_header`. Set `group_labels` to the groups written, excluding any total. Choose a clear anchor beside the table. For a styled chart use the public chart properties.
+Use the actual saved headings for `group_header` and `metric_header`. Set `group_labels` to the groups written, excluding any total. Choose a clear anchor beside the table. Set `chart.width` and `chart.height` on the chart itself when needed. A built-in style avoids custom drawing properties.
 
 ```python
 from openpyxl.chart import BarChart, Reference

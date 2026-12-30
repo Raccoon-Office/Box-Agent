@@ -287,6 +287,8 @@ def _acceptance(report: dict, context: ToolInvocationContext | None, source: Pat
         verified.extend(["headers", "source_rows", "rules"])
         if business.get("groups"):
             verified.append("groups")
+            if hint := business.get("group_criterion_review"):
+                review.append(hint)
         if business.get("chart"):
             verified.append("chart_links")
             if report["status"] == "valid" and (series := business.get("chart_series")):

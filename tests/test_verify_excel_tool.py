@@ -381,6 +381,79 @@ def measured(tmp_path, example, verifier, monkeypatch):
 
 @requires_calc
 @pytest.mark.asyncio
+async def test_summary_condition_tracks_the_group_after_an_input_edit(tmp_path, example):
+    tool = _tool(tmp_path)
+    path = tmp_path / example["path"]
+    book = load_workbook(path)
+    summary = book["By team"]
+    for row in (3, 4):
+        summary[f"B{row}"] = f'=SUMIF(销售!$B$2:$B$3,销售!$B${6-row}&"",销售!$G$2:$G$3)'
+    book.save(path)
+    saved = path.read_bytes()
+    # The totals happen to match until the user edits the category on a detail row.
+    result = await tool.invoke(example)
+    assert result.success and path.read_bytes() == saved
+    review = " ".join(result.raw_output["acceptance"]["review"])
+    assert all(word in review for word in ("By team", "B3", "销售", "A3", "排序"))
+    book["销售"]["B2"], book["销售"]["B3"] = "A", "B"
+    (tmp_path / "input.csv").write_text("id,team,qty,price,used\n01,B,2,0.3,3\n02,A,5,2.5,1\n")
+    book.save(path)
+    broken = await tool.invoke(example)
+    assert not broken.success and any(i["code"] == "cell_mismatch" for i in broken.raw_output["issues"])
+    for row in (3, 4):
+        summary[f"B{row}"] = f"=SUMIF(销售!$B$2:$B$3,$A{row},销售!$G$2:$G$3)"
+    book.save(path)
+    repaired = await tool.invoke(example)
+    assert repaired.success and "排序" not in str(repaired.raw_output["acceptance"]["review"])
+
+
+@pytest.mark.parametrize("formula,flag", [
+    ("=SUMIFS('销售'!G2:G3,'销售'!B2:B3,'销售'!B3)", True),
+    ("=SUMIF('销售'!B2:B3,'销售'!B3,'销售'!G2:G3)", True),
+    ("=SUMIF('销售'!B2:B3,$A3,'销售'!G2:G3)", False),
+    ('=SUMIF(销售!B2:B3,"销售!B3",销售!G2:G3)', False),
+    ("=SUMIF(销售!B2:B3,Other!B3,销售!G2:G3)", False),
+    ("=SUMIF(销售!B2:B3,销售!B1,销售!G2:G3)", False),
+    ("=SUMIF(销售!B2:B3,销售!B9,销售!G2:G3)", False),
+    ("=SUMIF(销售!B2:B3,销售!A3,销售!G2:G3)", False),
+    ("=SUMIF(销售!B2:B3,销售!B3&$A3,销售!G2:G3)", False),
+])
+def test_only_identifiable_detail_criteria_trigger_editability_review(measured, verifier, formula, flag):
+    path, options, _ = measured
+    book = load_workbook(path)
+    book["By team"]["B3"] = formula
+    book.save(path)
+    report = verifier.verify(options)
+    assert report["status"] == "valid"
+    assert bool(report["business"].get("group_criterion_review")) == flag
+
+
+@pytest.mark.parametrize("formula,error,hint", [
+    ("=CEILING.MATH(C2-E2,1)", "#NAME?", "_xlfn.CEILING.MATH"),
+    ("='销售'C2-'销售'E2", "#VALUE!", "'销售'!C2"),
+    ("=_xlfn.CEILING.MATH(C2-E2,1)", "#NAME?", None),
+    ('=IF(C2=1,"CEILING.MATH(",UNKNOWN())', "#NAME?", None),
+    ("=CEILING.MATH(C2-E2,1)", "#VALUE!", None),
+    ("='销售'!C2-'销售'!E2", "#VALUE!", None),
+])
+def test_calculation_hint_requires_the_matching_error_and_formula(measured, verifier, formula, error, hint):
+    path, options, values = measured
+    book = load_workbook(path)
+    book["销售"]["F2"] = formula
+    book.save(path)
+    values["销售"]["F2"] = error
+    original = path.read_bytes()
+    report = verifier.verify(options)
+    failure = next(i for i in report["issues"] if i["code"] == "formula_error")
+    assert report["status"] == "invalid" and path.read_bytes() == original
+    if hint:
+        assert hint in failure["formula_hint"]
+    else:
+        assert "formula_hint" not in failure
+
+
+@requires_calc
+@pytest.mark.asyncio
 async def test_summary_reference_hint_reaches_agent_and_clears_after_repair(tmp_path, example):
     tool = _tool(tmp_path)
     path = tmp_path / example["path"]
