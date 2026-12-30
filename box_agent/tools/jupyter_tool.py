@@ -2180,7 +2180,7 @@ class JupyterSandboxTool(JobAwareTool):
         # When the embedding app supplies a standalone Python, route the kernel
         # through that subprocess on every platform. This keeps frozen ACP from
         # relying on PyInstaller-bundled ipykernel/data packages.
-        if env._bundled_override or env.standalone:
+        if env._bundled_override or (self.auto_prepare_python and env.standalone):
             return JupyterKernelSession(session_id, workspace, env)
         if IS_FROZEN:
             raise RuntimeError(
@@ -2866,7 +2866,7 @@ class InstallPythonPackagesTool(Tool):
                         if SandboxEnvironment._resolve_python_override(sandbox.runtime_env) is None:
                             return ToolResult(success=False, error="Host Python unavailable. Check local_environment.")
                     env = await sandbox._execution_environment()
-                    if env.standalone:
+                    if sandbox.auto_prepare_python and env.standalone:
                         try:
                             await asyncio.wait_for(
                                 env.ensure_ready(provision=False), timeout=_SANDBOX_PREPARE_TIMEOUT_SECONDS,

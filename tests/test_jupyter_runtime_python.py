@@ -763,6 +763,17 @@ async def test_standalone_preparation_is_atomic_offline_and_reusable(tmp_path, m
     installer.assert_not_called()
 
 
+def test_frozen_standalone_kernel_requires_the_session_to_opt_in(tmp_path, monkeypatch):
+    _clear_python_runtime_env(monkeypatch)
+    monkeypatch.setattr(jupyter_tool, "IS_FROZEN", True)
+    env = SandboxEnvironment(tmp_path, standalone=True)
+    tool = JupyterSandboxTool()
+    with pytest.raises(RuntimeError, match="ISOLATED_KERNEL_UNAVAILABLE"):
+        tool._create_session("managed", tmp_path, env)
+    tool.auto_prepare_python = True
+    assert isinstance(tool._create_session("standalone", tmp_path, env), JupyterKernelSession)
+
+
 @pytest.mark.asyncio
 async def test_first_explicit_install_targets_only_the_standalone_venv(tmp_path, monkeypatch):
     _clear_python_runtime_env(monkeypatch)
