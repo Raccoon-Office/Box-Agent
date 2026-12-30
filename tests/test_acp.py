@@ -3362,16 +3362,16 @@ async def test_rebinding_rejects_concurrent_prompt_and_rebind(tmp_path, monkeypa
     try:
         await asyncio.wait_for(entered.wait(), 5)
         sessions = dict(agent._sessions)
-        for call in (
-            lambda: agent.prompt(**acp_params(SimpleNamespace(
-                sessionId=session.sessionId, prompt=[{"text": "must not run"}],
-            ))),
-            lambda: resume_created_session(agent, session.sessionId, **acp_params(request)),
+        busy = {"code": "SESSION_BUSY", "sessionId": session.sessionId}
+        prompt = SimpleNamespace(sessionId=session.sessionId, prompt=[{"text": "must not run"}])
+        for call, expected_data in (
+            (lambda: agent.prompt(**acp_params(prompt)), {**busy, "promptAccepted": False}),
+            (lambda: resume_created_session(agent, session.sessionId, **acp_params(request)), busy),
         ):
             with pytest.raises(RequestError) as raised:
                 await asyncio.wait_for(call(), 5)
             assert raised.value.code == -32010
-            assert raised.value.data == {"code": "SESSION_BUSY", "sessionId": session.sessionId}
+            assert raised.value.data == expected_data
             assert "being created or rebound" in str(raised.value)
             assert agent._sessions == sessions
         # Reservations are per product session, not a global queue.
