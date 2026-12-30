@@ -130,6 +130,7 @@ proof 视角核验、或有已确认的 P0–P2 被标为 Pre-existing 时，结
 | CLI-only 行为 | 聚焦 CLI 测试或命令输出 + 无 ACP 重复实现的确认 |
 | ACP/runtime 行为 | ACP 测试或真实探针 + stdout/stderr 边界检查 |
 | Tool 行为 | 成功路径、关键失败路径和工作区/权限边界的直接测试 |
+| 新增或修改 LLM 调用、会话绑定或后台队列 | 核对 `generate` / `generate_stream` 的 `session_id` 来源、`turn_id` 复用范围与 `call_kind`。模拟 HTTP 验证内部端点的会话归属和第三方端点的请求头隔离。后台任务覆盖跨会话恢复、并发、重试、模型切换及缺失关联信息时继续调用 |
 | Provider 行为 | wire-format 测试、错误映射、超时/重试和 Secret 暴露检查 |
 | MCP 加载/配置 | loader 测试或明确的手动配置/连接探针 |
 | Memory 行为 | memory 聚焦测试 + 适用时的 config gating 检查 |

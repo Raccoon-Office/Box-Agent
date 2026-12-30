@@ -27,11 +27,13 @@ class QueueModel:
         self.entered = asyncio.Event()
         self.release = asyncio.Event()
         self.extracted, self.consolidations = [], []
+        self.session_ids = []
 
     def for_model(self, *args, **kwargs):
         return self
 
-    async def generate(self, messages, *, call_kind):
+    async def generate(self, messages, *, call_kind, session_id=""):
+        self.session_ids.append(session_id)
         payload = json.loads(messages[1].content)
         if call_kind == "experience_extract":
             name = payload["failed_round"][0]["tool_name"]
@@ -277,6 +279,8 @@ async def test_same_user_sessions_are_fifo_and_other_user_can_finish_while_head_
         model.release.set()
         await asyncio.gather(one.drain(), two.drain())
         assert model.extracted == ["first", "second", "third"]
+        assert model.session_ids == ["one", "one", "two", "two", "two", "two"]
+        assert other_model.session_ids == ["other", "other"]
         assert [len(p["related_observations"]) for p in model.consolidations] == [0, 1, 2]
         assert [j["state"] for j in one.store.jobs()] == ["completed"] * 3
         assert len(one.records.load(None)["facts"]) == 3

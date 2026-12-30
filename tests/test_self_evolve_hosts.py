@@ -123,7 +123,15 @@ async def test_acp_learning_uses_the_selected_endpoint_even_on_a_deferred_switch
     config = config_at(tmp_path)
     config.llm.context_window = 100_000
     loader = loader_at(tmp_path / "skills")
-    original, selected = LearningProvider(), LearningProvider()
+    sessions = []
+
+    class RecordingProvider(LearningProvider):
+        async def generate(self, messages, *args, call_kind="", **kwargs):
+            if call_kind in ("experience_extract", "experience_consolidate"):
+                sessions.append(kwargs.get("session_id"))
+            return await super().generate(messages, *args, call_kind=call_kind, **kwargs)
+
+    original, selected = RecordingProvider(), RecordingProvider()
     original.api_base, selected.api_base = "https://one.invalid/v1", "https://two.invalid/v1"
     adapter = BoxACPAgent(AsyncMock(), config, original, [GetSkillTool(loader)], "BASE", skill_loader=loader)
     try:
@@ -145,6 +153,7 @@ async def test_acp_learning_uses_the_selected_endpoint_even_on_a_deferred_switch
                                          "contextWindow": 100_000, "maxTokens": 1024})
         await runtime.drain()
         assert original.learning == selected.learning == ["experience_extract", "experience_consolidate"]
+        assert state.upstream_session_id and sessions == [state.upstream_session_id] * 4
         second = runtime.store.jobs()[-1]
         assert first["locator"]["learning_route"] != second["locator"]["learning_route"]
         assert ".invalid" not in json.dumps([first["locator"], second["locator"]])

@@ -21,7 +21,7 @@ from .config import SelfEvolveConfig
 from .consolidator import ObservationConsolidator
 from .extractor import FactExtractor, UtilityModel
 from .log_reader import InvalidSource, LogReader
-from .models import PROMPT_VERSION, EvidenceRejected, Scope, digest, wall_clock_ns
+from .models import PROMPT_VERSION, EvidenceRejected, LearningSource, Scope, digest, wall_clock_ns
 from .qa_context import error_windows
 from .skill_documents import SkillDocuments, bind_documents, session_skill_tools
 from .store import ExperienceStore
@@ -394,7 +394,8 @@ class LearningQueue:
                                      session_id=turn.job["session_id"])
 
             results = await ObservationConsolidator(self.records, self.model, self.store).process(
-                job, [], windows=windows, extract=self._extract_group, publish=self.publish, on_learned=on_learned,
+                job, [], source=LearningSource.from_job(turn.job), windows=windows,
+                extract=self._extract_group, publish=self.publish, on_learned=on_learned,
             )
             summary = {"fact_ids": [fid for w in progress["error_windows"].values() for fid in w["fact_ids"]],
                        "observations_saved": len(results), "error_windows": progress["error_windows"],

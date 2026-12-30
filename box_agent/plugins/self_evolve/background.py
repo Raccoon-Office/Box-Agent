@@ -135,6 +135,7 @@ class LearningWorker:
             model = client
             if self._binding is not None:
                 model = self._binding(client)
+                # A worker can serve multiple sessions. Each call gets its IDs from its own closed QA.
                 model.set_request_context(client_info=self._client_info)
                 model.set_auto_model_candidates(self._candidates)
             elif self._owns_client:

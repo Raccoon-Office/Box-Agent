@@ -10,6 +10,7 @@ import sys
 import time
 from dataclasses import asdict, dataclass
 from typing import Any, TypedDict
+from uuid import NAMESPACE_URL, uuid5
 
 EXTRACTOR_VERSION = "tool-error-window-v3"
 PROMPT_VERSION = "self-evolve-tool-errors-v8"
@@ -55,6 +56,23 @@ def canonical(value: Any) -> str:
 
 def digest(*values: Any) -> str:
     return hashlib.sha256(canonical(values).encode()).hexdigest()
+
+
+@dataclass(frozen=True, slots=True)
+class LearningSource:
+    """The validated closed QA owns the request, even when another session recovers it."""
+
+    session_id: str
+    qa_id: str
+
+    @classmethod
+    def from_job(cls, job: dict) -> LearningSource:
+        session_id = job.get("session_id")
+        return cls(session_id.strip() if isinstance(session_id, str) else "", job["qa_id"])
+
+    def turn_id(self, call_kind: str, operation_id: str) -> str:
+        identity = canonical(["box-agent/self-evolve", self.session_id, self.qa_id, call_kind, operation_id])
+        return str(uuid5(NAMESPACE_URL, identity))
 
 
 def log_source_id(scope: dict, session_id: str) -> str:
