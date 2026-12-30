@@ -766,7 +766,8 @@ async def test_native_result_is_report_only_even_if_parent_requests_tools(tmp_pa
 
 
 @pytest.mark.parametrize("permission", ["default", "unrestricted_filesystem", "full_access"])
-async def test_explicit_execution_uses_the_assistants_own_tools_and_permissions(tmp_path, adapter, permission):
+@pytest.mark.parametrize("display", [True, False])
+async def test_explicit_execution_uses_the_assistants_own_tools_and_permissions(tmp_path, adapter, permission, display):
     requests = []
     seen = []
 
@@ -783,6 +784,7 @@ async def test_explicit_execution_uses_the_assistants_own_tools_and_permissions(
 
     conn = Host()
     host = BoxACPAgent(conn, config(tmp_path, adapter, enable_bash=False, enable_file_tools=False), Parent(), [], "system")
+    host._display_updates_enabled = display
     try:
         if permission == "default":
             (tmp_path / "no-modes").touch()
@@ -794,6 +796,7 @@ async def test_explicit_execution_uses_the_assistants_own_tools_and_permissions(
         assert (tmp_path / "task").read_text() == "fix"
         assert (tmp_path / "result").read_text().splitlines() == ["written by adapter"]
         assert "answer native" in seen[0] and "read-only" not in seen[0] and "Do not repeat" in seen[0]
+        assert any(getattr(u.update, "raw_output", None) == {"activity": "edit"} for u in conn.updates) is display
         assert any(getattr(u.update, "status", "") == "completed" and "answer native" in str(u.update.content)
                    for u in conn.updates)
         await host.prompt(session_id=session.session_id, prompt=[text_block("next")])

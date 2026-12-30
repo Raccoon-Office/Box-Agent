@@ -4089,7 +4089,9 @@ class BoxACPAgent:
                     if isinstance(assistant, dict):
                         result = await run_selected_assistant(
                             state.agent.workspace_dir, self._config.tools.codex_acp_path, assistant["id"], task,
-                            ask=partial(_ask_code_assistant, self._conn, session_id), progress=progress,
+                            ask=partial(_ask_code_assistant, self._conn, session_id),
+                            # Before display negotiation, hosts received progress unconditionally.
+                            progress=progress if getattr(self, "_display_updates_enabled", True) else None,
                         )
                     elif isinstance(tool, CodeAssistantTool) and state.grant_store is not None:
                         negotiator = _PermissionNegotiator(self._conn, session_id, state.grant_store)

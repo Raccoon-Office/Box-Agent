@@ -84,7 +84,7 @@ box-agent config --get tools.codex_acp_path
 - 版本 2 必须单独传入非空的 `inputContext.userRequest`。缺少独立原文或内容空白时，宿主收到 `CODE_ASSISTANT_USER_REQUEST_REQUIRED`，不会启动助手或由主模型接手。结构不合法时沿用输入校验错误。
 - Box-Agent 使用本轮用户原始任务和当前项目启动独立的临时 ACP 会话，不附带完整历史、剪贴板、Box-Agent 模型密钥或 MCP 列表。执行方式由助手决定。Codex 适配器收到原始任务时不指定 `INITIAL_AGENT_MODE`，不主动切换模式或自动批准任何操作。
 - Codex 自身的 `session/request_permission` 通过父会话转发，`toolCall._meta.codeAssistant` 标明来源。展示 `title`、`locations`、实际输入和 `options`，原样返回选中的 `optionId` 或 `cancelled`。选项可以有相同的 `kind`。这些选择不写入 Box-Agent 的会话授权。`permissionDenied` 表示曾拒绝或取消操作，Codex 仍可正常返回本轮结果。
-- 通过 `session/update` 的工具事件展示处理状态和最后一条文本回复，最长等待 15 分钟，回复最多 10 万字符。执行活动只发送类别，不回传内部思考或逐条命令输出。`rawOutput` 包含 `mode`、`stopReason`、`permissionDenied` 和 `truncated`。正常返回仅表示对话完成，改动和测试是否成功以实际结果为准。
+- 通过 `session/update` 的工具事件展示处理状态和最后一条文本回复，最长等待 15 分钟，回复最多 10 万字符。支持展示事件协商时，只有启用展示事件的客户端会收到额外的执行进度。进度只发送活动类别，不回传内部思考或逐条命令输出。助手的实际提问和最终结果始终返回。`rawOutput` 包含 `mode`、`stopReason`、`permissionDenied` 和 `truncated`。正常返回仅表示对话完成，改动和测试是否成功以实际结果为准。
 - 显式执行后，主模型本轮仅总结回复，不调用本地工具或继续执行原有目标。执行失败、复用结果或中断后状态未知时同样适用。下一条普通消息沿用原有工具设置。
 - 每条消息使用独立 `turnId`。同一轮传输重试须保留原始选择和输入，已有结果会复用，状态未知时不重发。打开历史仅回放结果。详见[执行记录](SESSION_LOG_FORMAT_CN.md#本轮代码助手的执行记录)。
 
