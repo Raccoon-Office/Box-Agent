@@ -7960,7 +7960,12 @@ class BoxACPAgent:
                 tool_call_id=tool_call_id,
                 payload=payload,
             )
-            await _send_display(tool_call_id, payload, best_effort=True)
+            # A dropped skill receipt must not suspend subsequent turn usage.
+            if self._display_updates_enabled:
+                await self._send(
+                    session_id, turn_id, update_tool_call(tool_call_id, raw_output=payload),
+                    best_effort=True,
+                )
 
         delivered_explicit_names: set[str] = set()
 

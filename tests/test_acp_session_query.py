@@ -11,7 +11,7 @@ from acp.agent.connection import AgentSideConnection
 from acp.connection import Connection
 
 from box_agent.acp.stdio_compat import StdioTransport
-from tests.acp_helpers import acp_params
+from tests.acp_helpers import acp_params, initialize_display_host
 from tests.test_acp_history_edit import CaptureLLM, adapter, edit, request
 
 
@@ -40,6 +40,7 @@ async def test_skill_receipt_failure_preserves_done_event(tmp_path, monkeypatch,
     from box_agent import session_log
 
     host = adapter(tmp_path, CaptureLLM())
+    await initialize_display_host(host)
     usage = []
 
     async def collect(session_id, update, **meta):
@@ -123,6 +124,7 @@ def _skill_host(tmp_path):
 @pytest.mark.parametrize("failed_skill", ["parent", "support"])
 async def test_nonempty_skill_receipt_failure_preserves_live_turn(tmp_path, monkeypatch, failed_skill):
     host, llm = _skill_host(tmp_path)
+    await initialize_display_host(host)
     failed = []
     updates = []
 
@@ -177,7 +179,8 @@ async def test_nonempty_skill_receipt_failure_preserves_live_turn(tmp_path, monk
 
 
 @pytest.mark.asyncio
-async def test_skill_receipts_survive_lost_progress_restart_and_paging(tmp_path, monkeypatch):
+@pytest.mark.parametrize("display_updates", [True, False])
+async def test_skill_receipts_survive_lost_progress_restart_and_paging(tmp_path, monkeypatch, display_updates):
     from box_agent.input_preparation import prepare_user_input
 
     lost = []
@@ -189,11 +192,19 @@ async def test_skill_receipts_survive_lost_progress_restart_and_paging(tmp_path,
             raise OSError("unavailable progress channel")
 
     host, _ = _skill_host(tmp_path)
+    if display_updates:
+        await initialize_display_host(host)
+    else:
+        await host.initialize(1)
     try:
         sid = (await host.new_session(str(tmp_path))).session_id
         host._conn.session_update = drop_progress
         result = await host.prompt(sid, [{"type": "text", "text": "first"}], turnId="T1", selectedSkillNames=["parent"])
-        assert result.stop_reason == "end_turn" and "turn_usage" in lost
+        assert result.stop_reason == "end_turn"
+        if display_updates:
+            assert lost.index("skills_usage") < lost.index("turn_usage")
+        else:
+            assert not lost
         log = host._sessions[sid].agent.session_log
         saved = [e["data"] for e in log.events_of_type("turn/skill_usage")]
         receipts = [row for event in saved for row in event["skillInvocations"]]

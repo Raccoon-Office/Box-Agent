@@ -7,7 +7,7 @@ import pytest
 from box_agent.acp import BoxACPAgent
 from box_agent.config import DEFAULT_CONTEXT_WINDOW, AgentConfig, Config, LLMConfig, ToolsConfig
 from box_agent.schema import Message, StreamEvent, TokenUsage
-from tests.acp_helpers import acp_params
+from tests.acp_helpers import acp_params, initialize_display_host
 from tests.test_acp import CapabilityUsageLLM, DoneLLM, DummyConn, EchoTool, FakeMCPTool
 from tests.test_acp_history_edit import request
 from tests.test_acp_session_query import page
@@ -275,6 +275,7 @@ async def test_partial_usage_only_estimates_missing_display_component(tmp_path, 
             yield StreamEvent(type="finish", finish_reason="stop", usage=usage)
 
     host = make_host(tmp_path, Model(), context_window=128000)
+    await initialize_display_host(host)
     try:
         session = await host.new_session(cwd=str(tmp_path))
         response = await host.prompt(**acp_params(request(session, "Explain the result.", "t1")))
