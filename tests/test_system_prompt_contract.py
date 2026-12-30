@@ -291,6 +291,14 @@ def test_verification_uses_evidence_appropriate_to_the_requested_outcome():
     assert "最多修补" not in workflow
 
 
+def test_verification_reuses_current_output_checks_and_resolves_real_differences():
+    workflow = _prompt().split("<workflow>", 1)[1].split("</workflow>", 1)[0]
+    assert "生成时对成品做过的检查也算在内" in workflow
+    assert "按用户要求和原始数据定位首个差异" in workflow
+    assert "证据已覆盖要求就交付" in workflow
+    assert "不为再次确认而重读文件、重跑测试或另写验证脚本" in workflow
+
+
 def test_runtime_confirmation_is_explicit_and_not_duplicated_in_image_guidance():
     from types import SimpleNamespace
     from box_agent.tools.setup import build_image_generation_prompt
