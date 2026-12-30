@@ -1,5 +1,6 @@
 """Runtime projection failures and in-flight operations against real stdio servers."""
 import asyncio
+from collections import OrderedDict
 import json
 import os
 import sys
@@ -8,7 +9,9 @@ from pathlib import Path
 
 import pytest
 
+from box_agent.plugins import installed
 from box_agent.tools import mcp_apps, mcp_loader, mcp_tool_catalog
+from box_agent.tools.mcp_tool_search import ToolSearchTool
 
 
 ECHO = Path(__file__).resolve().parents[1] / "examples/standard-plugins/standard-echo/echo_server.py"
@@ -780,6 +783,100 @@ async def wait_for_dispatch(root, call):
         await asyncio.sleep(.01)
 
 
+def slow_operation(operation, tool, bound):
+    if operation in {"tool", "failure"}:
+        return tool.execute(text="fail" if operation == "failure" else "completed")
+    if operation == "app":
+        return mcp_loader.call_mcp_app_tool("slow", "echo", {"text": "completed"}, **bound)
+    return mcp_loader.read_mcp_app_resource("slow", tool.mcp_ui_resource_uri, **bound)
+
+
+@pytest.mark.parametrize(("operation", "change"), [
+    ("tool", "uninstall"), ("app", "disable"), ("resource", "replace"), ("tool", "replace"),
+])
+async def test_managed_withdrawal_hides_tools_before_accepted_call_finishes(profile, monkeypatch, operation, change):
+    primary, _ = profile
+    home = primary.parent / "profile"
+    monkeypatch.setenv("BOX_AGENT_HOME", str(home))
+    monkeypatch.setenv("BOX_AGENT_STANDARD_PLUGIN_ROOT", str(home / "plugins"))
+    source = primary.parent / "source"
+    source.mkdir()
+    (source / "plugin.json").write_text('{"name":"sample","version":"1.0.0"}')
+    (source / "slow.py").write_text(SLOW_SERVER, encoding="utf-8")
+    (source / "echo.py").write_bytes(ECHO.read_bytes())
+    write_servers(source / ".mcp.json", {"slow": {
+        "command": "python", "args": ["-I", "${PLUGIN_ROOT}/slow.py", "${PLUGIN_ROOT}/echo.py", "${PLUGIN_DATA}"],
+    }})
+    digest = installed.preview_install(home, source)["digest"]
+    row = installed.install(home, source, digest, activate=True)
+    data = home / "plugins/packages/sample/data"
+    write_servers(primary, {"peer": SERVER})
+    await asyncio.wait_for(mcp_loader.load_mcp_tools_async(str(primary)), 10)
+    tool, = mcp_loader.get_mcp_tools_for_server("slow")
+    bound = {"server_identity": tool.mcp_server_identity, "generation": tool.mcp_generation,
+             "allowed_connector_ids": frozenset()}
+
+    async def refresh():
+        return await asyncio.wait_for(mcp_loader.reconcile_mcp_sources(
+            "standard-plugin", server_names=frozenset({"slow"}),
+        ), 3)
+
+    call = asyncio.create_task(slow_operation(operation, tool, bound))
+    try:
+        await asyncio.wait_for(wait_for_dispatch(data, call), 5)
+        # Transport commands and unreadable files cannot revoke a valid grant.
+        assert (await mcp_loader.disconnect_mcp_server("slow")).get("busy")
+        with monkeypatch.context() as patch:
+            def unavailable(*args):
+                raise PermissionError
+
+            patch.setattr(installed, "_verify", unavailable)
+            failed = await refresh()
+            assert not failed["success"] and not failed.get("busy")
+        assert mcp_loader.get_mcp_tools_for_server("slow") == [tool]
+        if change == "replace":
+            installed.install(home, source, digest, activate=True, replace_digest=row["digest"],
+                              previous_activation=row["activation"])
+        else:
+            installed.set_enabled(home, "sample", False, row["digest"], activation=row["activation"])
+            if change == "uninstall":
+                installed.uninstall(home, "sample", row["digest"])
+        result = await refresh()
+        assert result.get("busy") and not result["results"], result
+        status = next(s for s in mcp_loader.get_mcp_status() if s["name"] == "slow")
+        assert status["state"] == "disabled" and not status["tools"] and "definitionRemoved" not in status
+        assert not mcp_loader.get_mcp_tools_for_server("slow")
+        assert tool not in mcp_loader.get_all_mcp_tools()
+        catalog = mcp_tool_catalog.get_mcp_tool_catalog()
+        assert not any(entry.server_name == "slow" for entry in catalog.snapshot())
+        search = ToolSearchTool(catalog, OrderedDict())
+        found = await asyncio.wait_for(search.execute(server_name="slow"), 2)
+        assert tool.name not in (found.content or "")
+        assert not (await asyncio.wait_for(tool.execute(text="stale"), 2)).success
+        with pytest.raises(mcp_apps.McpAppError, match="APP_SERVER_UNAVAILABLE"):
+            await asyncio.wait_for(mcp_loader.call_mcp_app_tool("slow", "echo", {"text": "stale"}, **bound), 2)
+        with pytest.raises(mcp_apps.McpAppError, match="APP_SERVER_UNAVAILABLE"):
+            await asyncio.wait_for(mcp_loader.read_mcp_app_resource("slow", tool.mcp_ui_resource_uri, **bound), 2)
+        peer, = mcp_loader.get_mcp_tools_for_server("peer")
+        assert (await asyncio.wait_for(peer.execute(text="independent"), 2)).success
+        assert not call.done()
+    finally:
+        (data / "release").touch()
+        reply = await asyncio.wait_for(call, 5)
+    if operation == "tool":
+        assert reply.success and "completed" in reply.content
+    else:
+        assert reply["contents" if operation == "resource" else "content"][0]["text"] == "completed"
+    assert (await refresh())["success"]
+    tools = mcp_loader.get_mcp_tools_for_server("slow")
+    if change == "replace":
+        replacement, = tools
+        assert replacement.standard_binding != tool.standard_binding
+        assert (await replacement.execute(text="new")).success
+    else:
+        assert not tools
+
+
 @pytest.mark.parametrize("operation", ["tool", "app", "resource", "failure"])
 @pytest.mark.parametrize("change", ["remove", "modify"])
 async def test_plugin_switch_leaves_accepted_request_and_peer_live(profile, operation, change):
@@ -793,19 +890,13 @@ async def test_plugin_switch_leaves_accepted_request_and_peer_live(profile, oper
     tool, = mcp_loader.get_mcp_tools_for_server("slow")
     bound = {"server_identity": tool.mcp_server_identity, "generation": tool.mcp_generation,
              "allowed_connector_ids": frozenset()}
-    if operation in {"tool", "failure"}:
-        request = tool.execute(text="fail" if operation == "failure" else "completed")
-    elif operation == "app":
-        request = mcp_loader.call_mcp_app_tool("slow", "echo", {"text": "completed"}, **bound)
-    else:
-        request = mcp_loader.read_mcp_app_resource("slow", tool.mcp_ui_resource_uri, **bound)
 
     async def switch(name):
         return await asyncio.wait_for(mcp_loader.reconcile_mcp_sources(
             "standard-plugin", server_names=frozenset({name}),
         ), 3)
 
-    call = asyncio.create_task(request)
+    call = asyncio.create_task(slow_operation(operation, tool, bound))
     try:
         await asyncio.wait_for(wait_for_dispatch(root, call), 5)
         unchanged = await switch("slow")
