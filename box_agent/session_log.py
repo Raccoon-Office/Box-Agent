@@ -534,6 +534,25 @@ class SessionLog:
         return next((dict(event["data"]) for event in self._events
                      if event["type"] == "turn/binding" and event["data"].get("turn_id") == turn_id), None)
 
+    def code_assistant_receipt(self, turn_id: str) -> dict[str, Any] | None:
+        """Find a pre-input dispatch even if its user/message never committed."""
+        if self._closed or self._failed:
+            raise SessionLogDurabilityError("session log unavailable")
+        for event in reversed(self._events):
+            if event["data"].get("turn_id") != turn_id:
+                continue
+            if event["type"] == "turn/binding":
+                break
+            if event["type"] != "input/code_assistant":
+                continue
+            if event["seq"] >= self._durable_event_count:
+                raise SessionLogDurabilityError("code assistant receipt not committed")
+            # Neither replay a discarded reply nor reuse its turn for a new dispatch.
+            if "history/revise" in self._event_types and not any(e is event for e in self._active_events()):
+                raise ValueError("TURN_ALREADY_ACCEPTED")
+            return deepcopy(event["data"])
+        return None
+
     def has_committed_input(self, input_id: str) -> bool:
         # A retry may arrive on the ACP loop while the writer is inside fsync.
         # Only the successfully flushed prefix can acknowledge the earlier input.

@@ -612,6 +612,40 @@ Linux are unchanged. Rollback is a runtime revert. See the
   and `tests/test_mcp_session_header.py`, `tests/test_web_extract_server.py`,
   and `tests/test_sub_agent_tool.py` for the contract and regression anchors.
 
+## 2026-12-30 — Code assistants in local code sessions
+
+[Code assistants](../INTEGRATION.md#委托本机-codex) add optional
+`codeAssistantVersions` and a one-message `codeAssistant` selection.
+Older hosts can omit both. Reject a malformed selection before binding the
+turn ID so the parent cannot take over a task intended for the assistant.
+Explicit selections store `code_assistant_tool`
+with the original input so history can replay results without resending tasks.
+Bind the selected assistant to the turn ID. Flush an `input/code_assistant`
+receipt before a possible dispatch and its outcome before notifying the host.
+A retry with an unfinished receipt reports an unknown outcome without resending.
+If automatic recovery finds no dispatch receipt for a v2 turn, record a local
+reply and end the turn. Neither the parent nor the assistant starts work.
+Utility and device expert sessions do not advertise local code assistants.
+Only the active user profile or an explicit host setting can choose the
+adapter. Ignore executable paths in working-directory configuration before
+registering tools, advertising capabilities or starting an assistant.
+An explicit v2 choice in a local code prompt delegates the original task
+directly to the configured ACP assistant at any Box permission level. Require
+non-empty `inputContext.userRequest` instead of forwarding mixed host text.
+The parent reports the result without local tools or goal continuation, even
+if execution failed or its outcome is unknown. The assistant owns edits,
+commands, permissions and credentials. Do not add a second approval, force
+a sandbox profile, or reapply the resulting edits.
+Forward the assistant's own questions with the exact option IDs. Box file
+guards and deletion backups do not apply to commands executed by Codex.
+The v1 string remains a separately confirmed read-only review. A model
+proposal requires a user choice and cannot assert that a choice was made.
+To disable, remove the host adapter setting and explicit path, then restart.
+[PR #602](https://github.com/Raccoon-Office/Box-Agent/pull/602) needs a paired
+host for v2. Display negotiation covers optional activity only. Actual tool
+results and provider questions always pass through. Check
+`tests/test_codex_tool.py` and `tests/test_cli_config.py`.
+
 ## Structured input and selection ownership (PR #246)
 
 - Agent validates and projects `input_context`, `selection_context`, and `database_context` for normal prompts, history edits, and injections. Source facts are data, not tool authorization; selection guidance distinguishes questions from requested edits.
@@ -855,6 +889,7 @@ decision, read those entries together.
 | Windows ACP console interrupts | `run_acp_server`, `bash_tool.py`, `jupyter_tool.py` | Pipe-hosted Windows ACP ignores console Ctrl+C/Break via Win32 `SetConsoleCtrlHandler` + `SIG_IGN`; shell and kernel children get their own hidden console (`CREATE_NO_WINDOW`). | Runtime-only; no host contract change. | [Console interrupts](#windows-acp-console-interrupts) |
 | Session reasoning and hosted thinking | `llm/reasoning.py`, `model_profiles.py`, `reasoning_effort`, `raccoon_thinking_level`, `raccoonThinkingModels` | PR #257 adds isolated native effort and capability-gated hosted preferences; utilities retain disabled policy and unmanaged entries retain native routing. | Companion record precedes implementation; coordinates host/backend/runtime adoption and rollback, without changing existing data. | [PR #257 contract and rollout](#five-level-session-reasoning-and-unified-hosted-thinking-pr-257) |
 | Product directory access | `PermissionEngine`, `shell_inspection.py`, `BOX_AGENT_CLIENT_ROOT`, `BOX_AGENT_CLIENT_DATA_ROOT`, restricted ACP | Actual product roots default to read/write; Bash product symlink traversal is accepted while canonical file checks and recognized builtin Skill write guards remain. | Supersedes physical containment for Bash product access; paired desktop path propagation and runtime rollout remain separate. | [PR #264](#product-directory-defaults-and-bash-traversal-pr-264) |
+| Local code assistants | `codeAssistant`, `code_assistant_tool.py`, `acp_assistant.py` | Explicit v2 tasks use the assistant’s own tools and permissions. The parent reports the outcome. | Requires original input and a compatible host. Preserves v1 review. | [PR #602](#2026-12-30--code-assistants-in-local-code-sessions) |
 | ACP structured input | `input_context.py`, `selection_context`, `database_context`, history edit, `_inject` | Agent validates and projects host facts; semantic context participates in idempotency without granting tool access. | Paired host contract; prompts without new context retain their fingerprint. | [PR #246](#structured-input-and-selection-ownership-pr-246) |
 | Session/output directories | `params.cwd`, `artifact_mode`, `artifact_root_dir`, `BOX_AGENT_OUTPUT_DIR`, artifact scan, PPT, research | Session cwd is stable; legacy path selectors warn and are ignored; General-mode task folders are model-created file organization only. | Supersedes fixed per-session output-root behavior. | [2026-09-09 cwd-owned task organization](#2026-09-09--cwd-owned-task-organization-and-legacy-output-root-deprecation) |
 | Artifact transaction inputs and truncated replies | `artifact_publication.py`, `tools/engine/artifact_results.py`, `publish_artifact_tool.py`, `.box-agent-staging`, `loop_guards.py`, `truncation_continuation_text` | Root staging inputs never become deliverables; final committed paths use normal ownership rules. Runtime user-role continuation follows the received tail; complete last-line ASCII markers/paths suppress normal-stop truncation retries. | Hardens existing publication and truncation recovery; explicit length recovery remains unchanged. | [PR #212 boundaries and proof](#2026-10-14--transaction-staging-and-truncation-continuation-pr-212) |
