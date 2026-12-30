@@ -122,9 +122,22 @@ def test_system_prompt_lets_the_model_choose_a_task_directory():
     assert "新建交付物前，先用 `search_files` 查看 cwd" in prompt
     assert "默认用 cwd" in prompt
     assert "只有较多无关文件时才建语义化任务目录" in prompt
-    assert "产物、素材、中间文件、QA 均放其中" in prompt
+    assert "交付物、运行依赖和需保留的 QA 报告" in prompt
     assert "cwd 空、文件少或均属本任务时直接使用 cwd" in prompt
     assert "PPT 与深度研究共用该目录" in prompt
+
+
+@pytest.mark.parametrize("tools", [None, {"bash"}, {"execute_code", "read_file"}])
+def test_candidate_assets_use_managed_scratch_without_closeout_deletes(tools):
+    prompt = resolve_capability_placeholders(_raw_prompt(), tools)
+
+    assert "产物、素材、中间文件、QA 均放其中" not in prompt
+    assert "候选素材" in prompt and "$BOX_AGENT_SCRATCH_DIR" in prompt
+    assert "由运行时回收" in prompt
+    assert "选定的素材先复制到任务目录再引用" in prompt
+    assert "不为整理目录主动删除文件或申请删除权限" in prompt
+    assert "确需删除时单独执行" in prompt
+    assert "用户明确要求删除交付物或其依赖时，先说明具体影响" in prompt
 
 
 def test_system_prompt_distinguishes_missing_attachments_from_explicit_paths():

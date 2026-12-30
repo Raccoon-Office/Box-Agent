@@ -902,7 +902,10 @@ class WriteTool(FileChangeReceiptMixin, Tool):
                 "temporary": {
                     "type": "boolean",
                     "default": False,
-                    "description": "On the final chunk, explicitly mark a new disposable file for later approval-free exact rm. Does not grant cleanup rights over existing files or published deliverables.",
+                    "description": (
+                        "On the final chunk, mark a new disposable file as intermediate. "
+                        "This does not schedule deletion or grant cleanup rights over existing files or published deliverables."
+                    ),
                 },
                 "cancel": {
                     "type": "boolean",

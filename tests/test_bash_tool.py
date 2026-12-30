@@ -1477,6 +1477,17 @@ def test_posix_description_uses_injected_python(monkeypatch):
     assert '"${BOX_AGENT_PYTHON:-python3}" -u -m http.server' not in description
 
 
+@pytest.mark.parametrize("system", ["Linux", "Windows"])
+def test_shell_guides_temporary_downloads_and_separate_deletes(monkeypatch, system):
+    monkeypatch.setattr(bash_tool_module.platform, "system", lambda: system)
+    monkeypatch.setattr(bash_tool_module, "bundled_win_bash", lambda: None)
+    scratch = "$env:BOX_AGENT_SCRATCH_DIR" if system == "Windows" else "$BOX_AGENT_SCRATCH_DIR"
+    description = BashTool().description
+    assert f'Use "{scratch}" when available' in description
+    assert "Leave cleanup to the runtime" in description
+    assert "Run required deletions separately" in description
+
+
 @pytest.mark.parametrize("system", ["Darwin", "Linux", "Windows"])
 def test_model_schemas_explain_strings_encoding_only_on_macos(monkeypatch, system):
     monkeypatch.setattr(bash_tool_module.platform, "system", lambda: system)

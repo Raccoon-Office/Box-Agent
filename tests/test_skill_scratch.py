@@ -538,6 +538,42 @@ async def test_qa_scratch_outputs_are_reclaimed_without_removing_retained_qa(
 
 
 @pytest.mark.asyncio
+async def test_only_selected_assets_need_to_survive_scratch_cleanup(tmp_path, posix_shell):
+    from box_agent.tools.permissions import CapabilityPolicy, PermissionEngine
+
+    workspace = tmp_path / "project"
+    assets = workspace / "任务 目录" / "assets"
+    assets.mkdir(parents=True)
+    existing = assets / "old-candidate.jpg"
+    existing.write_bytes(b"user image")
+    tools = []
+    config = Config(llm=LLMConfig(api_key="test-key"), agent=AgentConfig(), tools=ToolsConfig(enable_sub_agent=False))
+    scratch = add_workspace_tools(
+        tools, config, workspace, allow_full_access=False,
+        permission_engine=PermissionEngine(CapabilityPolicy(), workspace),
+    )
+    shell = next(tool for tool in tools if tool.name == "bash")
+    result = await shell.execute(
+        command='printf unused > "$BOX_AGENT_SCRATCH_DIR/unused.jpg" && '
+        'printf chosen > "$BOX_AGENT_SCRATCH_DIR/chosen.jpg" && '
+        'cp "$BOX_AGENT_SCRATCH_DIR/chosen.jpg" "任务 目录/assets/cover.jpg"'
+    )
+    assert result.success, result.error
+    assert result.permission_request is None
+    assert (scratch.path / "unused.jpg").exists()
+
+    blocked = await shell.execute(command="rm -f '任务 目录/assets/old-candidate.jpg'; printf checked")
+    assert blocked.permission_request["requested_scope"] == "dangerous_command"
+    assert "checked" not in blocked.stdout
+    assert (await shell.execute(command="printf checked")).stdout == "checked"
+
+    cleanup_skill_scratch_dir(scratch)
+    assert not (scratch.path / "unused.jpg").exists()
+    assert existing.read_bytes() == b"user image"
+    assert (assets / "cover.jpg").read_bytes() == b"chosen"
+
+
+@pytest.mark.asyncio
 async def test_scratch_failure_logs_diagnostics_once_and_recovery(tmp_path, monkeypatch, caplog):
     import errno
     import logging
