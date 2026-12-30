@@ -85,7 +85,7 @@ from box_agent.acp.session_deletion import (
     ChildSessionError, collect_session_tree, collect_workspace_sessions, remove_session_tree,
 )
 from box_agent.acp.session_query import (
-    _DEVICE_INPUT_KINDS, _DEVICE_RUNTIME_INPUT_KINDS, _encoded_handle, _handle,
+    _encoded_handle, _handle,
     history_page, history_updates, list_saved, replay_anchors, replay_skill_usage, replay_tool_identities,
 )
 from box_agent.acp.session_protocol import (
@@ -251,7 +251,9 @@ from box_agent.acp.wire_fields import (
 )
 from box_agent.task_context import TaskContext, new_turn_id, normalize_task_id, uuid7
 from box_agent.session_continuation import import_continuation_images, parse_session_continuation
-from box_agent.session_history import prompt_fingerprint, revision_request, revise_agent_history
+from box_agent.session_history import (
+    DEVICE_INPUT_KINDS, DEVICE_RUNTIME_INPUT_KINDS, prompt_fingerprint, revision_request, revise_agent_history,
+)
 from box_agent.input_context import normalize_input_context, original_request, project_input_context
 from box_agent.input_resources import normalize_file_inputs
 from box_agent.task_registry import (
@@ -5131,16 +5133,22 @@ class BoxACPAgent:
     async def _revise_session_history(
         self, params: PromptRequest, state: SessionState, edit: Any, context: dict[str, Any],
     ) -> SessionState:
-        if not isinstance(edit, dict) or set(edit) != {"target_turn_id", "expected_revision_id"}:
+        if (not isinstance(edit, dict)
+                or set(edit) - {"last_turn_only"} != {"target_turn_id", "expected_revision_id"}
+                or not isinstance(edit.get("last_turn_only", False), bool)):
             raise ValueError("INVALID_HISTORY_REVISION")
         log_store = state.agent.session_log
         if log_store is None:
             raise ValueError("HISTORY_LOG_UNAVAILABLE")
         turn_id = _meta_string(getattr(params, "field_meta", None) or {}, "turn_id")
+        last_only = edit.get("last_turn_only", False)
+        if last_only and (state._prompt_in_progress or state.turn_active or state.run_handle.is_active):
+            raise ValueError("HISTORY_REVISION_CONFLICT")
+
         def checked_revision():
             return revision_request(
                 list(log_store.events), target_turn_id=edit["target_turn_id"], turn_id=turn_id,
-                expected_revision_id=edit["expected_revision_id"],
+                expected_revision_id=edit["expected_revision_id"], last_turn_only=last_only,
                 fingerprint=prompt_fingerprint(params.prompt, context),
             )
         checked_revision()
@@ -5495,7 +5503,7 @@ class BoxACPAgent:
             state.continuation_applied = True
         input_kind = prepared_input.get("kind")
         runtime_input = (
-            device_wake or input_kind in _DEVICE_RUNTIME_INPUT_KINDS
+            device_wake or input_kind in DEVICE_RUNTIME_INPUT_KINDS
             or (input_kind == "device_delegation_continuation" and user_decision_response is not None
                 and user_decision_response["trigger"] == "timeout")
         )
@@ -5509,7 +5517,7 @@ class BoxACPAgent:
                 assistant_receipt = await run_session_write(store, store.code_assistant_receipt, turn_id)
             if assistant_receipt is None and (
                 not state.is_local_code_session or runtime_input
-                or input_kind in _DEVICE_INPUT_KINDS or user_decision_response
+                or input_kind in DEVICE_INPUT_KINDS or user_decision_response
                 or any(prompt_meta.get(k) for k in (
                     "auto_recovery", "scheduleTaskId", "billing_resume", "sourceDeviceId", "cloudHandoff",
                     "connector_continuation", "component_continuation", "history_edit",
@@ -5872,7 +5880,7 @@ class BoxACPAgent:
                 state.grant_store.code_assistant_blocked = True
         if state.device_delegations is not None:
             source_device = _meta_string(prompt_meta, "sourceDeviceId")
-            interactive = (not runtime_input and input_kind not in _DEVICE_INPUT_KINDS
+            interactive = (not runtime_input and input_kind not in DEVICE_INPUT_KINDS
                            and not any(prompt_meta.get(k) for k in ("auto_recovery", "scheduleTaskId", "billing_resume")))
             state.device_delegations.bind_grant_turn(
                 turn_id, source_device if interactive else "",
@@ -5890,7 +5898,7 @@ class BoxACPAgent:
             title_input = None
             if state.auto_title_pending:
                 prepared_input["policy"]["session_title"] = "deferred"
-                if (not self._closing and input_kind not in _DEVICE_INPUT_KINDS and not cloud_handoff
+                if (not self._closing and input_kind not in DEVICE_INPUT_KINDS and not cloud_handoff
                         and not user_decision_response and not prompt_meta.get("auto_recovery")
                         and not prompt_meta.get("history_edit")):
                     files = context.get("files") or []

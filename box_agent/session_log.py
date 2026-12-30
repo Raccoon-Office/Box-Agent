@@ -637,6 +637,12 @@ def _read_log_events(
     return events, committed_end
 
 
+def is_display_append(event: dict[str, Any], compaction_format: int | None) -> bool:
+    """Exclude replacements and derived copies from the original display stream."""
+    return (compaction_format != 1 and event["type"] in _SURFACE_MESSAGE_TYPES
+            and event.get("surfaceOp") == "append" and not event["data"].get("surfaceDerived"))
+
+
 def display_history(
     events: list[dict[str, Any]], *, checkpoint: Callable[[], None] | None = None,
 ) -> list[tuple[int, Message, dict[str, Any]]]:
@@ -652,8 +658,7 @@ def display_history(
         compaction_format = _compaction_format(event, compaction_format)
         if kind == "surface/reset":
             history.clear()
-        elif (compaction_format != 1 and kind in _SURFACE_MESSAGE_TYPES
-              and event.get("surfaceOp") == "append" and not data.get("surfaceDerived")):
+        elif is_display_append(event, compaction_format):
             data = deepcopy(data)
             payload = data if kind == "user/message" else data["message"]
             if payload.get("compaction_node") is None and not device_wake_turn_id(kind, data):

@@ -18,7 +18,9 @@ from box_agent.acp.debug_logger import acp_logger as log
 from box_agent.acp.session_title import saved_title
 from box_agent.image_store import SessionImageStore
 from box_agent.schema import Message
-from box_agent.session_history import current_revision, device_wake_turn_id, effective_events
+from box_agent.session_history import (
+    DEVICE_INPUT_KINDS, current_revision, device_wake_turn_id, effective_events, is_user_prompt,
+)
 from box_agent.session_log import (
     TOOL_OUTCOME_UNKNOWN, _normalize_cwd, display_history, read_session_snapshot, session_directory,
 )
@@ -26,8 +28,6 @@ from box_agent.user_paths import state_path
 
 RootResolver = Callable[[str], Path]
 
-_DEVICE_RUNTIME_INPUT_KINDS = {"device_delegation"}
-_DEVICE_INPUT_KINDS = _DEVICE_RUNTIME_INPUT_KINDS | {"device_delegation_continuation"}
 _INVOCATION_FIELDS = (
     "invocationId", "skillName", "status", "activationSource", "usageRole", "dependencyOf",
     "skillVersion", "skillSource", "instructionDigest", "contextExpertId", "contextTeamId",
@@ -99,7 +99,7 @@ def replay_anchors(session_id, events, history, replay_device_inputs, checkpoint
         if checkpoint is not None:
             checkpoint()
         facts = message.input_facts or {}
-        delegated = facts.get("kind") in _DEVICE_INPUT_KINDS
+        delegated = facts.get("kind") in DEVICE_INPUT_KINDS
         if message.role == "user" and facts.get("kind") != "user_supplement" and (
             message.source == "user" or delegated
         ):
@@ -218,7 +218,7 @@ def history_updates(seq, message, saved_data, replay_device_inputs, replay_turn_
     record = message.input_facts or {}
     origin_kind = record.get("kind") if replay_device_inputs else None
     if message.role == "user" and (
-        message.source == "user" or origin_kind in _DEVICE_INPUT_KINDS
+        message.source == "user" or origin_kind in DEVICE_INPUT_KINDS
     ):
         record = message.input_facts
         blocks = record["blocks"] if record else [{"type": "text", "text": str(message.content)}]
@@ -289,7 +289,7 @@ def history_updates(seq, message, saved_data, replay_device_inputs, replay_turn_
             update.field_meta["toolOutcomeUnknown"] = True
         if message.input_facts and message.input_facts.get("kind") == "user_supplement":
             update.field_meta.update(inputKind="user_supplement", inputId=message.input_facts["id"])
-        elif origin_kind in _DEVICE_INPUT_KINDS:
+        elif origin_kind in DEVICE_INPUT_KINDS:
             update.field_meta.update(inputKind=origin_kind, inputSource=message.source,
                                      inputId=message.input_facts["id"])
             update.field_meta["deviceDelegation"] = message.input_facts["deviceDelegation"]
@@ -316,8 +316,7 @@ def _timestamp(ms: int) -> str:
 
 
 def _is_prompt(message: Message) -> bool:
-    return (message.role == "user" and message.source == "user"
-            and (message.input_facts or {}).get("kind") not in _DEVICE_INPUT_KINDS | {"user_supplement"})
+    return is_user_prompt(message.role, message.source, message.input_facts)
 
 
 def _query_root(root_for: RootResolver, session_id: str) -> Path:

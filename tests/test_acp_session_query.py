@@ -1109,9 +1109,18 @@ async def test_history_wire_is_read_only_during_prompt_and_rejection_is_local(tm
         with pytest.raises(RequestError, match="HISTORY_CURSOR_NOT_FOUND"):
             await call("session/resume", query)
         assert host._sessions[first] is state and state._prompt_in_progress
+        regeneration = {
+            "sessionId": first, "prompt": [{"type": "text", "text": "go"}],
+            "_meta": {"turnId": "replacement", "historyEdit": dict(edit("test-turn"), lastTurnOnly=True)},
+        }
+        with pytest.raises(RequestError, match="HISTORY_REVISION_CONFLICT"):
+            await call("session/prompt", regeneration)
+        assert not pending.done()
         assert (await prompt(peer))["stopReason"] == "end_turn"
         release.set()
         assert (await pending)["stopReason"] == "end_turn"
+        replaced = await call("session/prompt", regeneration)
+        assert replaced["_meta"]["historyRevisionId"] == "replacement"
     finally:
         release.set()
         await host.aclose()
@@ -1564,6 +1573,172 @@ async def test_overlapping_pages_and_failed_send_preserve_running_model_ids(tmp_
         release.set()
         proceed.set()
         await asyncio.gather(*tasks, return_exceptions=True)
+        await host.aclose()
+
+
+@pytest.mark.asyncio
+async def test_regenerate_only_replaces_current_tail(tmp_path):
+    llm = CaptureLLM()
+    host = adapter(tmp_path, llm)
+    try:
+        session = await host.new_session(cwd=str(tmp_path))
+        for tid in ("T1", "T2"):
+            await host.prompt(**acp_params(request(session, "same question", tid)))
+        stale = dict(edit("T1"), lastTurnOnly=True)
+        with pytest.raises(RequestError, match="HISTORY_REVISION_CONFLICT"):
+            await host.prompt(**acp_params(request(session, "same question", "stale", stale)))
+        for old, new, rev in (("T2", "T3", "initial"), ("T3", "T4", "T3")):
+            replace = dict(edit(old, rev), lastTurnOnly=True)
+            await host.prompt(**acp_params(request(session, "same question", new, replace)))
+            assert str(llm.requests[-1]).count("generated-answer") == 1
+            info, updates = await page(host, tmp_path, session.sessionId)
+            assert info["historyRevisionId"] == new
+            assert [u["_meta"]["turnId"] for u in updates
+                    if u["sessionUpdate"] == "user_message_chunk"] == ["T1", new]
+    finally:
+        await host.aclose()
+
+
+@pytest.mark.asyncio
+async def test_regenerate_uses_last_visible_prompt_after_binding_only_restart(tmp_path):
+    from tests.acp_helpers import resume_created_session
+
+    llm = CaptureLLM()
+    host = adapter(tmp_path, llm)
+    try:
+        session = await host.new_session(cwd=str(tmp_path))
+        sid = session.sessionId
+        await host.prompt(**acp_params(request(session, "keep", "T1")))
+        await host.prompt(**acp_params(request(session, "replace", "T2")))
+        log = host._sessions[sid].agent.session_log
+        # Stop immediately after bind_input, before the user message is saved.
+        log.append("turn/binding", {"turn_id": "T3", "input_fingerprint": "pending"})
+        log.flush()
+        await host.aclose()
+        host = adapter(tmp_path, llm)
+        session = await resume_created_session(host, sid, cwd=str(tmp_path))
+        log = host._sessions[sid].agent.session_log
+        _, updates = await page(host, tmp_path, sid, count=1)
+        assert {u["_meta"]["turnId"] for u in updates} == {"T2"}
+        before = log.path.read_bytes()
+        for target in ("T3", "T1"):
+            with pytest.raises(RequestError, match="HISTORY_REVISION_CONFLICT"):
+                await host.prompt(**acp_params(request(
+                    session, "replace", "T4", dict(edit(target), lastTurnOnly=True),
+                )))
+        assert log.path.read_bytes() == before
+        assert len(llm.requests) == 2
+        await host.prompt(**acp_params(request(session, "replace", "T4", dict(edit("T2"), lastTurnOnly=True))))
+        info, updates = await page(host, tmp_path, sid)
+        assert info["historyRevisionId"] == "T4"
+        assert [u["_meta"]["turnId"] for u in updates
+                if u["sessionUpdate"] == "user_message_chunk"] == ["T1", "T4"]
+        assert str(llm.requests[-1]).count("generated-answer") == 1
+        assert log.path.read_bytes().startswith(before)
+    finally:
+        await host.aclose()
+
+
+def test_regenerate_uses_page_prompt_rules():
+    from box_agent.acp.session_query import _is_prompt
+    from box_agent.session_history import revision_request
+    from box_agent.session_log import display_history
+
+    def user(seq, tid, kind=None, **extra):
+        return {"seq": seq, "type": "user/message", "surfaceOp": "append",
+                "data": {"role": "user", "content": tid, "input_facts": {"id": tid, "kind": kind}, **extra}}
+
+    events = [
+        {"seq": 0, "type": "turn/binding", "data": {"turn_id": "T1"}},
+        user(1, "T1"), user(2, "S1", "user_supplement"), user(3, "runtime", source="runtime"),
+        user(4, "device", "device_delegation_continuation"), user(5, "copy", surfaceDerived=True),
+        {"seq": 6, "type": "compaction/summary", "data": {}},
+        user(7, "legacy-copy"),
+        {"seq": 8, "type": "compaction/end", "data": {}},
+        {"seq": 9, "type": "turn/binding", "data": {"turn_id": "T2"}},
+        {"seq": 10, "type": "turn/binding", "data": {"turn_id": "T3"}},
+    ]
+    assert [m.input_facts["id"] for _, m, _ in display_history(events) if _is_prompt(m)] == ["T1"]
+    args = dict(target_turn_id="T1", turn_id="T4", expected_revision_id="initial", fingerprint="same")
+    assert revision_request(events, **args, last_turn_only=True)["restore_through_seq"] == -1
+    for tail in [
+        user(11, "T3"), {"type": "turn/start"}, {"type": "tool/call"}, {"type": "surface/reset"},
+        {"type": "device/wake_started", "data": {"turnId": "wake"}},
+    ]:
+        history = [*events, {"seq": 11, "data": {}, **tail}]
+        with pytest.raises(ValueError, match="HISTORY_REVISION_CONFLICT"):
+            revision_request(history, **args, last_turn_only=True)
+        assert revision_request(history, **args)["restore_through_seq"] == -1
+
+
+@pytest.mark.parametrize("kind, data", [
+    ("turn/binding", {"turn_id": "T3"}),
+    ("device/wake_started", {"turnId": "T3"}),
+    ("user/message", {"source": "runtime", "input_facts": {"kind": "device_wake", "id": "T3"}}),
+])
+def test_regenerate_retry_checks_new_turns_but_not_metadata(kind, data):
+    from box_agent.session_history import revision_request
+
+    args = dict(target_turn_id="T1", turn_id="T2", expected_revision_id="initial", fingerprint="same")
+    events = [
+        {"seq": 0, "type": "turn/binding", "data": {"turn_id": "T1"}},
+        {"seq": 1, "type": "user/message", "surfaceOp": "append",
+         "data": {"role": "user", "content": "original", "input_facts": {"id": "T1"}}},
+    ]
+    revision = revision_request(events, **args, last_turn_only=True)
+    events.append({"seq": 2, "type": "history/revise", "data": revision})
+    events.append({"seq": 3, "type": "turn/duration", "data": {"turnId": "T1", "durationMs": 10}})
+    assert revision_request(events, **args, last_turn_only=True) == revision
+    events.append({"seq": 4, "type": kind, "data": data})
+    with pytest.raises(ValueError, match="HISTORY_REVISION_CONFLICT"):
+        revision_request(events, **args, last_turn_only=True)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("intervening", [False, True])
+async def test_regenerate_retry_after_revision_commit(tmp_path, intervening):
+    from box_agent.session_history import prompt_fingerprint, revision_request, revise_agent_history
+    from tests.acp_helpers import resume_created_session
+
+    llm = CaptureLLM()
+    host = adapter(tmp_path, llm)
+    try:
+        session = await host.new_session(cwd=str(tmp_path))
+        sid = session.sessionId
+        await host.prompt(**acp_params(request(session, "original", "T1")))
+        retry = request(session, "original", "T2", dict(edit("T1"), lastTurnOnly=True))
+        # Simulate a restart after history/revise but before T2's turn/binding.
+        agent = host._sessions[sid].agent
+        revision = revision_request(
+            list(agent.session_log.events), target_turn_id="T1", turn_id="T2",
+            expected_revision_id="initial", fingerprint=prompt_fingerprint(retry.prompt),
+            last_turn_only=True,
+        )
+        await revise_agent_history(agent, revision)
+        await host.aclose()
+        host = adapter(tmp_path, llm)
+        session = await resume_created_session(host, sid, cwd=str(tmp_path))
+        log = host._sessions[sid].agent.session_log
+        if intervening:
+            await host.prompt(**acp_params(request(session, "later", "T3")))
+            before = log.path.read_bytes()
+            with pytest.raises(RequestError, match="HISTORY_REVISION_CONFLICT") as caught:
+                await host.prompt(**acp_params(retry))
+            assert caught.value.code == -32011
+            assert caught.value.data["historyRevisionId"] == "T2"
+            assert log.path.read_bytes() == before
+        else:
+            await host.prompt(**acp_params(retry))
+        assert len(llm.requests) == 2
+        assert len(list(log.events_of_type("history/revise"))) == 1
+        await host.prompt(**acp_params(request(session, "next", "T4")))
+        _, updates = await page(host, tmp_path, sid)
+        visible = [(u["_meta"]["turnId"], u["content"]["text"]) for u in updates
+                   if u["sessionUpdate"] == "user_message_chunk"]
+        assert visible == [("T3", "later") if intervening else ("T2", "original"), ("T4", "next")]
+        assert [m.content.splitlines()[0] for m in llm.requests[-1]
+                if m.role == "user" and m.source == "user"] == [text for _, text in visible]
+    finally:
         await host.aclose()
 
 

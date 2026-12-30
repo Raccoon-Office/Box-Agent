@@ -189,3 +189,17 @@ SH 历史分页统一调用 `session/resume`，通过 ACP V1 的 `params._meta.r
 实时对话结束后，前端可以从 `session/prompt` 最终响应的 `result._meta.messageDisplay.durationMs` 获取本次请求耗时（毫秒）。Box-Agent 将同一个耗时作为可选的 `turn/duration` 回执保存。历史回放时，前端按 `turnId` 从该轮首个用户消息块的 `update._meta.durationMs` 读取耗时。运行中或缺少有效回执时省略该字段。
 
 - **验收要点**：刷新、跨页和实例重启后耗时仍对应正确轮次，历史编辑后不混入已替换轮次的数据。保持查询只读，兼容忽略新增字段的客户端。
+
+### 重新回答最后一个问题
+
+SH Web 在原会话内复用原始问题和资源，生成新的 `turnId`，通过 `session/prompt` 发送以下元数据。
+
+```json
+{"_meta":{"turnId":"T3","historyEdit":{"targetTurnId":"T2","expectedRevisionId":"initial","lastTurnOnly":true}}}
+```
+
+`expectedRevisionId` 使用会话当前的修订版本。普通追加不会改变修订版本，因此 Box-Agent 还会检查目标是否仍为有效历史的最后一轮。已有任务运行或目标过期时返回 `HISTORY_REVISION_CONFLICT`，前端核对历史，不自动追加问题。
+
+末轮以历史分页中最后一个用户主动提问为准，且必须能关联到唯一的 `turn/binding`。实例中断后，只有绑定、没有输入或执行记录的尾部请求不占用末轮，也不能作为替换目标。若后续已开始执行或有工具调用记录，即使尚无可见问题，也拒绝回退。重试已经提交的修订时，仍保留对后续新绑定的冲突检查。
+
+前端在流式生成期间预览替换，确认修订后更新列表和分页游标。明确拒绝修订时恢复原内容。Session Log 保留原始记录，模型上下文和历史回放使用修订后的有效历史。不传 `lastTurnOnly` 时保留原有历史编辑语义。

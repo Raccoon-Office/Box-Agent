@@ -62,7 +62,7 @@ _FIELDS = {
     "request.envContext.runtimes.node": "node_modules",
     "request.llmBinding": "max_tokens context_window routing_mode profile_id profile_revision auto_routing",
     "request.planApproval": "request_id plan_id",
-    "request.historyEdit": "target_turn_id expected_revision_id",
+    "request.historyEdit": "target_turn_id expected_revision_id last_turn_only",
     "request.sessionContinuation": (
         "schema_version product_session_id source_session_id source_task_id target_task_id"
     ),

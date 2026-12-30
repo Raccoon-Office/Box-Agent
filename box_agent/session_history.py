@@ -11,6 +11,16 @@ if TYPE_CHECKING:
     from .agent import Agent
 
 
+DEVICE_RUNTIME_INPUT_KINDS = {"device_delegation"}
+DEVICE_INPUT_KINDS = DEVICE_RUNTIME_INPUT_KINDS | {"device_delegation_continuation"}
+_NON_PROMPT_KINDS = DEVICE_INPUT_KINDS | {"user_supplement"}
+
+
+def is_user_prompt(role: str, source: str, facts: dict[str, Any] | None) -> bool:
+    """A question that starts a page-visible turn, including attachment-only prompts."""
+    return role == "user" and source == "user" and (facts or {}).get("kind") not in _NON_PROMPT_KINDS
+
+
 def legacy_device_wake_id(source: str | None, facts: dict[str, Any] | None) -> str | None:
     if source == "runtime" and facts and facts.get("kind") == "device_wake":
         return facts.get("id")
@@ -66,9 +76,47 @@ def current_revision(events: list[dict[str, Any]]) -> str:
                  if event["type"] == "history/revise"), "initial")
 
 
+def _revision_anchor(events: list[dict[str, Any]], target: str, last_only: bool) -> int:
+    from .session_log import _compaction_format, is_display_append
+
+    anchor = None
+    bound = None
+    visible = False
+    compaction = None
+    for event in events:
+        kind, data = event["type"], event["data"]
+        if kind == "turn/binding":
+            bound = data.get("turn_id")
+            if bound == target:
+                if anchor is not None:
+                    raise ValueError("HISTORY_ANCHOR_UNAVAILABLE")
+                anchor = event["seq"]
+        if not last_only:
+            continue
+        compaction = _compaction_format(event, compaction)
+        if anchor is None:
+            continue
+        # A reservation alone can survive a crash before input is recorded.
+        # Never rewind across a later execution, even if it has no visible prompt.
+        if (kind == "surface/reset" or device_wake_turn_id(kind, data)
+                or (bound != target and kind in {"turn/start", "tool/call", "tool/result", "assistant/message"})):
+            raise ValueError("HISTORY_REVISION_CONFLICT")
+        if kind == "user/message" and is_display_append(event, compaction) and data.get("compaction_node") is None:
+            facts = data.get("input_facts") or {}
+            if is_user_prompt(data.get("role"), data.get("source", "user"), facts):
+                if bound != target or facts.get("id") != target or visible:
+                    raise ValueError("HISTORY_REVISION_CONFLICT")
+                visible = True
+    if anchor is None:
+        raise ValueError("HISTORY_ANCHOR_UNAVAILABLE")
+    if last_only and not visible:
+        raise ValueError("HISTORY_REVISION_CONFLICT")
+    return anchor
+
+
 def revision_request(
     events: list[dict[str, Any]], *, target_turn_id: str, turn_id: str,
-    expected_revision_id: str, fingerprint: str,
+    expected_revision_id: str, fingerprint: str, last_turn_only: bool = False,
 ) -> dict[str, Any]:
     """Validate an edit against an exact host-message boundary, or its retry."""
     if not all(isinstance(value, str) and value.strip() and len(value) <= 512
@@ -83,18 +131,24 @@ def revision_request(
             raise ValueError("HISTORY_REVISION_IDEMPOTENCY_CONFLICT")
         if current_revision(events) != prior["data"]["revision_id"]:
             raise ValueError("HISTORY_REVISION_CONFLICT")
+        if last_turn_only:
+            # The original target is already gone. Resume the interrupted
+            # replacement only if no other turn has since claimed the tail.
+            for event in reversed(events):
+                if event is prior:
+                    break
+                kind, data = event["type"], event["data"]
+                bound = data.get("turn_id") if kind == "turn/binding" else device_wake_turn_id(kind, data)
+                if bound and bound != turn_id:
+                    raise ValueError("HISTORY_REVISION_CONFLICT")
         return prior["data"]
     if current_revision(events) != expected_revision_id:
         raise ValueError("HISTORY_REVISION_CONFLICT")
-    bindings = [event for event in effective_events(events)
-                if event["type"] == "turn/binding"
-                and event["data"].get("turn_id") == target_turn_id]
-    if len(bindings) != 1:
-        raise ValueError("HISTORY_ANCHOR_UNAVAILABLE")
+    anchor = _revision_anchor(effective_events(events), target_turn_id, last_turn_only)
     return {
         "revision_id": turn_id,
         "previous_revision_id": expected_revision_id,
-        "restore_through_seq": bindings[0]["seq"] - 1,
+        "restore_through_seq": anchor - 1,
         "target_turn_id": target_turn_id,
         "turn_id": turn_id,
         "prompt_fingerprint": fingerprint,
