@@ -2778,6 +2778,7 @@ class BoxACPAgent:
         skillhub_search_enabled = False
         skillhub_install_enabled = False
         runtime_environment_enabled = False
+        standalone_python = False
         execution_result_partial = False
         host_operation_cancellation = False
         connector_discovery_requested = False
@@ -2876,7 +2877,16 @@ class BoxACPAgent:
                     skillhub_search_enabled
                     and raw_skillhub_install == SKILLHUB_INSTALL_CAPABILITY_VERSION
                 )
-            env_context = EnvContext.from_meta(meta.get("env_context"))
+            raw_context = meta.get("env_context")
+            env_context = EnvContext.from_meta(raw_context)
+            # A declared runtime remains host-owned even when it isn't ready.
+            # Legacy desktop and cloud hosts may omit the runtime capability.
+            runtimes = raw_context.get("runtimes") if isinstance(raw_context, dict) else None
+            standalone_python = not (
+                desktop_host or self._device_approval_relay or is_cloud_runtime()
+                or (isinstance(host_capabilities, dict) and "runtime_environment" in host_capabilities)
+                or (isinstance(runtimes, dict) and "python" in runtimes)
+            )
             try:
                 meta = await prepare_expert_meta(meta)
                 expert_context = ExpertSessionContext.from_meta(meta)
@@ -3529,6 +3539,8 @@ class BoxACPAgent:
                         runtime_environment_tool.runtime_env.update(runtime_tool.runtime_env)
                         runtime_tool.runtime_preparer = runtime_environment_tool.ensure_python
             for tool in tools:
+                if standalone_python and isinstance(tool, JupyterSandboxTool):
+                    tool.auto_prepare_python = True
                 if isinstance(tool, SkillHubInstallTool):
                     tool._skill_loader = session_skill_loader
 

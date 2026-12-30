@@ -742,6 +742,87 @@ async def test_cold_execution_does_not_provision_a_missing_standalone_sandbox(tm
 
 
 @pytest.mark.asyncio
+async def test_standalone_preparation_is_atomic_offline_and_reusable(tmp_path, monkeypatch):
+    _clear_python_runtime_env(monkeypatch)
+    root = tmp_path / "standalone with spaces"
+    monkeypatch.setattr(jupyter_tool, "standalone_python_candidates", lambda: [tmp_path / "missing", Path(sys.executable)])
+    monkeypatch.setenv("PYTHONPATH", str(tmp_path))
+    (tmp_path / "ipykernel_launcher.py").write_text("raise RuntimeError('untrusted import')")
+    installer = AsyncMock(side_effect=AssertionError("implicit package installation"))
+    monkeypatch.setattr(SandboxEnvironment, "_install_defaults", installer)
+    first, second = (SandboxEnvironment(root, standalone=True) for _ in range(2))
+    await asyncio.gather(first.ensure_ready(provision=False), second.ensure_ready(provision=False))
+    assert first.python_path == second.python_path and first.python_path.is_file()
+    assert list(root.iterdir()) == [first.venv_dir]
+    assert "-I" in first.get_kernel_spec()["argv"]
+    assert "PYTHONPATH" not in first._subprocess_env(for_kernel=True)
+    monkeypatch.setattr(jupyter_tool, "standalone_python_candidates", lambda: pytest.fail("rediscovered Python"))
+    third = SandboxEnvironment(root, standalone=True)
+    await third.ensure_ready(provision=False)
+    assert third.python_path == first.python_path
+    installer.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_first_explicit_install_targets_only_the_standalone_venv(tmp_path, monkeypatch):
+    _clear_python_runtime_env(monkeypatch)
+    monkeypatch.setattr(jupyter_tool, "SANDBOX_BASE_DIR", tmp_path)
+    monkeypatch.setattr(jupyter_tool, "standalone_python_candidates", lambda: [Path(sys.executable)])
+    tool = JupyterSandboxTool()
+    tool.auto_prepare_python = True
+    installed = []
+
+    async def install(env, packages):
+        assert env.standalone and env.is_created
+        assert env.venv_dir == tmp_path / "standalone" / "venv"
+        installed.append(packages)
+        return True, ""
+
+    monkeypatch.setattr(SandboxEnvironment, "install_packages", install)
+    result = await jupyter_tool.InstallPythonPackagesTool(tool).execute(["example"])
+    assert result.success and installed == [["example"]]
+
+
+@pytest.mark.asyncio
+async def test_standalone_candidate_failure_and_cancellation_leave_no_partial_runtime(tmp_path, monkeypatch):
+    _clear_python_runtime_env(monkeypatch)
+    monkeypatch.setattr(jupyter_tool, "standalone_python_candidates", lambda: [Path(sys.executable)])
+    root = tmp_path / "standalone"
+    env = SandboxEnvironment(root, standalone=True)
+    with monkeypatch.context() as patch:
+        probe = AsyncMock(return_value={"status": "unavailable"})
+        patch.setattr(jupyter_tool, "probe_python", probe)
+        with pytest.raises(RuntimeError, match="RUNTIME_NOT_READY"):
+            await env.ensure_ready(provision=False)
+        assert not list(root.iterdir())
+        probe.side_effect = asyncio.CancelledError
+        with pytest.raises(asyncio.CancelledError):
+            await env.ensure_ready(provision=False)
+        assert not list(root.iterdir())
+    await env.ensure_ready(provision=False)
+    assert env.is_created
+
+
+@pytest.mark.parametrize("setting", ["BOX_AGENT_SANDBOX_PYTHON", "BOX_AGENT_BUNDLED_PYTHON"])
+def test_standalone_discovery_respects_explicit_and_prepared_pythons(tmp_path, monkeypatch, setting):
+    _clear_python_runtime_env(monkeypatch)
+    monkeypatch.setattr(jupyter_tool, "SANDBOX_BASE_DIR", tmp_path)
+    monkeypatch.setattr(JupyterSandboxTool, "_sandbox_env", None)
+    tool = JupyterSandboxTool()
+    tool.auto_prepare_python = True
+    assert tool.fork_for_child("child")._get_sandbox_env().standalone
+    override = tmp_path / "custom-python"
+    monkeypatch.setenv(setting, str(override))
+    assert not tool._get_sandbox_env().standalone  # Even a broken explicit setting is authoritative.
+    _make_executable(override)
+    assert tool._get_sandbox_env().python_path == override
+    monkeypatch.delenv(setting)
+    prepared = SandboxEnvironment(tmp_path).python_path
+    _make_executable(prepared)
+    assert tool._get_sandbox_env().python_path == prepared
+
+
+@pytest.mark.asyncio
 @pytest.mark.skipif(sys.platform not in {"linux", "darwin"}, reason="ipykernel FD capture on POSIX")
 async def test_kernel_child_output_reaches_tool_but_not_protocol_stdout(tmp_path, capfd):
     from jupyter_client import AsyncKernelManager

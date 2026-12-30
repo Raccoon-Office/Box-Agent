@@ -527,8 +527,8 @@ Start a build that supports [display update negotiation](docs/integration/host-p
 
 1. From this checkout, run `uv sync --frozen --extra runtime` and print the command path with `printf '%s\n' "$PWD/.venv/bin/box-agent-acp"`. Keep this checkout available, or use the absolute path of an installed build with the same capability.
 2. Add a custom ACP provider in Alma. Set the command to that path and leave arguments empty. If you already signed in to 商汤小浣熊, you can set the provider's `BOX_AGENT_HOME` to the absolute path printed by `printf '%s\n' "$HOME/Library/Application Support/office-raccoon/agent"`. This shares the desktop sign-in, model configuration and local session storage. Leave it unset to use Box-Agent's own profile.
-3. To run Python, set `BOX_AGENT_SANDBOX_PYTHON` in the provider to the absolute path of a dedicated Python executable with `ipykernel` installed. If you use the desktop app, check for an executable at `box-agent-runtime/runtime/python/bin/python3` under the profile directory from step 2. You can also [prepare a separate runtime](docs/integration/acp-sdk-0.12.md#python-执行环境) without installing the desktop app.
-4. Refresh models, enable `default`, and start a fresh connection. Ask for a plain reply, then run `pwd`. Only the second turn should show a tool card. If you enabled Python, ask it to run `print(6 * 7)` via `execute_code` and verify that the tool card shows success and the output `42`.
+3. Leave the Python path unset for automatic setup. Box-Agent prepares a private environment on the first Python call and reuses it across connections. Products that manage their own Python can [supply an interpreter](docs/integration/acp-sdk-0.12.md#python-执行环境).
+4. Refresh models, enable `default`, and start a fresh connection. Ask for a plain reply, then run `pwd`. Only the second turn should show a tool card. Next, ask it to run `print(6 * 7)` via `execute_code` and verify that the tool card shows success and the output `42`.
 
 **Standalone Runtime** — for Electron apps and other hosts:
 

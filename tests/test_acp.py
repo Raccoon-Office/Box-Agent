@@ -772,6 +772,49 @@ async def test_acp_runtime_environment_is_opt_in_and_binds_python_preparation(tm
 
 
 @pytest.mark.asyncio
+async def test_acp_standalone_python_is_lazy_and_separate_from_managed_sessions(tmp_path, monkeypatch):
+    from box_agent.tools import jupyter_tool
+
+    root = tmp_path / "sandbox"
+    monkeypatch.setattr(jupyter_tool, "SANDBOX_BASE_DIR", root)
+    monkeypatch.setattr(jupyter_tool.JupyterSandboxTool, "_sandbox_env", None)
+    monkeypatch.setattr(jupyter_tool, "standalone_python_candidates", lambda: [Path(sys.executable)])
+    for key in ("BOX_AGENT_SANDBOX_PYTHON", "BOX_AGENT_BUNDLED_PYTHON", "BOX_AGENT_RUNTIME_LOCATION"):
+        monkeypatch.delenv(key, raising=False)
+    config = Config(
+        llm=LLMConfig(api_key="test-key"),
+        agent=AgentConfig(workspace_dir=str(tmp_path)),
+        tools=ToolsConfig(enable_sub_agent=False),
+    )
+    host = BoxACPAgent(DummyConn(), config, DummyLLM(), [], "system")
+
+    async def open_python(meta):
+        result = await host.new_session(**acp_params(SimpleNamespace(cwd=str(tmp_path), field_meta=meta)))
+        return host._sessions[result.sessionId].agent.tools["execute_code"]
+
+    plain = await open_python({})
+    assert not (root / "standalone").exists()
+    try:
+        result = await plain.execute("import sys; print(sys.prefix)")
+        assert result.success, result.error
+        assert Path(result.content.strip()) == root / "standalone" / "venv"
+        assert not (root / "venv").exists()
+        assert "BOX_AGENT_SANDBOX_PYTHON" not in os.environ
+        for meta in (
+            {"env_context": {"runtimes": {"python": {"ready": False}}}},
+            {"env_context": {"runtimes": {"python": {}}}},
+            {"host_client_info": {"platform": "desktop-macos", "channel": "official"}},
+            {"host_capabilities": {"runtime_environment": 2}},
+        ):
+            managed = await open_python(meta)
+            blocked = await managed.execute("print(1)")
+            assert not blocked.success and "RUNTIME_NOT_READY" in blocked.error
+        assert (await plain.execute("print(6 * 7)")).content == "42"
+    finally:
+        await plain.shutdown_owned_sessions()
+
+
+@pytest.mark.asyncio
 async def test_acp_chromium_install_continues_execution_in_the_same_prompt(tmp_path):
     started, installed = asyncio.Event(), asyncio.Event()
     executed = []

@@ -51,12 +51,20 @@ SDK 包版本与 ACP 线协议版本是两回事：`initialize.protocolVersion` 
 
 ## Python 执行环境
 
-`BOX_AGENT_HOME` 决定配置、登录和会话存储的位置。默认的 `uv sync --extra runtime` 把依赖装在 Agent 自己的虚拟环境中。`execute_code` 还需要一个能启动 `ipykernel` 的专用 Python，与展示事件协商无关。接入新产品时，为每个产品选择[独立的状态目录](../isolated-runtime-profile.md)，按部署方式准备 Python。
+`execute_code` 在独立 Python 进程中运行，需要能启动 `ipykernel`。Python 的选择与展示事件协商无关。建议为每个产品设置[独立的状态目录](../isolated-runtime-profile.md)，避免意外共用登录信息、会话和环境。
 
 ### 普通 ACP 客户端
 
-- **产品已有 Python**。启动 `box-agent-acp` 时将 `BOX_AGENT_SANDBOX_PYTHON` 设为产品管理的 Python 可执行文件绝对路径。只对该子进程设置，更新后重建连接。单独设置 `PATH` 或 `BOX_AGENT_PYTHON` 不会指定执行代码的内核。
-- **产品未自带 Python**。可在安装阶段用仓库锁定的依赖准备专用环境。将 `BOX_AGENT_HOME` 设为该产品新建的绝对目录，再从仓库根目录运行以下命令。若目标环境已存在，应先检查它，无需覆盖。
+通过 Python 包或源码启动 `box-agent-acp` 时，通常只需配置启动命令。连接和普通对话不会启动 Python 探测。首次调用 `execute_code` 或明确调用 `install_python_packages` 时，按以下顺序选择环境。
+
+1. 优先使用宿主指定的 `BOX_AGENT_SANDBOX_PYTHON`，兼容旧版 `BOX_AGENT_BUNDLED_PYTHON`。只要指定了路径，即使路径失效，也不会触发自动探测。未指定路径时优先使用已预装的 `$BOX_AGENT_HOME/sandbox/venv`。
+2. 复用 `$BOX_AGENT_HOME/sandbox/standalone/venv`。首次使用时，先在常见系统安装目录查找带有 `venv` 和 `ipykernel` 的 Python 3.10 至 3.14，再尝试运行 Box-Agent 的 Python。自动探测跳过工作区、虚拟环境变量和任意 `PATH` 条目。单设 `BOX_AGENT_PYTHON` 只用于 shell。
+3. 用找到的解释器创建专用虚拟环境，通过 `.pth` 文件复用本地已安装的依赖，验证内核可以导入后再开放使用。首次准备不联网、不安装软件包，也不改写系统或宿主环境。额外安装依赖仍需明确调用安装工具。已运行的内核继续使用原环境。
+
+如果本机没有可用的内核，或专用目录不可写，本次工具会报告 `RUNTIME_NOT_READY`，会话仍可继续。[打包的 Agent](../PRODUCTION_GUIDE.md) 可执行文件本身不能作为 Python 解释器。仅有基础 Python 时，可选择以下部署方式。
+
+- **产品已有 Python**。启动时将 `BOX_AGENT_SANDBOX_PYTHON` 设为已安装 `ipykernel` 的可执行文件绝对路径。只对该子进程设置，更新后重建连接。
+- **产品希望预装固定版本**。可在安装阶段用仓库锁定的依赖准备专用环境。将 `BOX_AGENT_HOME` 设为该产品新建的绝对目录，再从仓库根目录运行以下命令。若目标环境已存在，应先检查它，无需覆盖。
 
 ```bash
 venv="${BOX_AGENT_HOME:?请先设置产品的独立目录}/sandbox/venv"
@@ -68,7 +76,7 @@ test ! -e "$venv" &&
 
 ### 由产品管理会话环境
 
-宿主能构造 `session/new` 时，也可在会话级提供环境。下面两种方式按需选择，普通客户端无需实现扩展。
+宿主能构造 `session/new` 时，也可在会话级提供环境。声明 Python 运行环境或运行环境回调后，由宿主负责准备。即使返回未就绪，Agent 也不会改用自动探测。小浣熊桌面端和云端会话保留原有流程。
 
 - **启动会话时已就绪**。在 `_meta.envContext.runtimes.python` 传入 `{"ready":true,"path":"/opt/product/python/bin/python","sandboxPath":"/opt/product/python/bin/python"}`。用产品实际路径替换示例，其中 `sandboxPath` 指定执行代码的解释器。
 - **支持按需准备环境**。实现运行环境回调后，在 `_meta.hostCapabilities` 声明 `{"runtimeEnvironment":1}`，检查响应 `_meta.capabilities.runtimeEnvironmentVersions` 包含 `1`。执行前，Agent 通过 `_session/runtime_environment` 查询 `capability=python`、`action=status`。就绪时返回 `{"status":"ready","env":{"BOX_AGENT_SANDBOX_PYTHON":"/opt/product/python/bin/python"}}`。尚未准备好就返回实际状态，安装由宿主按其授权流程处理。

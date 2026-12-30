@@ -47,7 +47,7 @@ from .kernel_attachment_guard import (
 )
 from .output_capture import CapturedOutput, OutputCapture, bound_output_text
 from .permissions import FILESYSTEM_READ, PermissionEngine
-from .python_environment import probe_python
+from .python_environment import probe_python, standalone_python_candidates
 from .runtime_environment_tool import PythonRuntimeNotReady
 from .process_cleanup import await_cleanup, start_cleanup
 from .schema_validation import ToolArgumentIssue
@@ -134,6 +134,27 @@ SANDBOX_DEFAULT_PACKAGES = [
 ]
 
 SANDBOX_BASE_DIR = state_path('sandbox')
+
+# Run under the selected interpreter in isolated mode. Reuse its installed
+# libraries after the venv's own packages without running pip or site hooks
+# from the workspace. No activation scripts should point at the staging path.
+_STANDALONE_VENV = r"""
+import importlib.util, site, sys, venv
+from pathlib import Path
+
+if not (3, 10) <= sys.version_info[:2] < (3, 15) or not importlib.util.find_spec("ipykernel_launcher"):
+    sys.exit(1)
+
+class KernelVenv(venv.EnvBuilder):
+    def setup_scripts(self, context):
+        packages = next(Path(p) for p in site.getsitepackages([context.env_dir])
+                        if Path(p).name == "site-packages" and Path(p).is_dir())
+        sources = [p for p in site.getsitepackages()
+                   if Path(p).is_absolute() and Path(p).is_dir() and len(p.splitlines()) == 1]
+        (packages / "box-agent.pth").write_text("".join(p + "\n" for p in sources), encoding="utf-8")
+
+KernelVenv(symlinks=sys.platform != "win32", with_pip=False).create(sys.argv[1])
+"""
 
 DEFAULT_EXECUTE_CODE_TIMEOUT = 300
 MAX_EXECUTE_CODE_TIMEOUT = 600
@@ -550,6 +571,8 @@ class SandboxEnvironment:
         base_dir: Path | None = None,
         runtime_env: Mapping[str, str] | None = None,
         python_path: Path | None = None,
+        *,
+        standalone: bool = False,
     ):
         self.base_dir = base_dir or SANDBOX_BASE_DIR
         self.runtime_env = dict(runtime_env or {})
@@ -562,6 +585,7 @@ class SandboxEnvironment:
             self.python_path = self.venv_dir / "bin" / "python"
         self._ready = False
         self._ready_lock = asyncio.Lock()
+        self.standalone = standalone
         self._bundled_override = False
         self._explicit_python = python_path is not None
         self.python_override_path: Path | None = None
@@ -594,6 +618,17 @@ class SandboxEnvironment:
             on_progress: Optional callback(message: str) for progress updates.
             provision: Only explicit environment preparation may install dependencies.
         """
+        if self.standalone and not self._bundled_override:
+            async with self._ready_lock:
+                if not self._ready:
+                    try:
+                        await self._prepare_standalone()
+                    except OSError as exc:
+                        raise RuntimeError(
+                            f"RUNTIME_NOT_READY: Cannot prepare the standalone sandbox ({type(exc).__name__})."
+                        ) from exc
+                    self._ready = True
+            return
         if not provision and not self._explicit_python:
             # Trust managed runtimes. For standalone development an existing
             # sandbox is sufficient. Never install packages during a cell.
@@ -605,6 +640,48 @@ class SandboxEnvironment:
             return
         async with self._ready_lock:
             await self._ensure_ready(on_progress)
+
+    async def _prepare_standalone(self) -> None:
+        """Publish only a usable private kernel. Leave host and manually prepared runtimes untouched."""
+        async def ready(python: Path) -> bool:
+            result = await probe_python(str(python), isolated=True)
+            return result.get("status") == "ready" and Path(result["prefix"]) == python.parent.parent
+
+        if await asyncio.to_thread(self.venv_dir.exists):
+            if await ready(self.python_path):
+                return
+            raise RuntimeError(
+                "RUNTIME_NOT_READY: The standalone sandbox cannot start ipykernel. "
+                "Check its base installation or configure BOX_AGENT_SANDBOX_PYTHON."
+            )
+        await asyncio.to_thread(self.base_dir.mkdir, parents=True, exist_ok=True)
+        for python in await asyncio.to_thread(standalone_python_candidates):
+            stage = Path(await asyncio.to_thread(tempfile.mkdtemp, dir=self.base_dir, prefix=".setup-"))
+            try:
+                try:
+                    proc = await _create_sandbox_process(
+                        str(python), "-I", "-B", "-c", _STANDALONE_VENV, str(stage),
+                        cwd=stage, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                    )
+                    await _communicate_sandbox_process(proc, operation="Standalone Python preparation", timeout=10)
+                except (OSError, RuntimeError):
+                    # A stale or unresponsive system installation must not mask the Agent's Python.
+                    continue
+                if proc.returncode or not await ready(stage / self.python_path.relative_to(self.venv_dir)):
+                    continue
+                try:
+                    await asyncio.to_thread(stage.rename, self.venv_dir)
+                except OSError:
+                    # Another ACP process may have published a complete venv first.
+                    if not await ready(self.python_path):
+                        raise
+                return
+            finally:
+                await asyncio.to_thread(shutil.rmtree, stage, ignore_errors=True)
+        raise RuntimeError(
+            "RUNTIME_NOT_READY: No usable local Python with ipykernel and venv. "
+            "Install Box-Agent with its Python dependencies or configure BOX_AGENT_SANDBOX_PYTHON."
+        )
 
     async def _ensure_ready(self, on_progress: Any = None) -> None:
         if self._explicit_python and not self.python_path.is_file():
@@ -795,7 +872,7 @@ class SandboxEnvironment:
         env = os.environ.copy()
         env.pop("BOX_AGENT_OUTPUT_DIR", None)
         env.update({key: value for key, value in self.runtime_env.items() if isinstance(value, str)})
-        if self._explicit_python:
+        if self._explicit_python or self.standalone:
             env.pop("PYTHONPATH", None)
             env.pop("PYTHONHOME", None)
             return env
@@ -1056,6 +1133,7 @@ class SandboxEnvironment:
         spec: dict = {
             "argv": [
                 str(self.python_path),
+                *(["-I"] if self.standalone else []),
                 *(["-E"] if self._explicit_python else []),
                 "-B",  # Kernel imports must not write into shared Skill packages.
                 "-m", "ipykernel_launcher",
@@ -1105,7 +1183,8 @@ class SandboxEnvironment:
             return await self._frozen_install(packages)
 
         proc = await _create_sandbox_process(
-            str(self.python_path), *(["-E"] if self._explicit_python else []), "-m", "pip", "install",
+            str(self.python_path), *(["-I"] if self.standalone else []),
+            *(["-E"] if self._explicit_python else []), "-m", "pip", "install",
             *packages,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
@@ -1919,6 +1998,7 @@ class JupyterSandboxTool(JobAwareTool):
         self._requires_subprocess = False
         # Optional ACP host binding. CLI and older hosts retain their existing behavior.
         self.runtime_preparer: Callable[[], Awaitable[None]] | None = None
+        self.auto_prepare_python = False
 
     def fork_for_child(self, child_id: str) -> "JupyterSandboxTool":
         """Reuse runtime settings while isolating a trusted child's kernels."""
@@ -1930,6 +2010,7 @@ class JupyterSandboxTool(JobAwareTool):
             permission_engine=self._perm,
         )
         child._requires_subprocess = True
+        child.auto_prepare_python = self.auto_prepare_python
         # Kernels are isolated, but attachment grants and read versions belong
         # to the shared conversation, including later refreshes/revocations.
         child._attachment_versions = getattr(self, "_attachment_versions", None)
@@ -1990,13 +2071,27 @@ class JupyterSandboxTool(JobAwareTool):
         return self._session_id
 
     def _get_sandbox_env(self) -> SandboxEnvironment:
-        """Get or create the shared sandbox environment."""
+        """Select the environment without starting an interpreter or installing packages."""
         key = self._sandbox_env_cache_key()
+        if self.auto_prepare_python and self.runtime_preparer is None:
+            # Recheck overrides on each cold start. Do not publish a standalone
+            # selection to the process-wide cache shared by managed hosts.
+            env = SandboxEnvironment(runtime_env=self.runtime_env)
+            if key or env.is_created:
+                return env
+            return SandboxEnvironment(
+                base_dir=env.base_dir / "standalone", runtime_env=self.runtime_env, standalone=True,
+            )
         cached = self.__class__._sandbox_env
         if cached is None or self.__class__._sandbox_env_key != key or cached.runtime_env != self.runtime_env:
             self.__class__._sandbox_env = SandboxEnvironment(runtime_env=self.runtime_env)
             self.__class__._sandbox_env_key = key
         return self.__class__._sandbox_env
+
+    async def _execution_environment(self) -> SandboxEnvironment:
+        if self.auto_prepare_python:
+            return await asyncio.to_thread(self._get_sandbox_env)
+        return self._get_sandbox_env()
 
     def _sandbox_env_cache_key(self) -> str:
         for env_name in ("BOX_AGENT_SANDBOX_PYTHON", "BOX_AGENT_BUNDLED_PYTHON"):
@@ -2085,7 +2180,7 @@ class JupyterSandboxTool(JobAwareTool):
         # When the embedding app supplies a standalone Python, route the kernel
         # through that subprocess on every platform. This keeps frozen ACP from
         # relying on PyInstaller-bundled ipykernel/data packages.
-        if env._bundled_override:
+        if env._bundled_override or env.standalone:
             return JupyterKernelSession(session_id, workspace, env)
         if IS_FROZEN:
             raise RuntimeError(
@@ -2345,7 +2440,7 @@ necessary inputs from files. Code is never automatically replayed."""
                 self.update_runtime_env({SKILL_SCRATCH_ENV: str(self._skill_scratch_dir.path)})
         if candidate is not None and previous_env is None:
             selected_env = SandboxEnvironment(runtime_env=self.runtime_env, python_path=candidate)
-        env = selected_env or self._get_sandbox_env()
+        env = selected_env or await self._execution_environment()
         try:
             if previous is None:
                 await asyncio.wait_for(env.ensure_ready(provision=False), timeout=_SANDBOX_PREPARE_TIMEOUT_SECONDS)
@@ -2770,7 +2865,14 @@ class InstallPythonPackagesTool(Tool):
                             return sandbox._preparation_timeout_result()
                         if SandboxEnvironment._resolve_python_override(sandbox.runtime_env) is None:
                             return ToolResult(success=False, error="Host Python unavailable. Check local_environment.")
-                    env = sandbox._get_sandbox_env()
+                    env = await sandbox._execution_environment()
+                    if env.standalone:
+                        try:
+                            await asyncio.wait_for(
+                                env.ensure_ready(provision=False), timeout=_SANDBOX_PREPARE_TIMEOUT_SECONDS,
+                            )
+                        except asyncio.TimeoutError:
+                            return sandbox._preparation_timeout_result()
                 if env._explicit_python:
                     return ToolResult(success=False, error="Cannot install into a user-selected Python.")
                 if not env.is_created:
