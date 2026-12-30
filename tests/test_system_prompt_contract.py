@@ -136,6 +136,8 @@ def test_candidate_assets_use_managed_scratch_without_closeout_deletes(tools):
     assert "由运行时回收" in prompt
     assert "选定的素材先复制到任务目录再引用" in prompt
     assert "不为整理目录主动删除文件或申请删除权限" in prompt
+    assert "即使已写到工作区也保留" in prompt
+    assert "调试脚本" in prompt and "校验副本" in prompt
     assert "确需删除时单独执行" in prompt
     assert "用户明确要求删除交付物或其依赖时，先说明具体影响" in prompt
 

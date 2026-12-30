@@ -347,6 +347,9 @@ async def test_script_output_prompts_one_review_without_approving_or_stopping_wo
     }, tmp_path)
     counts = [sum("脚本已写出文件" in str(m.content) for m in req) for req in llm.requests]
     assert counts == [0, 0, 1, 1, 1]
+    review = next(str(m.content) for m in llm.requests[2] if "脚本已写出文件" in str(m.content))
+    assert "直接核对交付文件" in review and "临时目录" in review
+    assert "不为收尾删除文件" in review
     assert invoked == [0, 1, 2, 3]
     assert not engine._budget.execution_review.verified
     assert (tmp_path / "summary.csv").read_text() == "total\n3\n"

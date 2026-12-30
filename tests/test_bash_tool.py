@@ -1484,6 +1484,7 @@ def test_shell_guides_temporary_downloads_and_separate_deletes(monkeypatch, syst
     scratch = "$env:BOX_AGENT_SCRATCH_DIR" if system == "Windows" else "$BOX_AGENT_SCRATCH_DIR"
     description = BashTool().description
     assert f'Use "{scratch}" when available' in description
+    assert "probe scripts" in description and "verification files" in description
     assert "Leave cleanup to the runtime" in description
     assert "Run required deletions separately" in description
 

@@ -537,22 +537,31 @@ async def test_qa_scratch_outputs_are_reclaimed_without_removing_retained_qa(
     assert report.read_text(encoding="utf-8") == '{"ok": true}'
 
 
-@pytest.mark.asyncio
-async def test_only_selected_assets_need_to_survive_scratch_cleanup(tmp_path, posix_shell):
+@pytest.fixture
+def scratch_workspace(tmp_path, posix_shell):
     from box_agent.tools.permissions import CapabilityPolicy, PermissionEngine
 
     workspace = tmp_path / "project"
-    assets = workspace / "任务 目录" / "assets"
-    assets.mkdir(parents=True)
-    existing = assets / "old-candidate.jpg"
-    existing.write_bytes(b"user image")
+    workspace.mkdir()
     tools = []
-    config = Config(llm=LLMConfig(api_key="test-key"), agent=AgentConfig(), tools=ToolsConfig(enable_sub_agent=False))
+    config = Config(
+        llm=LLMConfig(api_key="test-key"), agent=AgentConfig(), tools=ToolsConfig(enable_sub_agent=False),
+    )
     scratch = add_workspace_tools(
         tools, config, workspace, allow_full_access=False,
         permission_engine=PermissionEngine(CapabilityPolicy(), workspace),
     )
-    shell = next(tool for tool in tools if tool.name == "bash")
+    return workspace, scratch, {tool.name: tool for tool in tools}
+
+
+@pytest.mark.asyncio
+async def test_only_selected_assets_need_to_survive_scratch_cleanup(scratch_workspace):
+    workspace, scratch, tools = scratch_workspace
+    assets = workspace / "任务 目录" / "assets"
+    assets.mkdir(parents=True)
+    existing = assets / "old-candidate.jpg"
+    existing.write_bytes(b"user image")
+    shell = tools["bash"]
     result = await shell.execute(
         command='printf unused > "$BOX_AGENT_SCRATCH_DIR/unused.jpg" && '
         'printf chosen > "$BOX_AGENT_SCRATCH_DIR/chosen.jpg" && '
@@ -571,6 +580,30 @@ async def test_only_selected_assets_need_to_survive_scratch_cleanup(tmp_path, po
     assert not (scratch.path / "unused.jpg").exists()
     assert existing.read_bytes() == b"user image"
     assert (assets / "cover.jpg").read_bytes() == b"chosen"
+
+
+@pytest.mark.asyncio
+async def test_disposable_check_can_read_workspace_output_without_creating_a_sibling(scratch_workspace):
+    workspace, scratch, tools = scratch_workspace
+    final = workspace / "report.csv"
+    final.write_text("total\n19\n", encoding="utf-8")
+    shell = tools["bash"]
+    location = await shell.execute(command='printf "%s" "$BOX_AGENT_SCRATCH_DIR"')
+    assert location.success, location.error
+    probe = Path(location.stdout) / "verify.sh"
+    saved = await tools["write_file"].execute(
+        path=str(probe), content='head -n 1 report.csv > "$BOX_AGENT_SCRATCH_DIR/check.csv"\n', temporary=True,
+    )
+    assert saved.success and saved.raw_output["type"] == "intermediate_asset"
+    checked = await shell.execute(command='sh "$BOX_AGENT_SCRATCH_DIR/verify.sh"')
+    assert checked.success and checked.permission_request is None
+    check = scratch.path / "check.csv"
+    assert check.read_text(encoding="utf-8") == "total\n"
+
+    cleanup_skill_scratch_dir(scratch)
+    assert not probe.exists() and not check.exists()
+    assert final.read_text(encoding="utf-8") == "total\n19\n"
+    assert not (workspace / "check.csv").exists()
 
 
 @pytest.mark.asyncio

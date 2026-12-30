@@ -643,7 +643,8 @@ def _assert_schema_contract(tools, profile):
             entry["schema"]["input_schema"]["properties"]["temporary"] = {
                 "type": "boolean", "default": False,
                 "description": (
-                    "On the final chunk, mark a new disposable file as intermediate. "
+                    "For disposable scripts and checks, use a resolved absolute path under BOX_AGENT_SCRATCH_DIR "
+                    "and mark the new file as intermediate on the final chunk. "
                     "This does not schedule deletion or grant cleanup rights over existing files or published deliverables."
                 ),
             }

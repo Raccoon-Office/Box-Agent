@@ -2322,7 +2322,9 @@ data processing, visualization, and file generation or validation.
 
 The current session's kernel is reused by default. Variables,
 imports, and functions persist while the kernel is alive.
-Save important intermediate results to files for recovery.
+Keep temporary extracts in memory. When files are needed, use
+os.environ["BOX_AGENT_SCRATCH_DIR"] for disposable inputs and
+let the runtime reclaim them. Save important results for recovery.
 
 Use run_in_background=true for a long computation when you can
 do independent work, e.g. read a separate document while it runs.
