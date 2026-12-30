@@ -527,6 +527,44 @@ async def test_expert_skill_survives_discovery_and_refresh(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("team", [False, True])
+@pytest.mark.parametrize("change", ["deleted", "updated", "dependency_deleted"])
+async def test_first_read_refreshes_external_skills_from_shared_catalog(
+    host, tmp_path, monkeypatch, team, change,
+):
+    monkeypatch.setenv("BOX_AGENT_RUNTIME_LOCATION", "cloud")
+    user = tmp_path / "user-skills"
+    builtin = tmp_path / "builtin"
+    if change == "dependency_deleted":
+        write_skill(builtin, "review", required=["evidence"])
+        path = write_skill(user, "evidence") / "SKILL.md"
+    else:
+        path = write_skill(user, "review") / "SKILL.md"
+    host._base_tools[:], host._skill_loader = create_skill_tools(
+        sources=[(user, "user"), (builtin, "builtin")],
+    )
+    assert host._skill_loader.get_skill(path.parent.name) is not None
+    if change == "updated":
+        path.write_text(path.read_text() + "UPDATED_BODY")
+    else:
+        path.unlink()
+
+    selection = {"expertTeam": {"id": "editors", "name": "Editors", "members": [expert()]}} if team else {
+        "expert": expert(),
+    }
+    response = await host.new_session(cwd=str(tmp_path / "workspace"), **selection)
+    reader = host._sessions[response.sessionId].agent.tools["get_skill"]
+    result = await reader.execute("review")
+    if change == "updated":
+        assert result.success and "UPDATED_BODY" in result.content
+    else:
+        assert not result.success and result.raw_output["code"] == "SKILL_NOT_FOUND"
+        assert path.parent.name in result.error
+        write_skill(user, path.parent.name)
+        assert (await reader.execute("review")).success
+
+
+@pytest.mark.asyncio
 async def test_cloud_expert_reuses_catalog_until_refresh(host, tmp_path, monkeypatch):
     monkeypatch.setenv("BOX_AGENT_RUNTIME_LOCATION", "cloud")
     builtin = tmp_path / "builtin"

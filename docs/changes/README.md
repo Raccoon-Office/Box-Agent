@@ -18,8 +18,8 @@ trusted resource bindings and tool permissions are unchanged.
 
 No session migration is needed. Verify local and cloud behavior with
 `tests/test_expert_preparation_freshness.py` and `tests/test_expert_packages_acp.py`.
-Desktop rollout requires a runtime update. Revert the loader and ACP changes
-together to restore the previous behavior.
+Desktop rollout requires a runtime update. Revert the entire PR to restore
+the previous behavior, including the removed dependency resolver.
 
 ## 2026-12-29 — Native execution reports
 

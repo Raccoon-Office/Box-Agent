@@ -614,11 +614,15 @@ class SkillLoader:
         """Reuse published instructions. Only unresolved discovery needs a worker."""
         from ..skill_runtime import SkillRuntime
 
+        refresh_pending = self._force_reload
         catalog = self._catalog
         results: dict[str, SkillReferenceSnapshot | SkillDependencyError] = {}
         for name in dict.fromkeys(names):
             try:
                 for skill in resolve_required_skills(catalog, [name]):
+                    # Inherited external instructions may predate an update or removal.
+                    if refresh_pending and skill.source not in {"builtin", "expert"}:
+                        return None
                     if self._needs_user_lookup(skill.name):
                         return None
                     if skill.name not in catalog.snapshots:
