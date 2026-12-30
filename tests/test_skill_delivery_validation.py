@@ -134,6 +134,30 @@ def test_chart_readback_shows_percentage_scaling_without_rewriting_units(tmp_pat
         assert "percent_review" not in info
 
 
+def test_readback_reports_an_empty_chart_frame_alongside_a_valid_chart(tmp_path):
+    from pptx.chart.data import CategoryChartData
+    from pptx.enum.chart import XL_CHART_TYPE
+
+    deck = Presentation()
+    slide = deck.slides.add_slide(deck.slide_layouts[6])
+    data = CategoryChartData()
+    data.categories = ["A", "B"]
+    data.add_series("Sales", (12, 16))
+    for x in (0, 4):
+        frame = slide.shapes.add_chart(XL_CHART_TYPE.LINE, Inches(x), 0, Inches(4), Inches(3), data)
+    # Consolidating charts by hand can remove the reference but leave the second frame.
+    chart = frame._element.xpath(".//c:chart")[0]
+    chart.getparent().remove(chart)
+    path = tmp_path / "consolidated.pptx"
+    deck.save(path)
+
+    output = invoke(tmp_path, QUICK, path, "--readback", rc=1)
+    result = json.loads(output.splitlines()[0])
+    assert "empty chart frame" in result["unverified"] and "1" in result["unverified"]
+    assert result["pages"][0]["charts"][0]["series"][0]["values"] == ["12", "16"]
+    assert "PASSED" not in output
+
+
 def test_large_chart_readback_signals_incomplete_evidence(tmp_path):
     from pptx.chart.data import CategoryChartData
     from pptx.enum.chart import XL_CHART_TYPE

@@ -21,6 +21,7 @@ from xml.etree import ElementTree as ET
 REL_NS = "{http://schemas.openxmlformats.org/package/2006/relationships}"
 P_NS = "http://schemas.openxmlformats.org/presentationml/2006/main"
 R_NS = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+CHART_NS = "http://schemas.openxmlformats.org/drawingml/2006/chart"
 DSL = Path(__file__).resolve().parents[3] / "presentation-design/skills/sn-ppt-dsl/scripts"
 
 
@@ -48,8 +49,12 @@ def read_pages(zf: zipfile.ZipFile, presentation: ET.Element, slides: list[str])
     if size is not None and int(size.get("cy", 0)) > 0:
         report["aspect_ratio"] = round(int(size.get("cx", 0)) / int(size.get("cy")), 6)
     remaining = 16000
+    empty_chart_pages = []
     for number, part in enumerate(slides, 1):
         root = ET.fromstring(zf.read(part))
+        # A chart reference can be removed while its graphic frame survives.
+        if any(len(node) == 0 for node in root.iterfind(f".//{{*}}graphicData[@uri='{CHART_NS}']")):
+            empty_chart_pages.append(number)
         text = paragraphs(root)
         page = {
             "page": number, "text": text,
@@ -65,6 +70,8 @@ def read_pages(zf: zipfile.ZipFile, presentation: ET.Element, slides: list[str])
             report["omitted_from_page"] = number
             break
         pages.append(page)
+    if empty_chart_pages:
+        report["unverified"] = f"Slides {empty_chart_pages}: empty chart frame. Check the source and re-export."
     return report
 
 
@@ -171,7 +178,7 @@ def main() -> int:
         print("Package structure OK. Numeric review:", report.get("message") or report["reason"])
         return 1
     if readback is not None and "unverified" in readback:
-        print("Package structure OK. Readback incomplete.")
+        print("Readback incomplete. See unverified for details.")
         return 1
     if readback is not None:
         print("PASSED (structure and numeric checks only). Review the returned text, chart labels, "

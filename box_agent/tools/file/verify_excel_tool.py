@@ -9,6 +9,7 @@ from dataclasses import dataclass
 from hashlib import sha256
 import json
 from pathlib import Path
+import re
 import shutil
 import sys
 import tempfile
@@ -65,6 +66,21 @@ def _describe(issue: dict) -> str:
     if expected and "cat" not in expected:
         summary += f"，{expected['count']} 个分组行不连续，先核对汇总布局"
     return summary
+
+
+def _exports_calc_pdf(script: str) -> bool:
+    if "--convert-to" not in script:
+        return False
+    command = script.casefold()
+    if "calc_pdf_export" in command:
+        return True
+    # LibreOffice also infers the filter from the workbook suffix. Accept both
+    # a shell command and a Python argument list, but not a different PDF filter.
+    return (
+        ("soffice" in command or "libreoffice" in command)
+        and re.search(r"\.xls[xm]\b", command) is not None
+        and re.search(r"""--convert-to[\s,'"=]+pdf(?:[\s,'"]|$)""", command) is not None
+    )
 
 
 class WorkbookChecks:
@@ -162,7 +178,7 @@ class WorkbookChecks:
         # workbook verdict from script text, reuse a check, or block the operation.
         if self._preview_advice and self._print_attempts < 3 and name in {"execute_code", "bash"}:
             script = arguments.get("code" if name == "execute_code" else "command")
-            if isinstance(script, str) and "--convert-to" in script and "calc_pdf_export" in script.casefold():
+            if isinstance(script, str) and _exports_calc_pdf(script):
                 self._print_attempts += 1
                 if self._print_attempts == 3:
                     self._preview_advice(

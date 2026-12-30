@@ -1183,7 +1183,7 @@ async def test_script_content_never_triggers_a_workbook_verdict(tmp_path, monkey
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("mode", ["chart", "structure", "other_format", "changed"])
+@pytest.mark.parametrize("mode", ["chart", "structure", "other_format", "changed", "default_pdf", "slides"])
 async def test_repeated_calc_print_exports_only_advise_and_never_skip_work(tmp_path, monkeypatch, mode):
     from box_agent.tools.file.verify_excel_tool import VerifyExcelTool
 
@@ -1219,15 +1219,20 @@ async def test_repeated_calc_print_exports_only_advise_and_never_skip_work(tmp_p
     kind = "impress" if mode == "other_format" else "calc"
     for i in range(1, 6):
         cmd = f"soffice --convert-to pdf:{kind}_pdf_Export draft{i}.xlsx"
+        code = f"run({cmd!r})"
+        if mode in {"default_pdf", "slides"}:
+            document = book.name if mode == "default_pdf" else "report.pptx"
+            cmd = f'libreoffice --convert-to pdf --outdir preview{i} "{document}"'
+            code = f'run([os.environ["BOX_AGENT_SOFFICE"],"--convert-to","pdf","--outdir","preview{i}","{document}"])'
         steps.append(call("bash", i + 1, version=i, command=cmd) if i % 2 else
-                     call("execute_code", i + 1, version=i, code=f"run({cmd!r})"))
+                     call("execute_code", i + 1, version=i, code=code))
     if mode == "changed":
         steps.append(call(tool.name, 8, **checks))
     llm = ScriptedLLM([*steps, "Done."])
     engine, events = await run_with_engine(llm, tools, tmp_path)
     assert calls == list(range(6)) and events[-1].stop_reason == "end_turn"
     counts = [sum("多次尝试导出分页 PDF" in str(m.content) for m in req) for req in llm.requests]
-    expected = mode in {"chart", "changed"}
+    expected = mode in {"chart", "changed", "default_pdf"}
     assert counts[:5] == [0] * 5 and counts[5:] == [int(expected)] * (len(counts) - 5)
     assert not engine._budget.execution_review.verified
     if expected:
