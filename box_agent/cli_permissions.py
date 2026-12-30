@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 from pathlib import Path
 
-from .cli_input import read_choice
+from .cli_input import read_choice, turn_stopped
 from .tools.permissions import GrantStore
 
 
@@ -24,9 +24,18 @@ class CLIPermissionNegotiator:
 
     def __init__(self, grant_store: GrantStore) -> None:
         self._store = grant_store
+        self._prompt_lock = asyncio.Lock()
 
     async def ask_code_assistant(self, assistant, tool_call, options):
         """Display the assistant's own alternatives without creating a Box grant."""
+        # ACP permits concurrent requests. Serialize the question and its
+        # answer together so that the next title cannot obscure this choice.
+        async with self._prompt_lock:
+            if turn_stopped():
+                return None
+            return await self._ask_code_assistant(assistant, tool_call, options)
+
+    async def _ask_code_assistant(self, assistant, tool_call, options):
         from acp import schema
 
         print(f"\n{assistant} · {tool_call.title!r}")
@@ -47,6 +56,12 @@ class CLIPermissionNegotiator:
         return schema.RequestPermissionResponse(outcome=schema.DeniedOutcome(outcome="cancelled"))
 
     async def negotiate(self, permission_request: dict) -> bool:
+        async with self._prompt_lock:
+            if turn_stopped():
+                return False
+            return await self._negotiate(permission_request)
+
+    async def _negotiate(self, permission_request: dict) -> bool:
         scope = permission_request.get("scope", "")
         requested_scope = permission_request.get("requested_scope", "")
         path = permission_request.get("path", "")

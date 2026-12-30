@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import os
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -14,6 +15,54 @@ from box_agent.config import AgentConfig, Config, LLMConfig, ToolsConfig
 from box_agent.llm.llm_wrapper import LLMClient
 from box_agent.schema import FunctionCall, LLMResponse, StreamEvent, ToolCall
 from box_agent.tools.permissions import GrantStore
+
+
+@pytest.mark.parametrize("stop", [False, True])
+async def test_cli_serializes_overlapping_assistant_questions(monkeypatch, capsys, stop):
+    from prompt_toolkit import PromptSession
+    from prompt_toolkit.application import create_app_session
+    from prompt_toolkit.input import create_pipe_input
+    from prompt_toolkit.output import DummyOutput
+
+    from box_agent.cli_input import watch_escape
+    from box_agent.run_control import CancellablePermissionNegotiator, RunControl
+
+    monkeypatch.setenv("TERM", "xterm")
+    control = RunControl()
+    host = CancellablePermissionNegotiator(CLIPermissionNegotiator(GrantStore()), control)
+
+    async def ask(title):
+        call = SimpleNamespace(title=title, locations=[], raw_input=None, content=[])
+        options = [SimpleNamespace(name=title, option_id=title)]
+        return await host.ask_code_assistant("Codex", call, options)
+
+    with create_pipe_input() as terminal, create_app_session(input=terminal, output=DummyOutput()):
+        with watch_escape(terminal, control.request_cancel):
+            first = asyncio.create_task(ask("first"))
+            second = asyncio.create_task(ask("second"))
+            try:
+                # Let both cancellation wrappers start their host operations.
+                await asyncio.sleep(0)
+                await asyncio.sleep(0)
+                shown = capsys.readouterr().out
+                assert "first" in shown and "second" not in shown
+                if stop:
+                    terminal.send_text("\x1b")
+                    assert await asyncio.wait_for(asyncio.gather(first, second), 4) == [None, None]
+                    assert await control.wait_cleanup(2)
+                    assert "second" not in capsys.readouterr().out
+                else:
+                    terminal.send_text("1\r")
+                    assert (await asyncio.wait_for(first, 3)).outcome.option_id == "first"
+                    assert not second.done() and "second" in capsys.readouterr().out
+                    terminal.send_text("1\r")
+                    assert (await asyncio.wait_for(second, 3)).outcome.option_id == "second"
+            finally:
+                control.request_cancel()
+                await asyncio.gather(first, second, return_exceptions=True)
+                await control.wait_cleanup(2)
+        terminal.send_text("next\r")
+        assert await asyncio.wait_for(PromptSession().prompt_async(), 3) == "next"
 
 
 @pytest.mark.skipif(os.name == "nt", reason="requires a POSIX pseudo-terminal")

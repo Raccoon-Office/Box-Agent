@@ -4058,14 +4058,14 @@ class BoxACPAgent:
 
     async def _run_code_assistant(
         self, state: SessionState, session_id: str, turn_id: str, assistant: str | dict[str, str], task: str,
+        *, saved: dict[str, Any] | None,
     ) -> dict[str, Any]:
         """An explicit composer choice runs once, before the model sees this input."""
         from box_agent.tools.base import ToolInvocationContext, ToolResult
         from box_agent.tools.code_assistant_tool import CodeAssistantTool, run_selected_assistant
 
         store = state.agent.session_log
-        saved = await run_session_write(store, store.code_assistant_receipt, turn_id) if store is not None else None
-        call_id = saved["toolCallId"] if saved else f"code-assistant-{uuid4().hex}"
+        call_id = saved["toolCallId"] if saved is not None else f"code-assistant-{uuid4().hex}"
         name = CodeAssistantTool.name
         args = {"assistant": assistant, "task": task} if isinstance(assistant, str) else {
             "assistant": assistant["id"], "mode": "execute", "task": task,
@@ -4085,7 +4085,7 @@ class BoxACPAgent:
 
         await self._send(session_id, turn_id, start_tool_call(call_id, name, kind="execute", raw_input=args))
         tool = state.agent.tools.get(name)
-        if saved:
+        if saved is not None:
             success = saved.get("success", False)
             detail = saved.get("content", "上次委托中断，发送或完成状态未知。为避免重复发送，本次未再次委托。")
             raw_output = saved.get("rawOutput")
@@ -5313,12 +5313,20 @@ class BoxACPAgent:
                 and user_decision_response["trigger"] == "timeout")
         )
         assistant = _code_assistant_choice(prompt_meta)
-        if (state.session_mode != "code_agent" or state.utility_session or policy_reply or runtime_input
-                or input_kind in _DEVICE_INPUT_KINDS or user_decision_response
-                or any(prompt_meta.get(k) for k in (
-                    "auto_recovery", "scheduleTaskId", "billing_resume", "sourceDeviceId", "cloudHandoff",
-                    "connector_continuation", "component_continuation", "history_edit",
-                ))):
+        # The turn binding already matched both the original input and the
+        # selection. A retry can recover a receipt even when it cannot dispatch.
+        assistant_receipt = None
+        store = state.agent.session_log
+        if assistant and store is not None:
+            assistant_receipt = await run_session_write(store, store.code_assistant_receipt, turn_id)
+        if assistant_receipt is None and (
+            state.session_mode != "code_agent" or state.utility_session or policy_reply or runtime_input
+            or input_kind in _DEVICE_INPUT_KINDS or user_decision_response
+            or any(prompt_meta.get(k) for k in (
+                "auto_recovery", "scheduleTaskId", "billing_resume", "sourceDeviceId", "cloudHandoff",
+                "connector_continuation", "component_continuation", "history_edit",
+            ))
+        ):
             assistant = ""
         # The selected assistant owns execution. The parent may only report
         # its result, even after an error or an interrupted dispatch.
@@ -5556,7 +5564,7 @@ class BoxACPAgent:
         )
         if assistant and not state.prompt_stop_requested:
             prepared_input["code_assistant_tool"] = await self._run_code_assistant(
-                state, session_id, turn_id, assistant, request_text,
+                state, session_id, turn_id, assistant, request_text, saved=assistant_receipt,
             )
             if state.grant_store:
                 state.grant_store.code_assistant_blocked = True

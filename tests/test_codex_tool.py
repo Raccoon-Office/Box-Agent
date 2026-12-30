@@ -886,7 +886,81 @@ async def test_only_the_native_assistants_actual_decisions_are_relayed(tmp_path,
         await host.aclose()
 
 
-async def test_native_execution_cannot_be_repeated_on_lost_reply_or_changed_to_v1(tmp_path, adapter):
+@pytest.mark.parametrize("lost", ["notification", "receipt"])
+async def test_auto_recovery_reports_the_bound_native_turn_without_repeating_work(tmp_path, adapter, monkeypatch, lost):
+    from acp import RequestError
+    from box_agent.session_log import SessionLogDurabilityError
+
+    seen = []
+    continuations = []
+
+    class Offline(DummyConn):
+        async def session_update(self, session_id, update, **meta):
+            if getattr(update, "status", "") == "completed" and "answer native" in str(update.content):
+                raise ConnectionError("lost completion")
+            await super().session_update(session_id, update, **meta)
+
+    class Parent(DummyLLM):
+        async def generate_stream(self, messages, tools=None, **kwargs):
+            if not seen:
+                seen.append(next(m.content for m in messages if m.role == "user" and m.source != "runtime"))
+                yield StreamEvent(type="finish", finish_reason="tool", tool_calls=[
+                    ToolCall(id="duplicate", type="function", function=FunctionCall(
+                        name="write_file", arguments={"path": "duplicate.txt", "content": "second write"},
+                    )),
+                ])
+                return
+            yield StreamEvent(type="text", delta="reported")
+            yield StreamEvent(type="finish", finish_reason="stop")
+
+    mode = dict(sessionMode="code_agent", permissionMode="full_access")
+    host = BoxACPAgent(Offline(), config(tmp_path, adapter), Parent(), [], "system")
+    try:
+        session = await host.new_session(str(tmp_path), **mode)
+        turn = dict(session_id=session.session_id, prompt=[text_block("fix")], turnId="retry",
+                    codeAssistant=NATIVE, inputContext=request_context("fix"))
+        store = host._sessions[session.session_id].agent.session_log
+        if lost == "receipt":
+            append = store.append
+
+            def fail_result(kind, data, **kwargs):
+                if kind == "input/code_assistant" and "success" in data:
+                    raise SessionLogDurabilityError("lost receipt")
+                return append(kind, data, **kwargs)
+
+            monkeypatch.setattr(store, "append", fail_result)
+            with pytest.raises(RequestError, match="SESSION_STORAGE_UNAVAILABLE"):
+                await host.prompt(**turn)
+        else:
+            with pytest.raises(ConnectionError, match="lost completion"):
+                await host.prompt(**turn)
+        assert not seen and not store.has_committed_input("retry")
+        receipt = store.code_assistant_receipt("retry")
+        assert ("success" in receipt) == (lost == "notification")
+        await host.aclose()
+
+        host = BoxACPAgent(DummyConn(), config(tmp_path, adapter), Parent(), [], "system")
+        await host.load_session(str(tmp_path), session.session_id, **mode)
+        state = host._sessions[session.session_id]
+        state.config.agent.goal_autopilot_enabled = True
+        monkeypatch.setattr("box_agent.acp.should_continue_goal_autopilot",
+                            lambda *_: continuations.append(True) or False)
+        assert (await host.prompt(**turn, autoRecovery=True)).stop_reason == "end_turn"
+        assert (tmp_path / "methods").read_text().count("session/prompt") == 1
+        assert (tmp_path / "result").read_text().splitlines() == ["written by adapter"]
+        assert not (tmp_path / "duplicate.txt").exists()
+        assert not continuations
+        assert ("answer native" if lost == "notification" else "状态未知") in seen[0]
+        message = next(m for m in state.agent.messages if m.role == "user" and m.source != "runtime")
+        restored = message.input_facts["code_assistant_tool"]
+        assert restored["toolCallId"] == receipt["toolCallId"]
+        assert restored["rawOutput"] == receipt.get("rawOutput")
+    finally:
+        await host.aclose()
+
+
+@pytest.mark.parametrize("automatic", [False, True])
+async def test_native_execution_cannot_be_repeated_on_lost_reply_or_changed_to_v1(tmp_path, adapter, automatic):
     completions = []
 
     class Host(DummyConn):
@@ -904,6 +978,8 @@ async def test_native_execution_cannot_be_repeated_on_lost_reply_or_changed_to_v
                     inputContext=request_context("fix"))
         with pytest.raises(ConnectionError, match="lost completion"):
             await host.prompt(**turn, codeAssistant=NATIVE)
+        if automatic:
+            turn["autoRecovery"] = True
         for changed in ("codex", {"id": "other", "mode": "execute"}):
             with pytest.raises(ValueError, match="TURN_IDEMPOTENCY_CONFLICT"):
                 await host.prompt(**turn, codeAssistant=changed)

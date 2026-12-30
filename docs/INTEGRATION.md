@@ -92,7 +92,7 @@ box-agent config --get tools.codex_acp_path
 - Codex 自身的 `session/request_permission` 通过父会话转发，`toolCall._meta.codeAssistant` 标明来源。展示 `title`、`locations`、实际输入和 `options`，原样返回选中的 `optionId` 或 `cancelled`。选项可以有相同的 `kind`。这些选择不写入 Box-Agent 的会话授权。`permissionDenied` 表示曾拒绝或取消操作，Codex 仍可正常返回本轮结果。
 - 通过 `session/update` 的工具事件展示处理状态和最后一条文本回复，最长等待 15 分钟，回复最多 10 万字符。支持展示事件协商时，只有启用展示事件的客户端会收到额外的执行进度。进度只发送活动类别，不回传内部思考或逐条命令输出。助手的实际提问和最终结果始终返回。`rawOutput` 包含 `mode`、`stopReason`、`permissionDenied` 和 `truncated`。正常返回仅表示对话完成，改动和测试是否成功以实际结果为准。
 - 显式执行后，主模型本轮仅总结回复，不调用本地工具或继续执行原有目标。执行失败、复用结果或中断后状态未知时同样适用。下一条普通消息沿用原有工具设置。
-- 每条消息使用独立 `turnId`。同一轮传输重试须保留原始选择和输入，已有结果会复用，状态未知时不重发。打开历史仅回放结果。详见[执行记录](SESSION_LOG_FORMAT_CN.md#本轮代码助手的执行记录)。
+- 每条消息使用独立 `turnId`。同一轮传输重试须保留原始选择和输入。`autoRecovery` 不会发起新委托。已有执行记录时，恢复后只汇报已保存的结果或说明状态未知，助手和主模型都不会重做任务。打开历史仅回放结果。详见[执行记录](SESSION_LOG_FORMAT_CN.md#本轮代码助手的执行记录)。
 
 **用户没有预选助手时**
 
