@@ -83,6 +83,7 @@ def _target_comparison(series):
             or any(len(row["values"]) != len(labels) for row in series)):
         return None
     groups = {"高于": [], "等于": [], "低于": []}
+    pairs = []
     for label, value, goal in zip(labels, actual["values"], target["values"]):
         try:
             a, b = Decimal(value), Decimal(goal)
@@ -90,10 +91,13 @@ def _target_comparison(series):
             return None
         if not a.is_finite() or not b.is_finite():
             return None
-        groups["高于" if a > b else "低于" if a < b else "等于"].append(label)
+        op, sign = ("高于", ">") if a > b else ("低于", "<") if a < b else ("等于", "=")
+        groups[op].append(label)
+        pairs.append(f"{label} {value}{sign}{goal}")
     parts = [f"{op} {len(items)} 项" + ("（" + "、".join(items) + "）" if items else "")
              for op, items in groups.items()]
-    return "图中实际值与目标逐项比较，" + "，".join(parts) + "。按原指标方向核对标题、正文和备注。"
+    return ("实际值与目标逐项比较，" + "、".join(pairs) + "。" + "，".join(parts)
+            + "。以逐项结果为准，按原指标方向核对标题和备注中的次数与连续区间，勿用文稿结论反推数据。")
 
 
 def chart_readback(chart):

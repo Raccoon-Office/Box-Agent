@@ -85,6 +85,7 @@ def test_target_comparison_uses_aligned_chart_values_in_both_readbacks(tmp_path)
     fast = json.loads(invoke(tmp_path, QUICK, path, "--readback").splitlines()[0])["pages"][0]["charts"][0]
     comparison = design["target_comparison"]
     assert comparison == fast["target_comparison"]
+    assert "Q1 5>4、Q2 2=2、Q3 1<3、Q4 4<6" in comparison
     assert all(text in comparison for text in ("高于 1 项（Q1）", "等于 1 项（Q2）", "低于 2 项（Q3、Q4）"))
     assert "达标" not in comparison  # Lower duration might be better.
 
