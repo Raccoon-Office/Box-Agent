@@ -95,6 +95,20 @@ def chart_readback(chart):
         formats = dict.fromkeys(n.get("formatCode", "") for n in chart.findall(f".//c:{tag}/c:numFmt", NS))
         if formats:
             result[key] = sample(list(formats), 4)
+    # A literal "%" suffix and a scaling percent format have different meanings.
+    # Genuine rates above 100% are allowed. Show the scale instead of changing data.
+    for fmt in result.get("label_formats", []):
+        if not re.fullmatch(r"0(?:\.0{1,6})?%", fmt):
+            continue
+        example = next((v for row in result["series"] for v in row.get("values", [])
+                        if re.fullmatch(r"-?\d{1,12}(?:\.\d{1,12})?", v) and abs(float(v)) > 1), None)
+        if example:
+            digits = fmt.count("0") - 1
+            result["percent_review"] = (
+                f"数值 {example} 若采用标签格式 {fmt} 会显示为 {float(example):.{digits}%}。"
+                "请核对原始单位。若与原意不符，修正源数据或格式后重新导出。"
+            )
+            break
     custom = []
     for label in chart.findall(".//c:dLbls/c:dLbl", NS):
         text = label.find("c:tx", NS)

@@ -106,6 +106,34 @@ def test_fast_readback_uses_slide_order_and_distinguishes_label_overrides(tmp_pa
     assert invoke(tmp_path, QUICK, path).strip() == "PASSED"
 
 
+@pytest.mark.parametrize("value,fmt,expected", [
+    (75, "0.00%", "7500.00%"), (0.75, "0.00%", None),
+    (75, '0"%"', None), (75, r"0\%", None), (75, "General", None),
+])
+def test_chart_readback_shows_percentage_scaling_without_rewriting_units(tmp_path, value, fmt, expected):
+    from pptx.chart.data import CategoryChartData
+    from pptx.enum.chart import XL_CHART_TYPE
+
+    deck = Presentation()
+    slide = deck.slides.add_slide(deck.slide_layouts[6])
+    data = CategoryChartData()
+    data.categories = ["项目"]
+    data.add_series("进度", [value])
+    chart = slide.shapes.add_chart(XL_CHART_TYPE.BAR_CLUSTERED, 0, 0, Inches(6), Inches(3), data).chart
+    chart.plots[0].has_data_labels = True
+    chart.plots[0].data_labels.number_format = fmt
+    path = tmp_path / "units.pptx"
+    deck.save(path)
+    before = path.read_bytes()
+    report = json.loads(invoke(tmp_path, QUICK, path, "--readback").splitlines()[0])
+    info = report["pages"][0]["charts"][0]
+    assert info["series"][0]["values"] == [str(value)] and path.read_bytes() == before
+    if expected:
+        assert expected in info["percent_review"]
+    else:
+        assert "percent_review" not in info
+
+
 def test_large_chart_readback_signals_incomplete_evidence(tmp_path):
     from pptx.chart.data import CategoryChartData
     from pptx.enum.chart import XL_CHART_TYPE

@@ -117,6 +117,35 @@ def test_dense_card_variants_fit_without_dropping_content(tmp_path, variant, cou
     assert json.loads(deck_path.read_text())['slides'][0]['props']['items'] == props['items']
 
 
+def test_auto_chart_keeps_authored_highlights_visible_and_editable(tmp_path):
+    from pptx import Presentation
+
+    path, deck = render_case(tmp_path, ['chart-data-v1'] * 3, 'consulting-navy')
+    highlights = [{"label": "东部", "value": "60.00%", "note": "已办 12 件 / 共 20 件"},
+                  {"label": "西部", "value": "80.00%", "note": "已办 8 件 / 共 10 件"}]
+    for i, slide in enumerate(deck["slides"]):
+        slide["props"].update(chart_type="bar", categories=["东部", "西部"], value_suffix="%",
+                              series=[{"name": "办结率", "values": ["60", "80"]}],
+                              highlights=highlights if i != 1 else [], presentation="standard" if i == 2 else "auto")
+    source = render(tmp_path, path, deck)
+    html = source.read_text().split('<script data-deck-runtime="layout-registry">')[0]
+    first, blank, manual = html.split('<section class="slide layout-chart-data')[1:]
+    assert 'data-native-chart="true"' in first
+    for i, item in enumerate(highlights):
+        assert f'data-prop-path="highlights.{i}.note"' in first and item["note"] in first
+    assert "chart-presentation-standard" in blank and "chart-presentation-standard" in manual
+    out = tmp_path / "comparison.pptx"
+    exported = _run("html_to_editable_pptx.js", str(source), str(out), "--out", str(tmp_path / "previews"))
+    assert exported.returncode == 0, exported.stdout + exported.stderr
+    page = Presentation(out).slides[0]
+    assert any(shape.has_chart for shape in page.shapes)
+    texts = {shape.text: shape for shape in page.shapes if shape.has_text_frame}
+    for item in highlights:
+        assert item["note"] in texts
+        value = texts[item["value"]]
+        assert value.width >= 3.8 * value.text_frame.paragraphs[0].runs[0].font.size
+
+
 def test_required_pptx_overflow_returns_page_correction_and_preserves_draft(tmp_path):
     deck_path, _ = render_case(tmp_path, ['cards-grid-v1'])
     preload = tmp_path / 'overflow.cjs'

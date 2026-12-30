@@ -487,6 +487,11 @@ def main() -> int:
             }
             if result.get("delivery_path") and not changed:
                 result["next_action"] = "publish"
+                result["delivery_note"] = (
+                    "delivery_path 已按逐页审阅版本校验文件指纹。以本回执的页数、图表数据和待办为准。"
+                    "若用户另指定路径，原样复制到该路径后发布，避免覆盖无关文件。"
+                    "只有尚未核实的要求或新疑点才需补查，无需再写脚本解析中间报告或解压同一文件。"
+                )
             elif result.get("text_verification_failed_pages"):
                 result["next_action"] = "repair_recorded_issues"
             elif result["pending_pages"]:
@@ -524,7 +529,7 @@ def main() -> int:
                             result["risk_images"] = [image for image in targets["risk_images"] if pending.intersection(image["pages"])]
                             result["next_inspection"] = next_inspection(result["pages_to_inspect"], result["batches"])
             # Keep the current decision and outstanding pages visible even for long evidence reports.
-            first = ("ok", "next_action", "visual_review", "delivery_path", "next_inspection", "pending_pages", "fix_pages",
+            first = ("ok", "next_action", "visual_review", "delivery_path", "delivery_note", "next_inspection", "pending_pages", "fix_pages",
                      "unbuilt_pages", "reviewed_final_pages", "repair_issues", "slides", "native_charts")
             result = {**{key: result[key] for key in first if key in result}, **result}
             if args.command == "preview":

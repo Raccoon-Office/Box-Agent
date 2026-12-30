@@ -64,6 +64,37 @@ fs.writeFileSync(process.argv[2]+'/aligned.html',render.renderDocument(deck,them
     assert all(abs(item["left"]) <= 1 and abs(item["right"]) <= 1 for item in data), data
 
 
+def test_consulting_cards_reserve_the_summary_column_for_featured_layout(tmp_path):
+    data = browser_node(r"""
+const fs=require('fs'),{pathToFileURL}=require('url'),root=process.argv[1];
+const core=require(root+'/scripts/deck_spec_core.js'),matrix=require(root+'/scripts/render_theme_matrix.js'),reg=require(root+'/layouts/registry.js'),render=require(root+'/scripts/render_deck_html.js');
+const theme=core.getTheme('consulting-navy'),deck=matrix.previewDeck(theme,['balanced','featured'].map(()=>reg.getLayout('cards-grid-v1')));
+deck.slides.forEach((s,i)=>Object.assign(s.props,{composition:'standard',variant:i?'featured':'balanced',
+ items:['分组回访','跟进提醒','汇总结论'].map(title=>({kicker:'方案草案',title,body:'负责人核对清单，记录建议和实施时间。'}))}));
+const file=process.argv[2]+'/cards.html';
+fs.writeFileSync(file,render.renderDocument(deck,theme));
+(async()=>{const b=await launchBrowser(root);try{
+ const p=await b.newPage({viewport:{width:1920,height:1080}});
+ await p.goto(pathToFileURL(file).href+'?mode=export');
+ await p.evaluate(async()=>{await document.fonts.ready;await window.__deckTextReady});
+ console.log(JSON.stringify(await p.evaluate(()=>[...document.querySelectorAll('.layout-cards')].map(slide=>{
+   const cards=[...slide.querySelectorAll('.content-card')];
+   return {widths:cards.map(c=>c.getBoundingClientRect().width),label:getComputedStyle(cards[0],'::before').content,
+           boxes:cards.map(c=>c.getBoundingClientRect().toJSON()),bottom:slide.getBoundingClientRect().bottom,
+           titles:cards.map(c=>c.querySelector('h3').textContent)};
+ }))));
+}finally{await b.close()}})().catch(e=>{console.error(e);process.exit(1)});
+""", tmp_path)
+    balanced, featured = data
+    assert balanced["titles"] == featured["titles"] == ["分组回访", "跟进提醒", "汇总结论"]
+    assert max(balanced["widths"]) - min(balanced["widths"]) <= 1
+    assert "EXECUTIVE" not in balanced["label"]
+    assert "EXECUTIVE" in featured["label"] and featured["widths"][0] < featured["widths"][1]
+    first, second, third = featured["boxes"]
+    assert first["right"] <= min(second["left"], third["left"])
+    assert second["bottom"] <= third["top"] and third["bottom"] <= featured["bottom"] + 1
+
+
 @pytest.mark.parametrize("theme_id", ["technical-blueprint", "consulting-navy"])
 def test_dense_table_and_numbered_cards_keep_content_inside_their_frames(tmp_path, theme_id):
     data = browser_node(r"""

@@ -894,6 +894,10 @@ text to the request. If `omitted_from_page` is present, use
 `"$BOX_AGENT_PYTHON" scripts/extract_text.py output.pptx` for the remaining text.
 For charts, compare cached labels and values with the source. Check any custom
 labels against their own data points. Axis and data label formats are separate.
+For exact counts alongside rates, use a table when allowed. For charts, include
+units in the series name or visible caption. The HTML percent suffix appends a
+symbol. An Excel `0.00%` format multiplies by 100. Check `percent_review`
+against the source and check every requested column on the actual page.
 Do not patch the PPTX ZIP to restate values or enforce optional styling. Fix a
 confirmed error in the source and re-export. Check gaps marked `truncated` or
 `unverified` separately. Keep the required visual checks. Missing optional render dependencies do not

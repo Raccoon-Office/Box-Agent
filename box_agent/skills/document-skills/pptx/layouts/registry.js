@@ -1815,6 +1815,11 @@ function chartCategoryUnits(series, categories) {
 function chartPresentation(props, series) {
   const requested = props.presentation || "auto";
   if (requested === "standard" || requested === "traction") return requested;
+  // Only the summary panel renders the editable highlight fields.
+  if (Array.isArray(props.highlights) &&
+      props.highlights.some(item => item && textValue(item.label) && textValue(item.value))) {
+    return "traction";
+  }
   const chartType = props.chart_type || "column";
   if (!["line", "area"].includes(chartType) || series.length !== 1) return "standard";
   const narrative = [
@@ -2013,6 +2018,7 @@ function renderDataChart(slide, index, _design = null, renderContext = null) {
   ].join("\n");
 
   if (presentation === "traction") {
+    const authored = Array.isArray(p.highlights) && p.highlights.length > 0;
     let highlights = extractTractionHighlights(p, categories, series);
     if ((!Array.isArray(p.highlights) || p.highlights.length === 0) && highlights.length) {
       p.highlights = highlights.map(item => ({
@@ -2053,7 +2059,7 @@ function renderDataChart(slide, index, _design = null, renderContext = null) {
         header,
         '<div class="chart-traction-body" data-layout-region="content">',
         '<aside class="chart-traction-summary">',
-        '<p class="chart-traction-kicker">已验证信号</p>',
+        `<p class="chart-traction-kicker">${authored ? "数据要点" : "已验证信号"}</p>`,
         `<div class="chart-traction-kpis">${highlightMarkup}</div>`,
         editableText("p", "insight", p.insight || "", "chart-traction-insight"),
         "</aside>",

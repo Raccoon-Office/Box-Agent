@@ -127,6 +127,9 @@ layout is eligible. At zero, use editable text, cards or a qualitative dashboard
 unless the user explicitly authorized illustrative figures. When a project page
 needs both a thumbnail and metrics, choose a layout with both media and metric
 slots, such as `project-case-study-v1` when it fits.
+When a comparison requires exact counts and rates side by side and the user
+allows a table, prefer `table-data-v1`. Keep every requested column visible.
+Do not put counts and percentages on the same scale or leave counts only in notes.
 An actual chart needs supplied numbers and must fit the collection limits in the index;
 for two categories use chart-data-v1 (minimum 2), not chart-bar-v1 (minimum 3).
 chart-data-v1 takes up to 12 categories but at most 4 series. When one data

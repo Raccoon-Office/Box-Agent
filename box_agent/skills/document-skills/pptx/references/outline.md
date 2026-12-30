@@ -302,6 +302,8 @@ by the user.
 When that quantitative page is authored, labels, units, and values may occupy
 separate editable KPI/chart fields. Preserve all page quantities and matching
 labels, but do not repeat a long source sentence in every card or data cell.
+For exact comparisons across columns with different units, use `layout: matrix`
+and name all required columns in `visual` when a table is acceptable.
 For strict source-only briefs, omit optional explanatory copy when the user did
 not supply it; reserve visible `待补充` for genuinely required missing fields.
 
