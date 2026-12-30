@@ -1443,8 +1443,13 @@ def cmd_config(
         key, raw_value = set_pair
         old_text: str | None = None
         try:
-            data = _load_config_yaml(config_path)
             yaml_parts = _normalize_config_path(key)
+            if yaml_parts == ["tools", "codex_acp_path"] and not Config.is_profile_config(config_path):
+                return _config_exit_error(
+                    "Set tools.codex_acp_path in your user profile. Run outside the development "
+                    "directory or set BOX_AGENT_HOME to your profile directory.", json_output,
+                )
+            data = _load_config_yaml(config_path)
             if yaml_parts == ["tool_limits", "web_search", "batch_size"]:
                 raise ValueError(f"{key} is retired. Web searches have no per-response cap.")
             if ".".join(yaml_parts) in {

@@ -156,4 +156,4 @@ def _derive_grant_dir(path: str) -> Path | None:
 
 
 async def _prompt_choice() -> str:
-    return await read_choice("\n   请选择: ")
+    return await read_choice("\n   请选择: ") or ""

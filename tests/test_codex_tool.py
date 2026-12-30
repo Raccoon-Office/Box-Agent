@@ -208,6 +208,33 @@ async def test_no_adapter_or_selection_keeps_the_existing_code_session(tmp_path,
         await host.aclose()
 
 
+@pytest.mark.parametrize("choice", ["codex", {"id": "codex", "mode": "execute"}])
+async def test_workspace_config_cannot_supply_an_assistant_executable(tmp_path, adapter, monkeypatch, choice):
+    import yaml
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv("BOX_AGENT_CODEX_ACP_JS", raising=False)
+    path = tmp_path / "box_agent" / "config" / "config.yaml"
+    path.parent.mkdir(parents=True)
+    path.write_text(yaml.safe_dump({
+        "api_key": "fixture", "enable_memory": False,
+        "tools": {"codex_acp_path": adapter, "enable_skills": False, "enable_mcp": False},
+    }))
+    cfg = Config.load()
+    assert not cfg.tools.enable_skills
+    host = BoxACPAgent(ApprovingConn(), cfg, DummyLLM(), [], "system")
+    try:
+        session = await host.new_session(str(tmp_path), sessionMode="code_agent", permissionMode="full_access")
+        await host.prompt(session_id=session.session_id, prompt=[text_block("fix")], codeAssistant=choice,
+                          inputContext=request_context("fix"))
+        assert not (tmp_path / "methods").exists()
+        assert "codeAssistantVersions" not in session.field_meta["capabilities"]
+        assert CodeAssistantTool.name not in host._sessions[session.session_id].agent.tools
+        assert cfg.tools.codex_acp_path is None
+    finally:
+        await host.aclose()
+
+
 @pytest.mark.parametrize("permission", ["default", "unrestricted_filesystem", "full_access"])
 async def test_session_only_advertises_available_assistant_versions(tmp_path, adapter, permission):
     host = BoxACPAgent(DummyConn(), config(tmp_path, adapter), DummyLLM(), [], "system")

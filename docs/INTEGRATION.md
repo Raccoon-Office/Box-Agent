@@ -71,7 +71,7 @@ Box-Agent 提供本地代码任务的 ACP 委托能力。单独升级 Box-Agent 
 
 **独立部署**
 
-宿主可通过 `tools.codex_acp_path` 指定可信的适配器可执行文件，使用绝对路径。macOS 和 Linux 可按下列方式准备。
+在用户配置 `~/.box-agent/config/config.yaml` 中，可将 `tools.codex_acp_path` 设为可信适配器的绝对路径。指定 `BOX_AGENT_HOME` 时，使用该目录下的 `config/config.yaml`。如果启动目录中的 `box_agent/config/config.yaml` 被选为开发配置，Box-Agent 会忽略其中的适配器路径，其他配置照常生效。请在开发目录外运行设置命令，或指定 `BOX_AGENT_HOME`。macOS 和 Linux 可按下列方式准备。
 
 ```sh
 npm install -g @agentclientprotocol/codex-acp@2.18.0

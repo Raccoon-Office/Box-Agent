@@ -598,6 +598,9 @@ A retry with an unfinished receipt reports an unknown outcome without resending.
 If automatic recovery finds no dispatch receipt for a v2 turn, record a local
 reply and end the turn. Neither the parent nor the assistant starts work.
 Utility and device expert sessions do not advertise local code assistants.
+Only the active user profile or an explicit host setting can choose the
+adapter. Ignore executable paths in working-directory configuration before
+registering tools, advertising capabilities or starting an assistant.
 An explicit v2 choice in a local code prompt delegates the original task
 directly to the configured ACP assistant at any Box permission level. Require
 non-empty `inputContext.userRequest` instead of forwarding mixed host text.

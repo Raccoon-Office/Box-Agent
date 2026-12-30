@@ -73,19 +73,35 @@ def test_cmd_config_set_bootstraps_and_updates_raw_yaml(
     assert data["api_key"] == "sk-new-key"
 
 
-def test_codex_adapter_config_requires_an_absolute_path(tmp_path, monkeypatch, capsys):
-    path = tmp_path / "config.yaml"
+@pytest.mark.parametrize("explicit", [False, True])
+def test_codex_adapter_config_requires_an_absolute_path(tmp_path, monkeypatch, capsys, explicit):
+    monkeypatch.chdir(tmp_path)
+    if explicit:
+        monkeypatch.setenv("BOX_AGENT_HOME", str(tmp_path / "profile"))
+    path = cli.state_path("config/config.yaml")
+    path.parent.mkdir(parents=True)
     _write_config(path)
-    monkeypatch.setattr(cli.Config, "find_config_file", lambda _name: path)
     key = "tools.codex_acp_path"
     adapter = str(tmp_path / "Codex Tools" / "codex-acp")
     assert cli.cmd_config(set_pair=(key, adapter)) == 0
+    assert cli.Config.load().tools.codex_acp_path == adapter
     assert cli.cmd_config(set_pair=(key, "npx codex-acp")) != 0
     capsys.readouterr()
     assert cli.cmd_config(get_key=key) == 0
     assert capsys.readouterr().out.strip() == adapter
     assert cli.cmd_config(set_pair=(key, "null")) == 0
     assert cli.Config.from_yaml(path).tools.codex_acp_path is None
+
+
+def test_codex_adapter_setting_never_writes_development_config(tmp_path, monkeypatch, capsys):
+    monkeypatch.chdir(tmp_path)
+    path = tmp_path / "box_agent" / "config" / "config.yaml"
+    path.parent.mkdir(parents=True)
+    _write_config(path)
+    before = path.read_bytes()
+    assert cli.cmd_config(set_pair=("tools.codex_acp_path", str(tmp_path / "adapter"))) != 0
+    assert path.read_bytes() == before
+    assert "BOX_AGENT_HOME" in capsys.readouterr().out
 
 
 def test_config_exposes_self_evolve_switches_and_rejects_invalid_updates(tmp_path, monkeypatch, capsys):

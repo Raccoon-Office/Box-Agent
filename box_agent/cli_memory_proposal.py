@@ -34,8 +34,9 @@ _APPLY_KEYS = {"a", "apply", "1", "y", "yes"}
 _PLAN_REJECT_KEYS = {"r", "reject", "2", "n", "no"}
 
 
-async def _prompt(prompt_text: str) -> str:
-    return (await read_choice(prompt_text)).lower()
+async def _prompt(prompt_text: str) -> str | None:
+    choice = await read_choice(prompt_text)
+    return choice.lower() if choice is not None else None
 
 
 def _render_diff(old: str, new: str, max_lines: int = 40) -> str:
@@ -108,6 +109,8 @@ class CLIMemoryProposalNegotiator:
             f"[回车/s] skip — 暂不{Colors.RESET}"
         )
         choice = await _prompt("  选择 [1/2/回车]: ")
+        if choice is None:
+            return
 
         try:
             if choice in _APPLY_KEYS:
@@ -152,6 +155,8 @@ class CLIMemoryProposalNegotiator:
             print(f"{Colors.CYAN}[{i}/{len(candidates)}]{Colors.RESET} {preview}")
             print(f"  {Colors.DIM}hits={cand.hits}  confidence={cand.confidence:.2f}{Colors.RESET}")
             choice = await _prompt("  选择 [1/2/3]: ")
+            if choice is None:
+                break
             if choice in _PIN_KEYS:
                 decisions[cand.entry_id] = "pin"
                 print(f"  {Colors.GREEN}✓ 已加入核心记忆{Colors.RESET}")
@@ -163,6 +168,8 @@ class CLIMemoryProposalNegotiator:
                 print(f"  {Colors.YELLOW}↷ 暂不{Colors.RESET}")
             print()
 
+        if not decisions:
+            return
         try:
             counts = await asyncio.to_thread(
                 self._mgr.consume_core_proposal,

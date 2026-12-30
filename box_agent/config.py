@@ -520,6 +520,11 @@ class Config(BaseModel):
             raise FileNotFoundError("Configuration file not found. Run scripts/setup-config.sh or place config.yaml in box_agent/config/.")
         return cls.from_yaml(config_path)
 
+    @staticmethod
+    def is_profile_config(path: Path) -> bool:
+        """Only the active user's profile may select an executable via YAML."""
+        return path.absolute() == state_path("config/config.yaml")
+
     @classmethod
     def from_yaml(cls, config_path: str | Path) -> "Config":
         """Load configuration from YAML file
@@ -704,6 +709,11 @@ class Config(BaseModel):
 
         # Parse tools configuration
         tools_data = data.get("tools", {})
+        # Development YAML is discovered relative to the launch directory.
+        # It must not opt into delegation or replace the host's adapter.
+        if "codex_acp_path" in tools_data and not cls.is_profile_config(config_path):
+            tools_data = tools_data.copy()
+            del tools_data["codex_acp_path"]
 
         # Parse MCP configuration
         mcp_data = tools_data.get("mcp", {})

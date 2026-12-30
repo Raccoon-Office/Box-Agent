@@ -56,8 +56,10 @@ def watch_escape(terminal: Input | None, cancel: Callable[[], None]) -> Iterator
         _turn.reset(token)
 
 
-async def read_choice(prompt_text: str) -> str:
-    """Use a separate buffer without the command history or its completion bindings."""
+async def read_choice(prompt_text: str) -> str | None:
+    """Enter returns an empty choice. An interrupted or closed prompt returns None."""
+    if turn_stopped():
+        return None
     bindings = KeyBindings()
 
     @bindings.add(Keys.Escape, eager=True)
@@ -70,6 +72,6 @@ async def read_choice(prompt_text: str) -> str:
         turn = _turn.get()
         if turn is not None:
             turn.stop()
-        return ""
+        return None
     except EOFError:
-        return ""
+        return None
