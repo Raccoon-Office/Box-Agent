@@ -67,6 +67,7 @@ def test_excel_row_check_explains_when_to_preserve_or_map_headers():
 def test_reconciliation_exposes_a_rank_check_against_the_chosen_comparison_set():
     loader, skill = _load_skill()
     assert "对账" in skill.description and "排名" in skill.description
+    assert "checked_rank" in skill.content and "排序方向" in skill.content
     assert loader.filter_by_query("请跨表对账并核实分组排名")[0].name == skill.name
     example = re.search(r"```python\n(def checked_rank\(.*?\n)```", _analysis_reference(skill), re.S)
     assert example

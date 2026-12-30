@@ -54,6 +54,9 @@ async def test_pptx_workflow_error_preserves_no_install_constraints(monkeypatch,
 
     assert not result.success
     assert result.error.startswith("PYTHON_PPTX_NEW_DECK_BLOCKED")
+    assert 'get_skill(skill_name="pptx")' in result.error
+    assert "selected mode" in result.error and "editable" in result.error
+    assert "images_to_pptx" not in result.error and "PptxGenJS" not in result.error
     assert "does not authorize installing dependencies" in result.error
     assert "already available" in result.error
 

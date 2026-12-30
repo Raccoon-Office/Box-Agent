@@ -24,7 +24,11 @@ preserve the original file structure; `python-pptx` must not create a new deck.
 For a new deck with an ordered page list and enough supplied material to start
 writing, use the direct-writing example in `references/outline.md`. Keep the
 page order and explicit constraints, with placeholders for required missing
-private facts. Write `outline.json` in one `write_file` call if it fits.
+private facts. Derive only the requested metrics. Use the same population and
+period on both sides of a comparison. A total target cannot be used as a
+subgroup's target without an explicit allocation. Check that counts fit the
+population before writing them into the outline.
+Write `outline.json` in one `write_file` call if it fits.
 
 For a finished deck that can proceed directly to design, run the combined
 outline check and design preparation next. Use the presentation directory prefix

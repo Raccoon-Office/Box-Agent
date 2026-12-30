@@ -134,6 +134,14 @@ def test_fast_name_keeps_the_original_tool_exposure_and_trusted_resource_path(lo
     assert SKILL_TOOL_HINTS["ppt-fast"] == {"append_file", "query_jsonl"}
 
 
+def test_native_charts_keep_mode_selection_and_metric_scope(loader):
+    entry = loader.get_skill("pptx").content
+    assert "原生可编辑图表" in entry.split("## 确定模式", 1)[0]
+    assert "逐期对照目标" in entry
+    fast = loader.get_skill("ppt-fast").content
+    assert "same population" in fast and "explicit allocation" in fast
+
+
 def test_design_pptx_and_html_have_distinct_destinations(loader):
     entry = loader.get_skill("pptx").content
     destinations = {line.split("|")[1].strip(): line.split("|")[2].strip()

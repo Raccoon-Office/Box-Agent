@@ -2422,9 +2422,10 @@ necessary inputs from files. Code is never automatically replayed."""
                 content="",
                 error=(
                     "PYTHON_PPTX_NEW_DECK_BLOCKED: execute_code must not create "
-                    "new PPT/PPTX decks with python-pptx. Use the pptx skill's "
-                    "HTML-first workflow (deck.html -> screenshots -> images_to_pptx) "
-                    "or confirmed PptxGenJS native workflow instead. Python is "
+                    "new PPT/PPTX decks with python-pptx. Follow the pptx entry "
+                    '(get_skill(skill_name="pptx") if needed). Keep the selected mode '
+                    "or follow its mode selection steps. Use that workflow's editable "
+                    "export and check the saved deck. Python is "
                     "allowed for data preparation, extraction, QA, and narrow edits "
                     "to existing decks. This error does not authorize installing dependencies: "
                     "respect the user's no-install constraints and use an already available "
