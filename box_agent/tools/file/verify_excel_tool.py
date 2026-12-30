@@ -267,6 +267,20 @@ class WorkbookChecks:
         return incomplete or stale
 
 
+def _boundary_review(rules: dict[str, str]) -> str:
+    """Explain a checked rule without claiming that a hypothetical input occurred."""
+    for name, rule in rules.items():
+        # Only a difference of two distinct fields with a zero floor, in either order.
+        match = re.fullmatch(r"max\((0,)?(\w+)-(\w+)(,0)?\)", "".join(rule.split()))
+        if not match or not (match[1] or match[4]):
+            continue
+        left, right = match[2], match[3]
+        if left != right and left.isidentifier() and right.isidentifier():
+            return (f"若 {left}=0 且 {right}<0，则 {name}=-{right}>0。"
+                    "请在说明里区分这一组合和单独的零值条件，勿把单行结果当作通则。")
+    return "留意多个边界条件同时成立时的结果。"
+
+
 def _acceptance(report: dict, context: ToolInvocationContext | None, source: Path | None, digest: str) -> dict:
     """Separate observed facts from judgments. Never cache the current run's plan."""
     verified, review = [], []
@@ -339,7 +353,8 @@ def _acceptance(report: dict, context: ToolInvocationContext | None, source: Pat
         if not report["text_review"].get("cells"):
             review.append("未读到说明页的文字或常量。请核对要求的说明是否齐全。")
         else:
-            review.append("直接对照 text_review 的说明文字与规则，留意多个边界条件同时成立时的结果。"
+            rules = business.get("rules", {}) if "rules" in verified else {}
+            review.append("直接对照 text_review 的说明文字与规则。" + _boundary_review(rules)
                           + ("按 text_key_facts 核对实际编号。" if facts else ""))
         if report["text_review"].get("truncated"):
             review.append("文字截断，只补读遗漏的说明。")

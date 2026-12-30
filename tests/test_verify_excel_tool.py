@@ -1102,6 +1102,30 @@ def test_explanation_uses_source_id_and_numeric_cells_without_inventing_failures
     assert "compare" not in fixed["business"]["text_key_facts"][0]
 
 
+@pytest.mark.parametrize("rule", ["max(0, quota - balance)", "max(balance_target - balance, 0)"])
+def test_explanation_review_distinguishes_a_zero_target_and_a_negative_balance(rule):
+    from box_agent.tools.file.verify_excel_tool import _acceptance
+
+    target = "quota" if "quota" in rule else "balance_target"
+    report = {"status": "valid", "business": {"rules": {"required": rule}}}
+    assert not _acceptance(report, None, None, "")["review"]
+    report["text_review"] = {"cells": {"A1": "No quota always means no payment."}}
+    evidence = _acceptance(report, None, None, "")
+    assert "rules" in evidence["verified"] and "failed" not in evidence
+    review, = evidence["review"]
+    assert f"{target}=0" in review and "balance<0" in review and "required=-balance>0" in review
+
+
+@pytest.mark.parametrize("rule", ["max(0, a - a)", "max(0, a - 1)", "max(1, a - b)", "max(0, a - b * 2)"])
+def test_explanation_review_does_not_assume_a_simple_difference(rule):
+    from box_agent.tools.file.verify_excel_tool import _acceptance
+
+    report = {"status": "valid", "business": {"rules": {"required": rule}},
+              "text_review": {"cells": {"A1": "See rules"}}}
+    review, = _acceptance(report, None, None, "")["review"]
+    assert "多个边界条件" in review
+
+
 @pytest.mark.asyncio
 async def test_append_evidence_includes_styled_empty_cells_and_scoped_review(tmp_path):
     from openpyxl.styles import Alignment
