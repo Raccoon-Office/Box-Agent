@@ -11,10 +11,14 @@ import pytest
 from box_agent.plugins.management import manage
 from box_agent.plugins.standard_package import inspect_standard_plugin
 from box_agent.tools.skill_loader import SkillLoader
-from scripts.generate_skills_manifest import SKILLS_DIR
+from scripts.generate_skills_manifest import BUILTIN_SKILL_NAMES, SKILLS_DIR
 
 
 TUTORIAL = SKILLS_DIR / "raccoon-plugin-dev"
+pytestmark = pytest.mark.skipif(
+    TUTORIAL.name not in BUILTIN_SKILL_NAMES,
+    reason="This distribution does not ship the raccoon-plugin-dev tutorial",
+)
 
 
 def run_script(script, *args, check=True):
