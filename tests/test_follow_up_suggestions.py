@@ -1,5 +1,5 @@
 
-from tests.acp_helpers import acp_params
+from tests.acp_helpers import acp_params, initialize_display_host
 from acp.schema import SessionNotification
 import asyncio
 from copy import copy
@@ -699,6 +699,7 @@ async def test_acp_strips_model_metadata_across_activity_and_emits_suggestions(
         [],
         "system",
     )
+    await initialize_display_host(agent)
     session = await agent.new_session(
         **acp_params(SimpleNamespace(cwd=str(tmp_path), field_meta={"follow_up_suggestions": True}))
     )
@@ -763,6 +764,7 @@ async def test_acp_generates_suggestions_in_background_without_blocking_prompt(
         "system",
         skill_loader=loader,
     )
+    await initialize_display_host(agent)
     session = await agent.new_session(
         **acp_params(SimpleNamespace(
             cwd=str(tmp_path),
@@ -841,6 +843,7 @@ async def test_acp_cancels_stale_background_suggestions_when_next_turn_starts(
         [],
         "system",
     )
+    await initialize_display_host(agent)
     session = await agent.new_session(
         **acp_params(SimpleNamespace(
             cwd=str(tmp_path),
@@ -898,6 +901,7 @@ async def test_acp_does_not_mix_follow_up_suggestions_with_user_decision(tmp_pat
         [],
         "system",
     )
+    await initialize_display_host(agent)
     session = await agent.new_session(
         **acp_params(SimpleNamespace(
             cwd=str(tmp_path),

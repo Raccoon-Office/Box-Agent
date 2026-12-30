@@ -463,34 +463,43 @@ sys.exit(1)
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("standalone", [False, True])
 async def test_sandbox_python_uses_uv_when_ensurepip_is_unavailable(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
+    standalone: bool,
 ) -> None:
     python_path = tmp_path / "sandbox" / "venv" / "bin" / "python"
+    monkeypatch.setenv("EXPECT_STANDALONE", str(int(standalone)))
     _write_python_executable(python_path, """
-import sys
+import os, sys
 from pathlib import Path
 args = sys.argv[1:]
+if os.environ["EXPECT_STANDALONE"] == "1":
+    assert args.pop(0) == "-I"
 if args == ["-c", "import pip"]:
     sys.exit(0 if (Path(__file__).parent / "pip-ready").exists() else 1)
 print("No module named ensurepip", file=sys.stderr)
 sys.exit(1)
 """, monkeypatch)
-    uv_path = tmp_path / "bin" / "uv"
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    uv_path = tmp_path / ".local" / "bin" / ("uv.exe" if os.name == "nt" else "uv")
     _write_python_executable(uv_path, """
-import sys
+import os, sys
 from pathlib import Path
+if os.environ["EXPECT_STANDALONE"] == "1":
+    assert sys.argv.pop(1) == "--no-config"
 assert sys.argv[1:3] == ["pip", "install"]
 python = Path(sys.argv[sys.argv.index("--python") + 1])
 (python.parent / "pip-ready").touch()
 """, monkeypatch)
+    uv_path.chmod(uv_path.stat().st_mode | 0o111)
     monkeypatch.setattr(
         jupyter_tool.shutil,
         "which",
-        lambda *_args, **_kwargs: str(uv_path),
+        lambda *_args, **_kwargs: None if standalone else str(uv_path),
     )
-    env = SandboxEnvironment(base_dir=tmp_path / "sandbox")
+    env = SandboxEnvironment(base_dir=tmp_path / "sandbox", standalone=standalone)
     env.python_path = python_path
 
     await env._ensure_pip_available(None, None)
@@ -739,6 +748,227 @@ async def test_cold_execution_does_not_provision_a_missing_standalone_sandbox(tm
     assert not result.success and "RUNTIME_NOT_READY" in result.error
     assert not tool.has_live_kernel
     provision.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_standalone_preparation_is_atomic_offline_and_reusable(tmp_path, monkeypatch):
+    _clear_python_runtime_env(monkeypatch)
+    root = tmp_path / "standalone with spaces"
+    monkeypatch.setattr(jupyter_tool, "standalone_python_candidates", lambda: [tmp_path / "missing", Path(sys.executable)])
+    monkeypatch.setenv("PYTHONPATH", str(tmp_path))
+    (tmp_path / "ipykernel_launcher.py").write_text("raise RuntimeError('untrusted import')")
+    installer = AsyncMock(side_effect=AssertionError("implicit package installation"))
+    monkeypatch.setattr(SandboxEnvironment, "_install_defaults", installer)
+    first, second = (SandboxEnvironment(root, standalone=True) for _ in range(2))
+    await asyncio.gather(first.ensure_ready(provision=False), second.ensure_ready(provision=False))
+    assert first.python_path == second.python_path and first.python_path.is_file()
+    assert list(root.iterdir()) == [first.venv_dir]
+    assert "-I" in first.get_kernel_spec()["argv"]
+    assert "PYTHONPATH" not in first._subprocess_env(for_kernel=True)
+    monkeypatch.setattr(jupyter_tool, "standalone_python_candidates", lambda: pytest.fail("rediscovered Python"))
+    third = SandboxEnvironment(root, standalone=True)
+    await third.ensure_ready(provision=False)
+    assert third.python_path == first.python_path
+    installer.assert_not_called()
+
+
+def test_frozen_standalone_kernel_requires_the_session_to_opt_in(tmp_path, monkeypatch):
+    _clear_python_runtime_env(monkeypatch)
+    monkeypatch.setattr(jupyter_tool, "IS_FROZEN", True)
+    env = SandboxEnvironment(tmp_path, standalone=True)
+    tool = JupyterSandboxTool()
+    with pytest.raises(RuntimeError, match="ISOLATED_KERNEL_UNAVAILABLE"):
+        tool._create_session("managed", tmp_path, env)
+    tool.auto_prepare_python = True
+    assert isinstance(tool._create_session("standalone", tmp_path, env), JupyterKernelSession)
+
+
+@pytest.mark.asyncio
+async def test_first_explicit_install_targets_only_the_standalone_venv(tmp_path, monkeypatch):
+    _clear_python_runtime_env(monkeypatch)
+    monkeypatch.setattr(jupyter_tool, "SANDBOX_BASE_DIR", tmp_path)
+    monkeypatch.setattr(jupyter_tool, "standalone_python_candidates", lambda: [Path(sys.executable)])
+    tool = JupyterSandboxTool()
+    tool.auto_prepare_python = True
+    installed = []
+
+    async def install(env, packages):
+        assert env.standalone and env.is_created
+        assert env.venv_dir == tmp_path / "standalone" / "venv"
+        installed.append(packages)
+        return True, ""
+
+    monkeypatch.setattr(SandboxEnvironment, "install_packages", install)
+    result = await jupyter_tool.InstallPythonPackagesTool(tool).execute(["example"])
+    assert result.success and installed == [["example"]]
+
+
+@pytest.mark.asyncio
+async def test_standalone_skips_broken_kernel_and_recovers_without_replacing_live_files(tmp_path, monkeypatch):
+    import venv
+
+    _clear_python_runtime_env(monkeypatch)
+    broken = SandboxEnvironment(tmp_path / "broken")
+    venv.EnvBuilder(with_pip=False, symlinks=os.name != "nt").create(broken.venv_dir)
+    launcher = next(broken.venv_dir.rglob("site-packages")) / "ipykernel_launcher.py"
+    launcher.write_text("if __name__ == '__main__': import ipykernel.kernelapp")
+    monkeypatch.setattr(jupyter_tool, "standalone_python_candidates", lambda: [broken.python_path, Path(sys.executable)])
+    for root in (tmp_path / "fresh", broken.base_dir):
+        env = SandboxEnvironment(root, standalone=True)
+        await env.ensure_ready(provision=False)
+        check = await jupyter_tool.probe_python(str(env.python_path), ["ipykernel.kernelapp"], isolated=True)
+        assert check["status"] == "ready"
+        assert env.venv_dir != broken.venv_dir
+        with monkeypatch.context() as patch:
+            patch.setattr(jupyter_tool, "standalone_python_candidates", lambda: pytest.fail("unexpected rebuild"))
+            reused = SandboxEnvironment(root, standalone=True)
+            await reused.ensure_ready(provision=False)
+            assert reused.python_path == env.python_path
+    assert launcher.read_text() == "if __name__ == '__main__': import ipykernel.kernelapp"
+    if os.name != "nt":
+        alias = tmp_path / "alias"
+        alias.symlink_to(broken.base_dir, target_is_directory=True)
+        via_alias = SandboxEnvironment(alias, standalone=True)
+        await via_alias.ensure_ready(provision=False)
+        assert via_alias.venv_dir.samefile(env.venv_dir)
+
+
+def test_standalone_installer_retains_mirror_and_proxy_but_not_install_destinations(tmp_path, monkeypatch):
+    _clear_python_runtime_env(monkeypatch)
+    settings = {"PIP_INDEX_URL": "https://mirror.invalid/simple", "HTTPS_PROXY": "http://proxy.invalid"}
+    env = SandboxEnvironment(tmp_path, runtime_env=settings, standalone=True)
+    for name in ("PIP_PREFIX", "PIP_ROOT", "PIP_PYTHON", "PIP_USER", "UV_TARGET", "UV_PREFIX"):
+        monkeypatch.setenv(name, "external")
+    install = env._standalone_install_env()
+    assert settings.items() <= install.items()
+    assert install["PIP_CONFIG_FILE"] == os.devnull
+    assert not {"PIP_PREFIX", "PIP_ROOT", "PIP_PYTHON", "PIP_USER", "UV_TARGET", "UV_PREFIX"} & install.keys()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("frozen", [False, True])
+async def test_standalone_explicit_install_bootstraps_missing_pip_offline(tmp_path, monkeypatch, frozen):
+    import venv
+    import zipfile
+
+    _clear_python_runtime_env(monkeypatch)
+    monkeypatch.setattr(jupyter_tool, "SANDBOX_BASE_DIR", tmp_path / "sandbox")
+    monkeypatch.setattr(jupyter_tool, "IS_FROZEN", frozen)
+    # A minimal candidate supplies the kernel entry point but no site-wide pip.
+    seed = SandboxEnvironment(tmp_path / "中文 'seed'")
+    venv.EnvBuilder(with_pip=False, symlinks=os.name != "nt").create(seed.venv_dir)
+    packages = next(seed.venv_dir.rglob("site-packages"))
+    (packages / "ipykernel_launcher.py").touch()
+    (packages / "ipykernel").mkdir()
+    (packages / "ipykernel" / "kernelapp.py").touch()
+    monkeypatch.setattr(jupyter_tool, "standalone_python_candidates", lambda: [seed.python_path])
+    monkeypatch.setenv("PIP_NO_INDEX", "1")
+    outside = tmp_path / "outside"
+    config = tmp_path / "pip.conf"
+    config.write_text(f"[install]\ntarget = {outside}\n")
+    monkeypatch.setenv("PIP_CONFIG_FILE", str(config))
+    if frozen:
+        monkeypatch.setenv("PIP_TARGET", str(outside))
+    monkeypatch.setenv("PIP_FIND_LINKS", str(tmp_path))
+    with zipfile.ZipFile(tmp_path / "tabulate-0.1-py3-none-any.whl", "w") as wheel:
+        wheel.writestr("tabulate.py", "marker = 42\n")
+        wheel.writestr("tabulate-0.1.dist-info/METADATA", "Metadata-Version: 2.1\nName: tabulate\nVersion: 0.1\n")
+        wheel.writestr("tabulate-0.1.dist-info/WHEEL", "Wheel-Version: 1.0\nRoot-Is-Purelib: true\nTag: py3-none-any\n")
+        wheel.writestr("tabulate-0.1.dist-info/RECORD", "")
+
+    tool = JupyterSandboxTool()
+    tool.auto_prepare_python = True
+    env = tool._get_sandbox_env()
+    await env.ensure_ready(provision=False)
+    pth = next(env.venv_dir.rglob("box-agent.pth")).read_bytes()
+    # Older Python reads .pth using the locale even when the source path is Unicode.
+    assert pth.decode("gbk") == pth.decode("utf-8") == pth.decode("ascii")
+    initial = await jupyter_tool.probe_python(str(env.python_path), ["pip"], isolated=True)
+    assert initial["missing_modules"] == ["pip"]
+    installer = jupyter_tool.InstallPythonPackagesTool(tool)
+    if frozen:
+        denied = await installer.execute(["not-allowed"])
+        assert not denied.success and "PACKAGE_NOT_ALLOWED" in denied.error
+        assert not list(env.venv_dir.rglob("pip/__init__.py"))
+    else:
+        with monkeypatch.context() as patch:
+            patch.setattr(SandboxEnvironment, "_ensure_pip_available", AsyncMock(side_effect=RuntimeError("failed")))
+            failed = await installer.execute(["tabulate"])
+            assert not failed.success and "PIP_UNAVAILABLE" in failed.error
+    result = await installer.execute(["tabulate"])
+    assert result.success, result.error
+    installed = await jupyter_tool.probe_python(str(env.python_path), ["pip", "tabulate"], isolated=True)
+    original = await jupyter_tool.probe_python(str(seed.python_path), ["pip", "tabulate"], isolated=True)
+    assert not outside.exists()
+    assert installed["status"] == "ready"
+    assert original["missing_modules"] == ["pip", "tabulate"]
+
+
+@pytest.mark.asyncio
+async def test_standalone_cancel_during_directory_creation_cleans_late_result(tmp_path, monkeypatch):
+    _clear_python_runtime_env(monkeypatch)
+    monkeypatch.setattr(jupyter_tool, "standalone_python_candidates", lambda: [Path(sys.executable)])
+    original = jupyter_tool.tempfile.mkdtemp
+    created = asyncio.Event()
+    release = threading.Event()
+    loop = asyncio.get_running_loop()
+
+    def delayed_create(**kwargs):
+        directory = original(**kwargs)
+        loop.call_soon_threadsafe(created.set)
+        assert release.wait(timeout=10)
+        return directory
+
+    env = SandboxEnvironment(tmp_path, standalone=True)
+    monkeypatch.setattr(jupyter_tool.tempfile, "mkdtemp", delayed_create)
+    task = asyncio.create_task(env.ensure_ready(provision=False))
+    try:
+        await asyncio.wait_for(created.wait(), timeout=5)
+        task.cancel()
+    finally:
+        release.set()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert not list(tmp_path.iterdir())
+
+
+@pytest.mark.asyncio
+async def test_standalone_candidate_failure_and_cancellation_leave_no_partial_runtime(tmp_path, monkeypatch):
+    _clear_python_runtime_env(monkeypatch)
+    monkeypatch.setattr(jupyter_tool, "standalone_python_candidates", lambda: [Path(sys.executable)])
+    root = tmp_path / "standalone"
+    env = SandboxEnvironment(root, standalone=True)
+    with monkeypatch.context() as patch:
+        probe = AsyncMock(return_value={"status": "unavailable"})
+        patch.setattr(jupyter_tool, "probe_python", probe)
+        with pytest.raises(RuntimeError, match="RUNTIME_NOT_READY"):
+            await env.ensure_ready(provision=False)
+        assert not list(root.iterdir())
+        probe.side_effect = asyncio.CancelledError
+        with pytest.raises(asyncio.CancelledError):
+            await env.ensure_ready(provision=False)
+        assert not list(root.iterdir())
+    await env.ensure_ready(provision=False)
+    assert env.is_created
+
+
+@pytest.mark.parametrize("setting", ["BOX_AGENT_SANDBOX_PYTHON", "BOX_AGENT_BUNDLED_PYTHON"])
+def test_standalone_discovery_respects_explicit_and_prepared_pythons(tmp_path, monkeypatch, setting):
+    _clear_python_runtime_env(monkeypatch)
+    monkeypatch.setattr(jupyter_tool, "SANDBOX_BASE_DIR", tmp_path)
+    monkeypatch.setattr(JupyterSandboxTool, "_sandbox_env", None)
+    tool = JupyterSandboxTool()
+    tool.auto_prepare_python = True
+    assert tool.fork_for_child("child")._get_sandbox_env().standalone
+    override = tmp_path / "custom-python"
+    monkeypatch.setenv(setting, str(override))
+    assert not tool._get_sandbox_env().standalone  # Even a broken explicit setting is authoritative.
+    _make_executable(override)
+    assert tool._get_sandbox_env().python_path == override
+    monkeypatch.delenv(setting)
+    prepared = SandboxEnvironment(tmp_path).python_path
+    _make_executable(prepared)
+    assert tool._get_sandbox_env().python_path == prepared
 
 
 @pytest.mark.asyncio

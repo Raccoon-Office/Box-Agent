@@ -241,8 +241,10 @@ kernel and interpreter. Existing Python callers can still pass both options.
 To inspect an interpreter, use the Python `load` action of `local_environment`.
 
 When installation is permitted, use `install_python_packages(packages=["python-slugify"])`
-for missing dependencies. It accepts distribution names without a package
-allowlist and rejects pip flags, paths and URLs. Retry the import and resume
+for missing dependencies. It accepts distribution names and rejects pip flags,
+paths and URLs. In an automatically prepared standalone ACP environment,
+packages go into that virtual environment. Packaged builds enforce the
+runtime package allowlist there. Retry the import and resume
 at the failed step. The tool never replays code or modifies a custom interpreter.
 
 With host Python, packages go into the profile's `runtime-packages` directory.

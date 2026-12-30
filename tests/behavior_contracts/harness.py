@@ -186,7 +186,7 @@ class BoxEngine:
         self.generation = 0
         self.tasks = []
 
-    async def start(self):
+    async def start(self, *, display_updates=False):
         self.generation += 1
         # Explicit environment: no developer provider credentials/config/proxies.
         env = {k: v for k, v in os.environ.items() if k in
@@ -202,7 +202,8 @@ class BoxEngine:
         record(self.root / 'process.jsonl', {'event': 'start', 'pid': self.process.pid,
                                            'generation': self.generation})
         self.tasks = [asyncio.create_task(self.read()), asyncio.create_task(self.stderr())]
-        await self.rpc('initialize', {'protocolVersion': 1, 'clientCapabilities': {},
+        capabilities = {'_meta': {'boxAgentDisplayUpdates': {'version': 1}}} if display_updates else {}
+        await self.rpc('initialize', {'protocolVersion': 1, 'clientCapabilities': capabilities,
                                     'clientInfo': {'name': 'behavior-contract', 'version': '1'}})
 
     async def stderr(self):

@@ -1,6 +1,6 @@
 """Public desktop adapter paths exercise bounded shared delivery."""
 
-from tests.acp_helpers import acp_params
+from tests.acp_helpers import acp_params, initialize_display_host
 from acp.schema import RequestPermissionRequest, SessionNotification
 import asyncio
 from pathlib import Path
@@ -36,6 +36,7 @@ async def make_adapter(tmp_path, monkeypatch, kernel, conn, **limits):
                           enable_skills=False),
     )
     adapter = acp_module.BoxACPAgent(conn, config, DoneLLM(), [], "system")
+    await initialize_display_host(adapter)
     session = await adapter.new_session(**acp_params(SimpleNamespace(cwd=str(tmp_path), field_meta={"session_mode": "general"})))
     request = SimpleNamespace(sessionId=session.sessionId, prompt=[{"text": "hello"}])
     return adapter, request

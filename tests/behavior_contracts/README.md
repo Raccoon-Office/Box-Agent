@@ -19,7 +19,8 @@ uv run --no-sync pytest tests/behavior_contracts -q \
 | permission_controls_real_external_write × allow/deny | 文件位于模拟 HOME 内、会话工作区外；收到真实权限 RPC 后才回答；批准后真实写，拒绝不写 |
 | cancel_waiting_for_permission_does_not_write | 审批等待中取消，收到 cancelled 终态后晚到批准不能复活；下一轮仍可运行 |
 | cancel_before_model_tool_delivery_has_no_side_effect | 模型请求到达同步屏障后取消，未返回工具调用不产生写入 |
-| published_artifact_is_real_and_delivered | 真实 write_file + publish_artifact；检查主交付事件、会话归属、路径、文件大小及 SHA256 |
+| published_artifact_is_real_and_delivered × standard/display | 真实 write_file + publish_artifact，两种连接都检查工具结果、路径和会话归属、主交付事件、文件大小及 SHA256 |
+| script_artifact_is_delivered_without_publish × standard/display | 真实 execute_code 写文件并输出路径，不调用 publish_artifact，检查同一工具的完成通知、文件路径和 SHA256 |
 | completed_session_survives_process_restart | 写入完成后 kill 真实进程，启动新 PID 并 session/load，再用真实 read_file 读回 |
 | two_concurrent_sessions_keep_workspaces_and_results_separate | 同进程两会话并发写同名文件；磁盘内容和各会话通知不串用 |
 | restore_rejects_wrong_workspace_without_mutating_files | 重启后用错误 cwd 恢复必须拒绝，再使用正确 cwd 恢复；不在错误目录创建业务文件 |
@@ -28,7 +29,7 @@ uv run --no-sync pytest tests/behavior_contracts -q \
 | cancelling_one_session_does_not_stop_another | A 请求阻塞时 B 真正完成写入，再取消 A，验证 B 文件保留且 A 未写 |
 | interrupted_turn_restores_without_replaying_committed_write | 工具写入已返回并进入下一次模型请求时强杀；新进程恢复后读回，文件 mtime 不变 |
 
-共 12 个 pytest case（11 个函数，其中授权用例参数化两次）。最后一项只覆盖**已提交工具结果后的中途退出**，不代表已覆盖“副作用发生但工具结果尚未提交”的未知窗口。这里没有修改业务代码来制造故障点。
+授权、文件交付和计划确认用例分别覆盖两种情况。最后一项只覆盖**已提交工具结果后的中途退出**，不代表已覆盖“副作用发生但工具结果尚未提交”的未知窗口。这里没有修改业务代码来制造故障点。
 
 同步使用模型请求屏障或真实权限 RPC，不靠固定 sleep 猜取消时机。超时使测试失败；失败原样保留，不标 xfail、不跳过、不修业务代码。测试驱动可修正夹具错误，但每轮证据目录独立保留。
 

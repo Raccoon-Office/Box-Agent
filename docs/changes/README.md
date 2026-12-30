@@ -6,6 +6,17 @@ must compare with the current target branch: compatibility, migration,
 security, release, rollback, and follow-up constraints. It is not a changelog
 of every commit.
 
+## 2026-12-30 — ACP display update negotiation
+
+Standard clients can interpret a display-only tool update as a failed tool.
+[Display events](../integration/host-progress-events.md#display-update-negotiation)
+now require a versioned capability or a [legacy Raccoon desktop handshake](../integration/acp-sdk-0.12.md#展示事件协商).
+Hosts consuming usage snapshots should opt in, as the evaluation runner does.
+The capability does not change tool permissions, actual results or stored history.
+Check `tests/test_acp_wire_fields.py` and the desktop progress timeout tests.
+Reverting the ACP change restores unconditional display events and the risk of
+spurious tool errors on standard clients.
+
 ## 2026-12-29 — Native execution reports
 
 The [tool interface](../stable-tool-context.md) now offers a registered,
