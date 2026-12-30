@@ -691,6 +691,80 @@ async def test_refusal_survives_new_negotiator_until_the_next_user_input(tmp_pat
 NATIVE = {"id": "codex", "mode": "execute"}
 
 
+def request_context(task):
+    return {"schemaVersion": 1, "userRequest": task}
+
+
+@pytest.mark.parametrize("meta", [{}, {"inputContext": {"schemaVersion": 1, "userRequest": "  "}}])
+async def test_execution_requires_separate_user_text_before_accepting_the_turn(tmp_path, adapter, meta):
+    from acp import RequestError
+
+    host = BoxACPAgent(DummyConn(), config(tmp_path, adapter), DummyLLM(), [], "system")
+    try:
+        session = await host.new_session(str(tmp_path), sessionMode="code_agent")
+        turn = dict(session_id=session.session_id, turnId="original", codeAssistant=NATIVE,
+                    prompt=[text_block("hidden history"), text_block("fix")])
+        with pytest.raises(RequestError, match="CODE_ASSISTANT_USER_REQUEST_REQUIRED"):
+            await host.prompt(**turn, **meta)
+        assert not (tmp_path / "methods").exists()
+        assert not host._sessions[session.session_id].agent.session_log.turn_binding("original")
+        await host.prompt(**turn, inputContext=request_context("fix"))
+        assert (tmp_path / "task").read_text() == "fix"
+    finally:
+        await host.aclose()
+
+
+@pytest.mark.parametrize("outcome", ["success", "failure", "replay", "unknown"])
+async def test_native_result_is_report_only_even_if_parent_requests_tools(tmp_path, adapter, outcome, monkeypatch):
+    attempts = []
+    continuations = []
+
+    class Parent(DummyLLM):
+        async def generate_stream(self, messages, tools=None, **kwargs):
+            attempts.append(tools)
+            if len(attempts) % 2:
+                yield StreamEvent(type="finish", finish_reason="tool", tool_calls=[
+                    ToolCall(id=f"write-{len(attempts)}", type="function", function=FunctionCall(
+                        name="write_file", arguments={"path": "parent.txt", "content": "second edit"},
+                    )),
+                    ToolCall(id=f"test-{len(attempts)}", type="function", function=FunctionCall(
+                        name="bash", arguments={"command": "echo second > parent-test.txt"},
+                    )),
+                ])
+            else:
+                yield StreamEvent(type="text", delta="reported")
+                yield StreamEvent(type="finish", finish_reason="stop")
+
+    monkeypatch.setattr("box_agent.acp.should_continue_goal_autopilot",
+                        lambda *_: continuations.append(True) or False)
+    host = BoxACPAgent(DummyConn(), config(tmp_path, adapter), Parent(), [], "system")
+    try:
+        session = await host.new_session(str(tmp_path), sessionMode="code_agent", permissionMode="full_access")
+        state = host._sessions[session.session_id]
+        state.config.agent.goal_autopilot_enabled = True
+        task = "disconnect" if outcome == "failure" else "fix"
+        if outcome in {"replay", "unknown"}:
+            receipt = {"toolCallId": "already-started"}
+            if outcome == "replay":
+                receipt.update(success=True, content="previous reply")
+            monkeypatch.setattr(state.agent.session_log, "code_assistant_receipt", lambda _: receipt)
+        response = await host.prompt(session_id=session.session_id, prompt=[text_block(task)],
+                                     codeAssistant=NATIVE, inputContext=request_context(task))
+        assert response.stop_reason == "end_turn"
+        assert not (tmp_path / "parent.txt").exists()
+        assert not (tmp_path / "parent-test.txt").exists()
+        assert not continuations
+        assert (tmp_path / "methods").exists() == (outcome in {"success", "failure"})
+        if outcome == "success":
+            assert (tmp_path / "result").read_text().strip() == "written by adapter"
+        assert len(attempts) == 2
+        await host.prompt(session_id=session.session_id, prompt=[text_block("local task")])
+        assert (tmp_path / "parent.txt").read_text().strip() == "second edit"
+        assert (tmp_path / "parent-test.txt").read_text().strip() == "second"
+    finally:
+        await host.aclose()
+
+
 @pytest.mark.parametrize("permission", ["default", "unrestricted_filesystem", "full_access"])
 async def test_explicit_execution_uses_the_assistants_own_tools_and_permissions(tmp_path, adapter, permission):
     requests = []
@@ -745,7 +819,8 @@ async def test_only_the_native_assistants_actual_decisions_are_relayed(tmp_path,
     host = BoxACPAgent(Host(), config(tmp_path, adapter), DummyLLM(), [], "system")
     try:
         s = await host.new_session(str(tmp_path), sessionMode="code_agent", permissionMode="default")
-        await host.prompt(session_id=s.session_id, prompt=[text_block("ask")], codeAssistant=NATIVE)
+        await host.prompt(session_id=s.session_id, prompt=[text_block("ask")], codeAssistant=NATIVE,
+                          inputContext=request_context("ask"), turnId="question")
         [(sid, call, options)] = requests
         assert sid == s.session_id and call.field_meta["codeAssistant"] == "codex"
         assert call.raw_input["command"] == "test --suite=unit"
@@ -754,6 +829,9 @@ async def test_only_the_native_assistants_actual_decisions_are_relayed(tmp_path,
         assert outcome == ({"outcome": "selected", "optionId": selection} if selection else {"outcome": "cancelled"})
         data = next(m.input_facts for m in host._sessions[s.session_id].agent.messages if m.role == "user")
         assert data["code_assistant_tool"]["content"] == "native response " + (selection or "cancelled")
+        receipt = host._sessions[s.session_id].agent.session_log.code_assistant_receipt("question")
+        assert receipt["success"] and receipt["rawOutput"]["stopReason"] == "end_turn"
+        assert receipt["rawOutput"]["permissionDenied"] is (selection != "specific:scope")
     finally:
         await host.aclose()
 
@@ -772,7 +850,8 @@ async def test_native_execution_cannot_be_repeated_on_lost_reply_or_changed_to_v
     host = BoxACPAgent(Host(), config(tmp_path, adapter), DummyLLM(), [], "system")
     try:
         session = await host.new_session(str(tmp_path), sessionMode="code_agent", permissionMode="default")
-        turn = dict(session_id=session.session_id, prompt=[text_block("fix")], turnId="retry")
+        turn = dict(session_id=session.session_id, prompt=[text_block("fix")], turnId="retry",
+                    inputContext=request_context("fix"))
         with pytest.raises(ConnectionError, match="lost completion"):
             await host.prompt(**turn, codeAssistant=NATIVE)
         for changed in ("codex", {"id": "other", "mode": "execute"}):
@@ -849,7 +928,8 @@ async def test_failed_cleanup_keeps_native_reply_and_does_not_replay_writes(tmp_
     host = BoxACPAgent(DummyConn(), config(tmp_path, adapter), DummyLLM(), [], "system")
     try:
         s = await host.new_session(str(tmp_path), sessionMode="code_agent")
-        await host.prompt(session_id=s.session_id, prompt=[text_block("fix")], turnId="once", codeAssistant=NATIVE)
+        await host.prompt(session_id=s.session_id, prompt=[text_block("fix")], turnId="once",
+                          codeAssistant=NATIVE, inputContext=request_context("fix"))
         data = host._sessions[s.session_id].agent.session_log.code_assistant_receipt("once")
         assert data["success"] is False
         assert "answer native" in data["content"] and "清理未确认" in data["content"]
@@ -868,7 +948,8 @@ async def test_native_selection_is_not_a_background_or_arbitrary_launch_channel(
     host = BoxACPAgent(DummyConn(), config(tmp_path, adapter), DummyLLM(), [], "system")
     try:
         session = await host.new_session(str(tmp_path), sessionMode="code_agent", permissionMode="full_access")
-        await host.prompt(session_id=session.session_id, prompt=[text_block("fix")], **{"codeAssistant": NATIVE, **meta})
+        await host.prompt(session_id=session.session_id, prompt=[text_block("fix")], inputContext=request_context("fix"),
+                          **{"codeAssistant": NATIVE, **meta})
         assert not (tmp_path / "methods").exists()
     finally:
         await host.aclose()

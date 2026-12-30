@@ -1192,7 +1192,7 @@ class SessionState(AgentSession):
 
     job_registry: BackgroundJobRegistry | None = field(default=None, init=False, repr=False)
     _prompt_in_progress: bool = field(default=False, init=False, repr=False)
-    _cloud_handoff_active: bool = field(default=False, init=False, repr=False)
+    _summary_only_active: bool = field(default=False, init=False, repr=False)
     _prompt_finished: asyncio.Future[None] | None = field(default=None, init=False, repr=False)
     _history_edit_in_progress: bool = field(default=False, init=False, repr=False)
     _history_cancel_requested: bool = field(default=False, init=False, repr=False)
@@ -4205,6 +4205,11 @@ class BoxACPAgent:
             raise RequestError(-32602, str(exc), {"code": "INVALID_SELF_EVOLVE"}) from exc
         params = PromptRequest(session_id=session_id, prompt=prompt, field_meta=meta or None)
         context = normalize_input_context(meta)
+        assistant = _code_assistant_choice(meta)
+        # A prompt may contain host-generated history and references. Never
+        # infer the external task from these blocks, even for text-only turns.
+        if isinstance(assistant, dict) and not _meta_string(context.get("input_context"), "userRequest"):
+            raise RequestError(-32602, "CODE_ASSISTANT_USER_REQUEST_REQUIRED")
         if session_id in self._waking_prompts:
             raise _session_busy_error(session_id, rebinding=True)
         current = self._sessions.get(session_id)
@@ -4326,7 +4331,6 @@ class BoxACPAgent:
         requested_turn_id = requested_turn_id or new_turn_id()
         input_value = UserInput(tuple(params.prompt), context, requested_turn_id)
         input_fingerprint = input_value.fingerprint()
-        assistant = _code_assistant_choice(meta)
         if assistant:
             payload = _json.dumps([input_fingerprint, {"codeAssistant": assistant}])
             input_fingerprint = sha256(payload.encode()).hexdigest()
@@ -4384,7 +4388,6 @@ class BoxACPAgent:
         if state._prompt_in_progress or state.run_handle.is_active or state.needs_retirement:
             raise _session_busy_error(session_id)
         state._prompt_in_progress = True
-        state._cloud_handoff_active = handoff_template is not None
         state._prompt_turn_id = requested_turn_id
         state._last_prompt_turn_id = requested_turn_id
         state._user_stop_requested = False
@@ -4561,7 +4564,7 @@ class BoxACPAgent:
             if control.needs_runtime_replacement and not state._retired_after_cancel:
                 self._start_cancelled_retirement(session_id, state)
             state._prompt_in_progress = False
-            state._cloud_handoff_active = False
+            state._summary_only_active = False
             state._prompt_turn_id = ""
             self._mcp_apps.observations.end_turn(session_id)
             if state._prompt_task is not None and state._prompt_task.done():
@@ -5292,14 +5295,32 @@ class BoxACPAgent:
         state.pending_llm_binding = None
         if state.memory_extractor is not None and hasattr(state.memory_extractor, "set_turn_id"):
             state.memory_extractor.set_turn_id(turn_id)
-        plan_approval = None if cloud_handoff else _plan_approval_from_meta(prompt_meta)
-        if plan_approval is None and not cloud_handoff:
+        input_kind = prepared_input.get("kind")
+        runtime_input = (
+            device_wake or input_kind in _DEVICE_RUNTIME_INPUT_KINDS
+            or (input_kind == "device_delegation_continuation" and user_decision_response is not None
+                and user_decision_response["trigger"] == "timeout")
+        )
+        assistant = _code_assistant_choice(prompt_meta)
+        if (state.session_mode != "code_agent" or state.utility_session or policy_reply or runtime_input
+                or input_kind in _DEVICE_INPUT_KINDS or user_decision_response
+                or any(prompt_meta.get(k) for k in (
+                    "auto_recovery", "scheduleTaskId", "billing_resume", "sourceDeviceId", "cloudHandoff",
+                    "connector_continuation", "component_continuation", "history_edit",
+                ))):
+            assistant = ""
+        # The selected assistant owns execution. The parent may only report
+        # its result, even after an error or an interrupted dispatch.
+        summary_only = cloud_handoff or isinstance(assistant, dict)
+        state._summary_only_active = summary_only
+        plan_approval = None if summary_only else _plan_approval_from_meta(prompt_meta)
+        if plan_approval is None and not summary_only:
             plan_approval = _plan_approval_from_pending_text(
                 state.pending_plan_approval,
                 plan_detection_text,
             )
         holds_pending_plan = (
-            not cloud_handoff
+            not summary_only
             and state.pending_plan_approval is not None
             and (
                 text_declines_plan_execution(plan_detection_text)
@@ -5311,13 +5332,13 @@ class BoxACPAgent:
         if holds_pending_plan:
             plan_approval = None
         plan_approval_approved = _plan_approval_is_approved(plan_approval)
-        auto_approve_plan = not cloud_handoff and not holds_pending_plan and _meta_bool(
+        auto_approve_plan = not summary_only and not holds_pending_plan and _meta_bool(
             prompt_meta,
             "auto_approve_plan",
             "skip_plan_approval",
         )
         session_force_plan_start = state.force_plan_start
-        if session_force_plan_start and not cloud_handoff:
+        if session_force_plan_start and not summary_only:
             state.force_plan_start = False
         prompt_force_plan_hint = _meta_bool(
             prompt_meta,
@@ -5325,7 +5346,7 @@ class BoxACPAgent:
         )
         host_plan_hint = session_force_plan_start or prompt_force_plan_hint
         force_plan_start = (
-            not cloud_handoff
+            not summary_only
             and not plan_approval_approved
             and (holds_pending_plan or text_requests_plan_start(plan_detection_text))
         )
@@ -5522,20 +5543,7 @@ class BoxACPAgent:
             }
             if image_content else {}
         )
-        input_kind = prepared_input.get("kind")
-        runtime_input = (
-            device_wake or input_kind in _DEVICE_RUNTIME_INPUT_KINDS
-            or (input_kind == "device_delegation_continuation" and user_decision_response is not None
-                and user_decision_response["trigger"] == "timeout")
-        )
-        assistant = _code_assistant_choice(prompt_meta)
-        if (assistant and state.session_mode == "code_agent" and not state.utility_session
-                and not policy_reply and not state.prompt_stop_requested and not runtime_input
-                and input_kind not in _DEVICE_INPUT_KINDS and not user_decision_response
-                and not any(prompt_meta.get(k) for k in (
-                    "auto_recovery", "scheduleTaskId", "billing_resume", "sourceDeviceId", "cloudHandoff",
-                    "connector_continuation", "component_continuation", "history_edit",
-                ))):
+        if assistant and not state.prompt_stop_requested:
             prepared_input["code_assistant_tool"] = await self._run_code_assistant(
                 state, session_id, turn_id, assistant, request_text,
             )
@@ -5581,7 +5589,7 @@ class BoxACPAgent:
             if state.session_title and state.session_title.title is None:
                 self._start_session_title(session_id, state, pending_llm)
 
-        if not cloud_handoff and state.pending_plan_approval is not None:
+        if not summary_only and state.pending_plan_approval is not None:
             if not (plan_approval_approved or holds_pending_plan):
                 await run_session_write(
                     state.agent.session_log, CompletionChecks.close_pending, state.agent.tools,
@@ -5618,7 +5626,7 @@ class BoxACPAgent:
             _meta_string(prompt_meta, "browser_host_binding") or None
         )
         auto_enabled = (
-            not cloud_handoff
+            not summary_only
             and state.config.agent.goal_autopilot_enabled
             and state.config.agent.goal_autopilot_max_turns > 0
         )
@@ -5662,8 +5670,8 @@ class BoxACPAgent:
                         pending_llm=pending_llm,
                         pending_summary_llm=pending_summary_llm,
                         initial_context_transition=initial_context_transition,
-                        max_tool_calls=0 if cloud_handoff else None,
-                        completion_checks_enabled=not cloud_handoff,
+                        max_tool_calls=0 if summary_only else None,
+                        completion_checks_enabled=not summary_only,
                     )
                     while (
                         auto_enabled
@@ -6303,9 +6311,9 @@ class BoxACPAgent:
                 from box_agent.injections import submit_user_input
                 receipt = submit_user_input(
                     value, agent=state.agent, queue=state.inject_queue,
-                    # A handoff owns one JSON response. Keep receipt lookup for
-                    # retries, but leave new input with the host for its next turn.
-                    active=state.turn_active and not state._cloud_handoff_active,
+                    # A summary-only response cannot execute a new task. Keep
+                    # receipt lookup but leave new input for the next turn.
+                    active=state.turn_active and not state._summary_only_active,
                     local_reply=local_reply, permission_engine=input_engine,
                     attachment_grants=preview or state.grant_store,
                 )

@@ -16,8 +16,11 @@ Bind the selected assistant to the turn ID. Flush an `input/code_assistant`
 receipt before a possible dispatch and its outcome before notifying the host.
 A retry with an unfinished receipt reports an unknown outcome without resending.
 An explicit v2 choice in a local code prompt delegates the original task
-directly to the configured ACP assistant at any Box permission level. The
-assistant owns edits, commands, permissions and credentials. Do not add a
+directly to the configured ACP assistant at any Box permission level. Require
+non-empty `inputContext.userRequest` instead of forwarding mixed host text.
+The parent reports the result without local tools or goal continuation, even
+if execution failed or its outcome is unknown. The assistant owns edits,
+commands, permissions and credentials. Do not add a
 second approval, force a sandbox profile, or reapply the resulting edits.
 Forward the assistant's own questions with the exact option IDs. Box file
 guards and deletion backups do not apply to commands executed by Codex.

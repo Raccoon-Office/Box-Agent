@@ -105,7 +105,14 @@ class _Turn:
     async def request_permission(self, session_id, tool_call, options, **kwargs):
         if self.prompt_sent and session_id == self.session_id:
             if self.ask:
-                return await self.ask(tool_call, options)
+                response = await self.ask(tool_call, options)
+                outcome = response.outcome
+                # A declined action is distinct from the assistant's turn result.
+                self.denied |= isinstance(outcome, schema.DeniedOutcome) or any(
+                    o.option_id == outcome.option_id and o.kind in {"reject_once", "reject_always"}
+                    for o in options
+                )
+                return response
             self.denied = True
         return schema.RequestPermissionResponse(outcome=schema.DeniedOutcome(outcome="cancelled"))
 
@@ -131,7 +138,7 @@ class _Turn:
         self.stop_reason = response.stop_reason
         if self.stop_reason != "end_turn":
             return f"{label} 未正常完成（{self.stop_reason}）。"
-        if self.denied:
+        if self.denied and self.ask is None:
             return f"{label} 请求了额外权限，已拒绝，请核对实际完成的部分。"
         if not self.reply.getvalue().strip():
             return f"{label} 已结束，但没有返回文本。"
