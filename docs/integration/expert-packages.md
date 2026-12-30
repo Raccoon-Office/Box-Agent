@@ -1,6 +1,6 @@
 # 专家与专家团云端接入
 
-本文说明宿主通过 ACP 向 Box-Agent 提供专家包下载引用的接口。宿主负责专家目录、用户选择和下载票据；Box-Agent 负责下载、校验、缓存、装配规则和检查当前运行环境中的依赖。专家目录不随 runtime 发布，`initialize` 不返回可选专家清单。
+本文说明宿主通过 ACP 向 Box-Agent 提供专家包下载引用的接口。宿主负责专家目录、用户选择和下载票据；Box-Agent 负责下载、校验、缓存、装配规则和按需读取技能。专家目录不随 runtime 发布，`initialize` 不返回可选专家清单。
 
 技能来源、身份约束与权限的实现说明见 [Skill 引擎设计](../design/skill-engine.md#专家与专家团技能)。历史回放的其他规则见 [ACP SDK 对接](acp-sdk-0.12.md)。
 
@@ -117,25 +117,22 @@
 
 ZIP 必须包含原始专家包结构：`.box-agent-plugin/plugin.json`、指令资源及 `files.json`。manifest 的 `schemaVersion` 为 `1.0`；单专家的 `expertType` 为 `agent`，团队为 `team`。支持包文件直接位于 ZIP 根目录，或位于一层外包目录中；必须能唯一定位包 manifest。
 
-包校验包括 ZIP 大小和摘要、文件清单中的摘要及声明大小、资源路径和包类型。解压后总大小上限为 1 GiB、单文件上限为 256 MiB、ZIP 条目上限为 20,000；符号链接及路径越界会被拒绝。BUNDLED 技能随包提供；HUB 技能通过 `dependencies.lock.json` 对齐 `key`、`skillId` 和 `slug`，转换为运行时 MARKET 绑定。
+包校验包括 ZIP 大小和摘要、文件清单中的摘要及声明大小、资源路径和包类型。解压后总大小上限为 1 GiB、单文件上限为 256 MiB、ZIP 条目上限为 20,000；符号链接及路径越界会被拒绝。BUNDLED 技能随包提供；HUB 技能通过 `dependencies.lock.json` 对齐 `key`、`skillId` 和 `slug`，转换为 MARKET 声明。
 
 必需 HUB 绑定缺少锁定记录时拒绝准备；可选 HUB 绑定没有锁定记录时会被略过，不根据名称猜测身份。已有锁定记录与定义不一致时仍视为包错误。
 
 缓存位于运行端 profile 的 `experts/packages/<digest>` 下，默认 profile 为 `~/.box-agent`，可由 `BOX_AGENT_HOME` 指定。同一 profile 中相同 digest 可复用校验后的缓存；缓存命中仍会校验现有内容，发现损坏时返回错误，不自动删除或重新下载。任务工具不能修改该共享缓存，任务产物应写入工作区。缓存共享不等于会话状态共享。
 
-每个下载引用的准备阶段配置了 120 秒超时。宿主的请求超时应为下载、解压校验、依赖检查及失败清理预留余量，不把 120 秒当作整个 ACP 请求的严格完成上限。
+每个下载引用的准备阶段配置了 120 秒超时。宿主的请求超时应为下载、解压校验及失败清理预留余量，不把 120 秒当作整个 ACP 请求的严格完成上限。
 
-准备完成后再检查实际会话能力：
+本地与云端使用相同的技能读取流程。
 
-- 本地专家会话直接使用已发布的内置技能和当前专家包，新建时不等待外部目录刷新。明确绑定 `BUILTIN` 时，即使同名用户技能已被发现，也会加载专家指定的内置推荐技能。随包技能仍按包内路径绑定。
-- 技能版本号只作记录。未指定来源时沿用原有优先级。如果同名用户技能损坏、缺少依赖或目录扫描超时，专家仍可使用可用的内置技能。用户禁用、市场身份和连接器权限始终生效，普通会话保持原有顺序。
-- 云端（`BOX_AGENT_RUNTIME_LOCATION=cloud`）在 `session/new` 时预检必需依赖。只有涉及外部技能时才刷新目录。缺少用户技能时返回 `EXPERT_DEPENDENCIES_NOT_READY`，保留 `source: null`、`state: "missing"` 和依赖名称，供 Desktop 引导用户确认同步并重新发送。纯内置和随包技能无需等待外部扫描。预检不按旧目录的正文摘要拒绝更新，实际读取时再检查当前文件。
-- 会话建立后，明确选择、查询、读取或委派外部技能时按需刷新。读取失败由工具返回给 Agent，补装后可在原会话重试。`session/load` 和 `session/resume` 不重复触发首次同步预检。
-- 专家团的成员、阶段和分工按完整列表装配。必需分工引用未声明的成员时，在执行任务前拒绝装配。包中 `required: false` 的技能进入所属专家的 `optionalSkills`。
-- 专家包下载不会自动安装 HUB/市场技能。宿主需通过已有安装或资源同步流程，将技能和匹配的 `.skill-installation.json` 安装凭据放入云端实际技能来源；不能只复制同名目录或伪造标记。
-- MARKET 的 `skillId` 在读取、依赖解析及子 Agent 委派时继续校验。可选入口的依赖身份不符时，拒绝该入口，不拿其他专家的同名技能正文替代；目录或安装标记变化后重新判断。
+- `session/new`、`session/load` 和 `session/resume` 不因专家或成员的技能、工具声明刷新外部目录或检查可用性。声明的技能未安装、已停用或工具未注册，仍可开始或继续会话。
+- Agent 需要技能时直接调用 `get_skill`。同名技能按普通目录规则选择，`BUILTIN` 不强制替换用户技能，`MARKET` 不按专家声明的 `skillId` 筛选本地安装。不同成员的同名声明不会改写彼此的配置。下载专家包不会自动安装市场技能。
+- 随包资源仍按包内路径和绑定加载，推荐技能只在当前专家会话中补充。通用的停用设置、执行模式、连接器授权、子任务范围和插件启用状态继续生效。声明工具不会授予权限或注册新工具。
+- 必需和可选技能均保留在角色说明中。读取失败由工具反馈，Agent 可选用其他方法或在原会话补装后重试。专家团成员和分工仍按完整列表装配，必需分工引用不存在的成员时拒绝装配。
 
-成功响应的 `_meta.expertContext` 是本次生效选择的摘要，可含 `expert`、`expertTeam`，以及冲突可选项的 `unavailableOptionalSkills` 诊断。它不是完整专家配置或下载票据，不能直接拿来恢复配置。宿主只在请求成功后更新当前专家选择；包准备、团队声明或必需依赖预检失败时，已有活动会话保留。
+成功响应的 `_meta.expertContext` 记录本次生效的 `expert` 或 `expertTeam` 摘要。宿主应另存完整配置或下载引用用于恢复。包准备或团队结构校验失败时，已有活动会话保留。
 
 以下为单专家新建成功响应的最小片段，省略了其他会话能力字段：
 
@@ -176,7 +173,7 @@ ZIP 必须包含原始专家包结构：`.box-agent-plugin/plugin.json`、指令
 
 ## 4. 恢复与重新选择
 
-宿主应保存业务专家 ID、所选包 digest 等选择信息，并在 `session/load`、`session/resume` 中重新提供下载引用或完整对象。需要时为同一 digest 获取新票据。两种恢复入口复用新建时的包准备和绑定检查。省略专家元数据会按无专家选择装配，不会从历史自动恢复原选择。
+宿主应保存业务专家 ID、所选包 digest 等选择信息，并在 `session/load`、`session/resume` 中重新提供下载引用或完整对象。需要时为同一 digest 获取新票据。两种恢复入口复用新建时的包准备流程。省略专家元数据会按无专家选择装配，不会从历史自动恢复原选择。
 
 以下 `sessionId` 必须替换为此前 `session/new` 返回的值，按不透明 ID 原样保存和回传；`cwd` 保持原会话目录：
 
@@ -238,39 +235,10 @@ ZIP 必须包含原始专家包结构：`.box-agent-plugin/plugin.json`、指令
 | `EXPERT_PACKAGE_INVALID` | 包格式、类型、文件完整性、路径或资源准备失败 | 检查分发包与运行端诊断，修复后再试。 |
 | `EXPERT_PACKAGE_CACHE_INVALID` | 已有缓存被修改、缺失或路径非法 | 通过运维流程处理受影响 digest 的缓存后重试；更换 URL 本身不会修复缓存。 |
 | `EXPERT_PACKAGE_PREPARATION_TIMEOUT` | 包准备超时 | 检查网络、磁盘与包体积，排除原因后有限重试。 |
-| `EXPERT_DEPENDENCIES_NOT_READY` | 云端新建时缺少必需技能、绑定声明冲突、来源不支持或必需工具未注册 | 根据 `dependencies` 中的来源、名称和状态同步技能或调整会话能力。 |
-| `SKILL_VALIDATION_TIMEOUT` | 云端新建时外部目录刷新超时 | 稍后重试，不能由超时推断技能缺失。 |
 | `EXPERT_TEAM_INVALID_WORKSTREAM` | 必需分工缺少有效 `memberId` 或 `title` | 修复团队声明。 |
 | `EXPERT_TEAM_INVALID_MEMBER_REFERENCE` | 必需分工引用了未定义成员 | 根据 `missingMemberIds` 修复团队声明。 |
 
-外部技能读取超时由工具返回 `SKILL_VALIDATION_TIMEOUT`，Agent 可继续处理其他步骤。下列会话预检错误表示专家声明的工具未启用。
-
-```json
-{
-  "jsonrpc": "2.0",
-  "id": 2,
-  "error": {
-    "code": -32602,
-    "message": "Expert dependencies are not ready",
-    "data": {
-      "code": "EXPERT_DEPENDENCIES_NOT_READY",
-      "dependencies": [
-        {
-          "expertId": "catalog-reviewer",
-          "expertName": "代码审查专家",
-          "name": "read_file",
-          "source": "TOOL",
-          "required": true,
-          "state": "unavailable",
-          "reason": "The required tool is not enabled in this session."
-        }
-      ]
-    }
-  }
-}
-```
-
-传递依赖错误还可能包含 `dependencyName`、`dependencyCode`，运行时身份冲突使用 `SKILL_DEPENDENCY_IDENTITY_MISMATCH`。会话创建后的读取/委派失败通过对应工具的错误结果返回，不重新发送一次会话准备错误。宿主应兼容未知业务错误码，保留原选择并展示失败状态，避免无限自动重试。普通 ACP 的会话忙碌、历史不存在等错误仍遵守原协议。
+旧版运行时可能在建会话时返回 `EXPERT_DEPENDENCIES_NOT_READY`、`SKILL_VALIDATION_TIMEOUT` 或在成功回执中附带 `unavailableOptionalSkills`。新版不再通过这些信号触发专家依赖同步。兼容旧版的宿主可以保留原有处理，但不应依赖这些信号来判断技能是否可用。实际调用时，技能缺失或读取超时由工具返回 `SKILL_NOT_FOUND` 或 `SKILL_VALIDATION_TIMEOUT`，不影响同一轮的其他操作。
 
 诊断材料记录业务 ID、digest、业务错误码与 runtime 标识即可；不要复制带签名的下载 URL。宿主展示的错误内容不应包含票据或访问凭据。
 
@@ -284,7 +252,7 @@ ZIP 必须包含原始专家包结构：`.box-agent-plugin/plugin.json`、指令
 uv run pytest tests/test_expert_packages.py tests/test_expert_package_format.py tests/test_expert_packages_acp.py tests/test_expert_dependencies.py tests/test_expert_preparation_freshness.py tests/test_acp_wire_fields.py -q
 ```
 
-这些测试覆盖 mock 下载、缓存、依赖身份和 ACP 生命周期，不能证明生产下载服务、Linux 分发包或前端集成已经可用。准备发布时按 [生产指南](../PRODUCTION_GUIDE_CN.md) 构建对应目标平台的 runtime；仓库构建入口为 `uv run box-agent-build-runtime`。本机 macOS 构建结果不能作为 Linux runtime 证据。
+这些测试覆盖 mock 下载、缓存、按需读取和 ACP 生命周期，不能证明生产下载服务、Linux 分发包或前端集成已经可用。准备发布时按 [生产指南](../PRODUCTION_GUIDE_CN.md) 构建对应目标平台的 runtime；仓库构建入口为 `uv run box-agent-build-runtime`。本机 macOS 构建结果不能作为 Linux runtime 证据。
 
 | 阶段 | 应记录的验证证据 |
 | --- | --- |
@@ -295,7 +263,7 @@ uv run pytest tests/test_expert_packages.py tests/test_expert_package_format.py 
 | 云端冒烟 | 单专家/专家团首次下载与缓存复用；必需/可选市场依赖；`new/load/resume`；一次准备失败后原会话及同进程另一会话仍可继续。 |
 | 前端端到端 | 用户真实选择专家、发起任务、使用技能/委派、恢复会话及错误展示；记录客户端、服务端 runtime 和验证任务。 |
 
-失败路径至少包含一项摘要不符或无效票据，以及一项缺少必需依赖；可选依赖不可用应能启动，实际使用时给出错误且不替代正文。还需验证旧 runtime 缺少能力声明时，客户端会回退或提示更新。
+失败路径至少包含一项摘要不符或无效票据，以及一项缺少声明技能的请求。后一项应能启动，读取失败后同轮仍可使用其他技能。还需验证旧 runtime 缺少能力声明时，客户端会回退或提示更新。
 
 发布记录分别报告 `源码测试 → runtime 构建 → 安装 → 重启 → 探针 → 真实任务` 的完成状态。更新开发 checkout 不等于更新已安装客户端；验证停在哪一步就记录到哪一步，云端冒烟和前端验收分别留证。
 
@@ -304,7 +272,7 @@ uv run pytest tests/test_expert_packages.py tests/test_expert_package_format.py 
 - [ACP 适配](../../box_agent/acp/__init__.py)：能力声明、会话准备和结构化错误映射。
 - [包准备](../../box_agent/expert_packages.py)：下载来源、票据、缓存及资源校验。
 - [包格式转换](../../box_agent/expert_package_format.py)：原始包到专家/团队完整对象的转换。
-- [专家依赖](../../box_agent/expert_dependencies.py)：有效选择、必需依赖及市场身份约束。
-- [技能加载器](../../box_agent/tools/skill_loader.py)：会话目录、刷新和运行时依赖身份检查。
+- [专家配置](../../box_agent/experts.py)：角色说明和随包资源绑定。
+- [技能加载器](../../box_agent/tools/skill_loader.py)：会话目录、按需刷新和通用技能选择。
 
 协议字段或错误码变化时同步更新本文示例和对应回归用例；技能选择与加载细节继续维护在 Skill 引擎设计中。

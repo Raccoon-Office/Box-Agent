@@ -114,7 +114,6 @@ from box_agent.agent import (
     goal_autopilot_prompt,
     goal_autopilot_progress_signature,
     goal_payload,
-    resolve_agent_tool_availability,
     should_continue_goal_autopilot,
 )
 from box_agent.tools.setup import (
@@ -127,7 +126,6 @@ from box_agent.tools.setup import (
     initialize_base_tools,
     render_system_prompt_template,
     normalize_agent_identity,
-    resolve_workspace_tool_availability,
     # Retained as module-level compatibility hooks; MCP reconciliation now
     # delegates through ``MCPRuntimeController`` below.
     sync_mcp_tool_list,
@@ -276,11 +274,6 @@ from box_agent.run_observer import (
     cleanup_turn_resources,
 )
 from box_agent.experts import ExpertSessionContext, ExpertTeamValidationError
-from box_agent.expert_dependencies import (
-    ExpertDependencyError, bind_expert_skill_sources, expert_dependency_market_bindings, expert_market_skill_bindings,
-    resolve_optional_market_conflicts,
-    validate_expert_dependencies,
-)
 from box_agent.expert_package_format import ExpertPackageError
 from box_agent.expert_packages import prepare_expert_meta
 from box_agent.llm.reasoning import (
@@ -304,7 +297,6 @@ from box_agent.skill_paths import managed_builtin_skills_dir
 from box_agent.tools.mcp_loader import get_mcp_connector_server_names, get_mcp_status
 from box_agent.tools.runtime import (
     SkillRuntimeContext,
-    build_skill_runtime_context,
     build_skill_runtime_prompt,
     managed_python_shell_command,
 )
@@ -2890,8 +2882,6 @@ class BoxACPAgent:
             try:
                 meta = await prepare_expert_meta(meta)
                 expert_context = ExpertSessionContext.from_meta(meta)
-                if expert_context is not None:
-                    expert_context = resolve_optional_market_conflicts(meta, expert_context)
                 params.field_meta = meta
             except ExpertTeamValidationError as exc:
                 raise RequestError(-32602, "Invalid expert team", {
@@ -3151,26 +3141,13 @@ class BoxACPAgent:
             runtime_environment_tool = RuntimeEnvironmentTool(_runtime_request)
             tools.append(runtime_environment_tool)
         session_skill_loader = self._skill_loader
-        # Desktop offers cloud Skill sync only before a session exists.
-        check_cloud_skills = is_cloud_runtime() and not load_existing
         if expert_context is not None and session_skill_loader is not None:
             session_skill_loader = await session_skill_loader.awith_expert_skill_sources(
                 expert_context.skill_names(), skill_directories=expert_context.skill_directories,
                 defer_external=True,
                 skill_bindings_by_directory=expert_context.skill_bindings_by_directory,
                 skill_bindings_by_path=expert_context.skill_bindings_by_path,
-                market_skill_bindings=expert_market_skill_bindings(meta, expert_context),
-                dependency_market_skill_bindings=expert_dependency_market_bindings(meta, expert_context),
             )
-            needs_external = bind_expert_skill_sources(meta, expert_context, session_skill_loader)
-            if check_cloud_skills and needs_external:
-                # An upload may have completed since the shared catalog was
-                # published. Never report an inconclusive scan as "missing".
-                refreshed = await session_skill_loader.avalidate_references((), allow_stale=False)
-                if refreshed.timed_out:
-                    raise RequestError(-32602, "Expert Skill catalog refresh timed out", {
-                        "code": "SKILL_VALIDATION_TIMEOUT",
-                    })
         connector_skill_grants: set[str] = set()
         skillhub_search_tool: SkillHubSearchTool | None = None
         if skillhub_search_enabled and not utility:
@@ -3246,7 +3223,7 @@ class BoxACPAgent:
         if device_enabled:
             from box_agent.device_delegation import DeviceDelegations, DeviceTool, TOOL_NAMES
 
-        def preflight_expert_dependencies(session_log: SessionLog | None) -> str | None:
+        def saved_device_expert(session_log: SessionLog | None) -> str | None:
             # Check a saved device selection before retiring an existing session.
             if load_existing and session_log is not None:
                 selections = list(session_log.events_of_type("device/expert-selection"))
@@ -3254,45 +3231,15 @@ class BoxACPAgent:
                     if expert_context is not None:
                         raise RequestError(-32602, "INVALID_DEVICE_EXPERT")
                     return selections[-1]["data"].get("id")
-            if expert_context is None:
-                return None
-            expert_tools = set(TOOL_NAMES.values()) if device_enabled else set()
-            if not utility:
-                expert_tools.update(tool.name for tool in [*self._base_tools, *tools])
-                runtime_context = build_skill_runtime_context(
-                    sandbox_mode=session_sandbox_mode, env_context=env_context,
-                )
-                expert_tools.update(resolve_workspace_tool_availability(
-                    self._config, sandbox_mode=session_sandbox_mode,
-                    session_mode=session_mode, llm=session_llm,
-                    runtime_env=runtime_context.env(), process_owner_id=process_owner_id,
-                ))
-                # Restored logs pin the same interface used by Agent registration.
-                tool_version = self._config.agent.tool_interface_version
-                if session_log is not None:
-                    tool_version = session_log.resolve_tool_interface_version(tool_version)
-                expert_tools.update(resolve_agent_tool_availability(
-                    tool_interface_version=tool_version,
-                ))
-            try:
-                validate_expert_dependencies(
-                    meta, expert_context, session_skill_loader, expert_tools,
-                    defer_skill_reads=not check_cloud_skills,
-                )
-            except ExpertDependencyError as exc:
-                raise RequestError(-32602, "Expert dependencies are not ready", {
-                    "code": exc.code, "dependencies": exc.dependencies,
-                }) from None
             return None
 
-        # Existing logs pin connector mode. Preflight before retiring their live
-        # session; cold sessions use the real opened log below, including resume.
+        # Check device selection and pinned connector mode before retiring a live session.
         bound_state = next((state for handle, state in self._sessions.items()
                             if state.upstream_session_id == upstream_session_id or handle == session_id), None)
-        expert_preflight_complete = expert_context is not None and bound_state is not None
-        if expert_preflight_complete:
+        reuse_live_selection = expert_context is not None and bound_state is not None
+        if reuse_live_selection:
             connector_discovery = prepare_connector_discovery(bound_state.agent.session_log, new_session=False)
-            saved_expert_id = await asyncio.to_thread(preflight_expert_dependencies, bound_state.agent.session_log)
+            saved_expert_id = await asyncio.to_thread(saved_device_expert, bound_state.agent.session_log)
 
         recovery_storage = not load_existing and meta.get("recoverSessionStorage") is True
         recovery_prompt = _RECOVERY_PROMPT if recovery_storage or _RECOVERY_SESSION_ID.fullmatch(upstream_session_id) else None
@@ -3387,9 +3334,9 @@ class BoxACPAgent:
         # the historical direct ``Agent(...)`` call and its test hook.
         state = None
         try:
-            if not expert_preflight_complete:
+            if not reuse_live_selection:
                 connector_discovery = prepare_connector_discovery(session_log, new_session=not resumed)
-                saved_expert_id = await asyncio.to_thread(preflight_expert_dependencies, session_log)
+                saved_expert_id = await asyncio.to_thread(saved_device_expert, session_log)
             state = await SessionState.open(
                 config=self._config,
                 runtime=self._plugin_runtime,

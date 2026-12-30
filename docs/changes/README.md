@@ -17,6 +17,21 @@ Check `tests/test_acp_wire_fields.py` and the desktop progress timeout tests.
 Reverting the ACP change restores unconditional display events and the risk of
 spurious tool errors on standard clients.
 
+## 2026-12-30 — Expert Skills on demand
+
+On the `bec1d687` baseline, expert session creation could reject an enabled
+desktop plugin or a missing tool. [Expert sessions](../integration/expert-packages.md)
+now use ordinary Skill lookup at read time. Hosts supporting older runtimes can
+keep their dependency sync error handling. New runtimes no longer emit that
+startup error or omit optional Skills on market ID conflicts. Same-name
+Skills may resolve to a different installed version. Package integrity,
+trusted resource bindings and tool permissions are unchanged.
+
+No session migration is needed. Verify local and cloud behavior with
+`tests/test_expert_preparation_freshness.py` and `tests/test_expert_packages_acp.py`.
+Desktop rollout requires a runtime update. Revert the entire PR to restore
+the previous behavior, including the removed dependency resolver.
+
 ## 2026-12-29 — Native execution reports
 
 The [tool interface](../stable-tool-context.md) now offers a registered,
