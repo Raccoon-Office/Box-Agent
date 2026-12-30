@@ -716,6 +716,7 @@ class DefaultToolEngine:
             execution_review=self._budget.execution_review,
             was_generated=self._budget.generated_paths.__contains__,
             capability_gates=tuple(self._context.completion_gates.values()),
+            queue_guidance=self._budget.pending_deliverable_guidance.append,
             managed_browser_click_requested=self._context.managed_browser_click_requested,
             browser_qa_budget=self._budget if call.name == "browser_repl_js" else None,
             job_registry=self._job_registry,

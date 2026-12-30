@@ -990,12 +990,13 @@ def test_chart_feedback_pairs_the_actual_series_with_real_group_rows(measured, v
 def test_chart_diagnosis_uses_one_series_and_does_not_guess_disjoint_ranges(verifier):
     chart = {"sheet": "Q'1", "chart": 1, "cat": "'Q''1'!A4:A6", "val": "'Q''1'!B4:B6"}
     cols = {"team": 1, "amount": 2}
-    issue = verifier._chart_problem([chart], "Q'1", cols, {"a": 4, "b": 6}, "team", "amount")
+    series, issue = verifier._compare_chart([chart], "Q'1", cols, {"a": 4, "b": 6}, "team", "amount")
+    assert series is None
     assert issue["expected"] == {"count": 2} and issue["actual"]["val_count"] == 3
-    assert verifier._chart_problem([chart], "Q'1", cols, {"a": 4, "b": 5, "c": 6}, "team", "amount") is None
-    assert verifier._chart_problem([], "Q'1", cols, {"a": 4}, "team", "amount")["actual"] is None
+    assert verifier._compare_chart([chart], "Q'1", cols, {"a": 4, "b": 5, "c": 6}, "team", "amount") == (chart, None)
+    assert verifier._compare_chart([], "Q'1", cols, {"a": 4}, "team", "amount")[1]["actual"] is None
     single = dict(chart, cat="'Q''1'!A4", val="'Q''1'!B4")
-    assert verifier._chart_problem([single], "Q'1", cols, {"a": 4}, "team", "amount") is None
+    assert verifier._compare_chart([single], "Q'1", cols, {"a": 4}, "team", "amount") == (single, None)
     named = dict(chart, cat="NamedLabels")
     assert not list(verifier._chart_lengths([named]))
 
@@ -1054,6 +1055,40 @@ async def test_append_evidence_includes_styled_empty_cells_and_scoped_review(tmp
     evidence = result.raw_output["acceptance"]
     assert "original_cells" in evidence["verified"] and "source" not in str(evidence["review"])
     assert "用户" in evidence["scope"] and "缓存" not in str(evidence["review"])
+
+
+def test_chart_evidence_is_from_the_matched_saved_series_only(measured, verifier):
+    from box_agent.tools.file.verify_excel_tool import _acceptance
+
+    path, options, _ = measured
+    book = load_workbook(path)
+    summary = book["By team"]
+    # The matching series is beyond the report's first eight chart samples.
+    for _ in range(8):
+        other = BarChart()
+        other.add_data(Reference(summary, min_col=2, min_row=3, max_row=3))
+        other.set_categories(Reference(summary, min_col=1, min_row=3, max_row=3))
+        summary._charts.insert(0, other)
+    book.create_sheet("Notes")
+    book.save(path)
+    options["text_sheet"] = "Notes"
+    report = verifier.verify(options)
+    assert report["status"] == "valid" and len(report["charts"]) == 8
+    evidence = _acceptance(report, None, None, "")
+    assert evidence["chart_series"] == {
+        "sheet": "By team", "chart": 9, "groups": 2,
+        "cat": "'By team'!$A$3:$A$4", "val": "'By team'!$B$3:$B$4",
+    }
+    assert "preview_excel.py" in evidence["scope"] and "打印" in evidence["scope"]
+    assert "未读到" in str(evidence["review"])
+
+    summary._charts[-1].series[0].val.numRef.f = "'By team'!$B$3:$B$3"
+    book.save(path)
+    broken = verifier.verify(options)
+    assert broken["issues"][0]["code"] == "chart_mismatch"
+    failed = _acceptance(broken, None, None, "")
+    assert "chart_series" not in failed and "chart_links" not in failed["verified"]
+    assert "scope" not in failed
 
 
 def test_verified_scope_keeps_real_gaps_distinct_from_normal_empty_caches(measured, verifier):

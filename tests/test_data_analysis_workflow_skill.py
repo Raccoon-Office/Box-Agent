@@ -616,3 +616,25 @@ def test_workbook_instructions_keep_print_layout_separate_from_chart_data():
     assert "原有打印设置" in generation
     chart = (SKILL_DIR / "references/excel.md").read_text(encoding="utf-8")
     assert "print_area" in chart and "chart references" in chart
+
+
+def test_group_chart_example_round_trips_reordered_columns_and_excludes_total(tmp_path):
+    guide = (SKILL_DIR / "references/excel.md").read_text(encoding="utf-8")
+    example = next(code for code in re.findall(r"```python\n(.*?)```", guide, re.S) if "BarChart" in code)
+    book = openpyxl.Workbook()
+    summary = book.active
+    summary.title = "Q'2"
+    summary.append(["Overview"])
+    summary.append(["Amount", "Units", "Region"])
+    summary.append([3.14, 2, "A"])
+    summary.append([2.25, 1, "B"])
+    summary.append([5.39, 3, "Total"])
+    exec(example, dict(summary=summary, header_row=2, group_labels=["A", "B"],
+                       group_header="Region", metric_header="Amount"))
+    path = tmp_path / "regions.xlsx"
+    book.save(path)
+    saved = openpyxl.load_workbook(path).active
+    series = saved._charts[0].series[0]
+    assert series.cat.numRef.f == "'Q''2'!$C$3:$C$4"
+    assert series.val.numRef.f == "'Q''2'!$A$3:$A$4"
+    assert not saved.print_area and saved["A3"].value == 3.14

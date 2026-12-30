@@ -4,12 +4,35 @@ Paths are relative to the Skill root. Use the task's source headers and formulas
 
 ## Build the requested table
 
-- For a new formula workbook, write it in one self-contained `execute_code` call with openpyxl. Use a saved script if the code exceeds 24,000 characters. Preserve IDs as text and numeric inputs as numbers. Use the first row for the ordered headings unless a template or the user specifies otherwise.
+- Use one self-contained `execute_code` call with openpyxl for small tables. For a large multi-sheet script, save it once with `write_file` so you can patch a failing line without resending the whole program. Preserve IDs as text. Parse decimal fields such as prices as numbers without rounding or converting them to integers. Use the first row for the ordered headings unless a template or the user specifies otherwise.
 - Give each requested sheet its own worksheet object. Keep a single data table in the checked columns. Put explanations in a separate notes sheet or outside those columns. Add a total or a second table only when requested.
 - Derive the first and last data rows from the rows actually written. Bind group criteria and sum ranges to those rows and the matching named columns. Use one stable label per source group. For interactive files use formulas that survive sorting and input edits.
 - For a native chart compute `first = header_row + 1` and `last = first + len(group_labels) - 1` on the summary sheet. Use these same bounds for both label and metric references. Keep detail bounds inside the aggregation formulas. Keep formula explanations as text, including lines starting with `=`. If a real example is requested, look up the record ID once and interpolate its inputs and outputs from that same row. Describe other boundary cases as rules.
 - Leave print settings unchanged for workbook-only edits. For new sheets, set `print_area` only when a print layout is requested. Only for a requested print or PDF output, compare print bounds with the chart position and size if clipping occurs. Preserve correct chart references.
 - Save the requested file. Use the shared verification procedure in the Skill entry. Only repair the cells or checks implicated by a discrepancy.
+
+### Native chart from grouped totals
+
+Use the actual saved headings for `group_header` and `metric_header`. Set `group_labels` to the groups written, excluding any total. Choose a clear anchor beside the table. For a styled chart use the public chart properties.
+
+```python
+from openpyxl.chart import BarChart, Reference
+
+cols = {c.value: c.column for c in summary[header_row] if c.value is not None}
+last = header_row + len(group_labels)
+chart = BarChart()
+chart.type = "col"
+chart.style = 10
+chart.title = metric_header
+chart.legend = None
+chart.add_data(Reference(summary, min_col=cols[metric_header], min_row=header_row,
+                         max_row=last), titles_from_data=True)
+chart.set_categories(Reference(summary, min_col=cols[group_header],
+                               min_row=header_row + 1, max_row=last))
+summary.add_chart(chart, "E2")
+```
+
+After saving, use `verify_excel` with `summary.chart`. Its `acceptance.chart_series` reads the two ranges from the same saved series. Even text labels can use `numRef`, so a missing `cat.strRef` is inconclusive. For a layout requirement use the [whole-sheet preview](preview.md). PDF print margins can clip a complete chart.
 
 ### Bind formulas to headers
 

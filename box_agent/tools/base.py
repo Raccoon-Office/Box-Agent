@@ -238,6 +238,8 @@ class ToolInvocationContext:
     background_result_hook: Callable[[ToolResult], Awaitable[ToolResult]] | None = None
     background_finished: Callable[[ToolResult, Iterator[str] | None], Awaitable[None]] | None = None
     reserved_kernel_id: str | None = None
+    # Optional per-turn advice, separate from invocation rejection and completion checks.
+    queue_guidance: Callable[[str], None] | None = None
 
 
 class Tool:

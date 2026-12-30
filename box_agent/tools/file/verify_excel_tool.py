@@ -74,11 +74,14 @@ class WorkbookChecks:
         self.tool = tool
         self.records: dict[str, dict[str, dict]] = {}
         self.outputs: set[str] = set()
+        self._print_attempts = 0
+        self._preview_advice: Callable[[str], None] | None = None
 
     def snapshot(self) -> dict:
         return {"records": deepcopy(self.records), "outputs": sorted(self.outputs)}
 
-    def observe(self, files: dict, digests: dict, options: dict, report: dict) -> None:
+    def observe(self, files: dict, digests: dict, options: dict, report: dict,
+                *, queue_guidance: Callable[[str], None] | None = None) -> None:
         """A narrower check cannot clear a discrepancy or refresh a different field."""
         path = str(files["path"])
         records = self.records.setdefault(path, {})
@@ -126,6 +129,8 @@ class WorkbookChecks:
                     record(group("sum", field), source="source")
                 if summary.get("chart"):
                     record(group("chart", summary["chart"]), source="source")
+                    if report["business"].get("chart_series"):
+                        self._preview_advice = queue_guidance
             return
         if report.get("business") == "incomplete":
             records["summary" if summary else "comparison"] = {
@@ -153,6 +158,19 @@ class WorkbookChecks:
                 record("workbook", issue)
 
     async def check_invocation(self, name: str, arguments: dict) -> None:
+        # A print export may be intentional or target a different file. Never infer a
+        # workbook verdict from script text, reuse a check, or block the operation.
+        if self._preview_advice and self._print_attempts < 3 and name in {"execute_code", "bash"}:
+            script = arguments.get("code" if name == "execute_code" else "command")
+            if isinstance(script, str) and "--convert-to" in script and "calc_pdf_export" in script.casefold():
+                self._print_attempts += 1
+                if self._print_attempts == 3:
+                    self._preview_advice(
+                        "已多次尝试导出分页 PDF。先对照用户的交付要求。需要打印或 PDF 时继续核对分页。"
+                        "仅交付工作簿时，打印裁切不能证明图表缺项，请按当前版本的 verify_excel 核对实际引用。"
+                        "确需看排版时用数据分析工作流的 scripts/preview_excel.py 整表预览。"
+                        "保留必要的复核，要求已满足就交付。"
+                    )
         # Capture delivery intent even when the receipt fails schema validation
         # and the next response is ordinary text. Do not intercept any operation.
         if name == "publish_artifact" and arguments.get("action", "publish") == "publish":
@@ -271,6 +289,13 @@ def _acceptance(report: dict, context: ToolInvocationContext | None, source: Pat
             verified.append("groups")
         if business.get("chart"):
             verified.append("chart_links")
+            if report["status"] == "valid" and (series := business.get("chart_series")):
+                result["chart_series"] = {**series, "groups": business["groups"]}
+                result["scope"] += (
+                    " chart_series 已从保存的原生图表读回，同一系列的标签和数值均覆盖全部分组。"
+                    "这不验证外观。确需看排版时用工作流的 scripts/preview_excel.py 整表预览。"
+                    "普通 PDF 会按纸张裁切，只有要求打印或 PDF 时才据此调整分页。"
+                )
     elif report["status"] == "valid" and "added_formulas" not in report:
         review.append("未逐行核对业务数据。仅在需要比对原始 CSV/TSV 时提供 source、sheet、key、rules。")
     if source and context:
@@ -293,7 +318,11 @@ def _acceptance(report: dict, context: ToolInvocationContext | None, source: Pat
                 first = differences[0]
                 review.insert(0, f"{first['cell']} 提到 {fact['key']}，{first['field']} 写为 {first['stated']}，"
                               f"原始行按规则算得 {first['source_result']}。若指实际数据，请按原行更正或移除非必需示例，勿据此改动正确的公式。")
-        review.append("说明文字需对照规则判断。" + ("按 text_key_facts 核对实际编号。" if facts else ""))
+        if not report["text_review"].get("cells"):
+            review.append("未读到说明页的文字或常量。请核对要求的说明是否齐全。")
+        else:
+            review.append("直接对照 text_review 的说明文字与规则，留意多个边界条件同时成立时的结果。"
+                          + ("按 text_key_facts 核对实际编号。" if facts else ""))
         if report["text_review"].get("truncated"):
             review.append("文字截断，只补读遗漏的说明。")
         if "text_formulas" in report:
@@ -482,7 +511,7 @@ class VerifyExcelTool(ReadTool):
                     self._last = _Evidence(key, digests["path"], json.dumps(report), data)
             if context and isinstance(context.completion_gate, WorkbookChecks):
                 gate = context.completion_gate
-                gate.observe(files, digests, checks, report)
+                gate.observe(files, digests, checks, report, queue_guidance=context.queue_guidance)
                 if context.was_generated and context.was_generated(str(files["path"])):
                     gate.outputs.add(str(files["path"]))
             acceptance = _acceptance(report, context, files.get("source"), digests.get("source", ""))

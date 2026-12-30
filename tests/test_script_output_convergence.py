@@ -1182,6 +1182,59 @@ async def test_script_content_never_triggers_a_workbook_verdict(tmp_path, monkey
     assert not notices
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["chart", "structure", "other_format", "changed"])
+async def test_repeated_calc_print_exports_only_advise_and_never_skip_work(tmp_path, monkeypatch, mode):
+    from box_agent.tools.file.verify_excel_tool import VerifyExcelTool
+
+    book = tmp_path / "sales.xlsx"
+    source = tmp_path / "orders.csv"
+    source.write_text("id,team,qty\n1,A,3\n")
+    tool = VerifyExcelTool(str(tmp_path), allow_full_access=False, python=sys.executable)
+
+    async def worker(directory):
+        business = {"rows": 1, "groups": 1, "chart": "amount",
+                    "chart_series": {"sheet": "Groups", "chart": 1, "cat": "Groups!A2", "val": "Groups!B2"}}
+        return {"status": "valid", "issues": [], "business": "not_requested" if mode == "structure" else business}
+
+    monkeypatch.setattr(tool, "_run", worker)
+    calls = []
+
+    async def export(version):
+        calls.append(version)
+        if version == 0:
+            book.write_bytes(b"v1")
+            return ToolResult(success=True, content="Saved sales.xlsx")
+        if mode == "changed" and version == 2:
+            book.write_bytes(b"v2")
+        return ToolResult(success=True, content="exported")
+
+    tools = {name: ScriptTool(name, tmp_path, handler=export) for name in ("bash", "execute_code")}
+    tools[tool.name] = tool
+    checks = {"path": book.name}
+    if mode != "structure":
+        checks.update(source=source.name, sheet="Detail", key="id", rules={"amount": "qty * 2"},
+                      summary={"sheet": "Groups", "by": "team", "sum": ["amount"], "chart": "amount"})
+    steps = [call("bash", 0, version=0, command="make"), call(tool.name, 1, **checks)]
+    kind = "impress" if mode == "other_format" else "calc"
+    for i in range(1, 6):
+        cmd = f"soffice --convert-to pdf:{kind}_pdf_Export draft{i}.xlsx"
+        steps.append(call("bash", i + 1, version=i, command=cmd) if i % 2 else
+                     call("execute_code", i + 1, version=i, code=f"run({cmd!r})"))
+    if mode == "changed":
+        steps.append(call(tool.name, 8, **checks))
+    llm = ScriptedLLM([*steps, "Done."])
+    engine, events = await run_with_engine(llm, tools, tmp_path)
+    assert calls == list(range(6)) and events[-1].stop_reason == "end_turn"
+    counts = [sum("多次尝试导出分页 PDF" in str(m.content) for m in req) for req in llm.requests]
+    expected = mode in {"chart", "changed"}
+    assert counts[:5] == [0] * 5 and counts[5:] == [int(expected)] * (len(counts) - 5)
+    assert not engine._budget.execution_review.verified
+    if expected:
+        notice = next(str(m.content) for m in llm.requests[-1] if "多次尝试导出分页 PDF" in str(m.content))
+        assert "打印" in notice and "preview_excel.py" in notice and "版本" in notice
+
+
 def test_jupyter_retry_ignores_only_the_execution_number(tmp_path):
     from box_agent.tools.engine.call_contracts import ToolCallRecord
 
