@@ -6565,7 +6565,11 @@ class BoxACPAgent:
             if not self._config.tools.mcp.deferred_loading_enabled:
                 self._sync_mcp_registries(get_all_mcp_tools())
             injected = 0
+            # Local settings edits only update discovery and the registry.
+            # Enqueuing a status while the model is finishing would request another reply.
             for item in result.get("results", []):
+                if item.pop("_localPluginEdit", False):
+                    continue
                 name = item.get("name", "")
                 if not name:
                     continue

@@ -371,6 +371,23 @@ def _row(home: Path, name: str, record: dict) -> dict:
     return result
 
 
+def snapshot_extension(home: Path, name: str, activation: str, destination: Path) -> dict:
+    """Copy only a verified program for one connection, never its persistent data."""
+    record = _load(home).get(_name(name))
+    if (not isinstance(record, dict) or not activation or record.get("activation") != activation
+            or record.get("source", "extension") != "extension"):
+        raise ValueError("OWNERSHIP_CHANGED")
+    row = _row(home, name, record)
+    if row["state"] != "enabled":
+        raise ValueError("OWNERSHIP_CHANGED")
+    root = _program_root(_package(home, name), record)
+    # No catalog lock: uninstall or replacement can finish during the copy.
+    # Reject a mixed tree or a grant revoked before the copy completed.
+    if _tree(root, _snapshot(root), destination) != record["digest"] or _load(home).get(name) != record:
+        raise ValueError("OWNERSHIP_CHANGED")
+    return row["plan"]
+
+
 def list_installed(home: Path, *, builtins_only: bool = False) -> list[dict]:
     result = []
     for name, record in _load(home).items():

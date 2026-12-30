@@ -316,14 +316,18 @@ Windows 上，如果 ACP 的 stdin 不是控制台（即由宿主通过管道托
 
 内置浏览器、桌面控制、视频生成和本地扩展共用 `plugins/installed.json`。每个安装项由 Agent 写入来源 `source`（`builtin` 或 `extension`），插件声明不能授予内置身份。每个程序包位于 `plugins/packages/<id>/root`，持久数据在同级的 `data`。程序包根目录遵循 [Agent Plugins 1.0.0 清单](https://agent-plugins.org/schemas/1.0.0/plugin.schema.json)，含 `plugin.json`，按需提供 `skills/<name>/SKILL.md` 和 [`mcp.json`](https://agent-plugins.org/schemas/1.0.0/mcp.schema.json)。兼容包在安装副本中转换，保留原文件。内置插件通过 `extensions.com.raccoon` 声明平台能力，驱动、权限及浏览器启动参数由宿主提供。启动时设置 `BOX_AGENT_PLUGIN_SKILLS_DIR=$BOX_AGENT_HOME/plugins/packages`，仅从登记中读取已启用的内置技能。扩展另受上述运行时开关控制。
 
-桌面主进程调用 `box-agent-acp --manage-plugins`，从标准输入传一个 JSON 请求，读取一行 JSON 响应。两种来源共用 `list`、`status`、`install`、`setEnabled` 和 `uninstall`。主进程提供文件选择、用户确认、原生权限、运行中的任务检查和下载进度。安装扩展时，先用 `preview` 预览 `folder`，安装时带回确认凭据，启用前可用 `check` 检查依赖。旧调用默认安装后停用。需要安装即启用时，宿主在 `preview` 和 `install` 中均传 `activate: true`，确认选择并检查任务占用后，安装请求还须带 `confirmed: true`。预览返回的 `replacing` 描述当前启用的旧包，供宿主核对资源归属和刷新新旧服务。若旧包的激活身份发生变化，需重新预览。缺少依赖或占用保留名称时仅可确认 `available` 子集。内置插件的原生适配器另支持 `sync` 和相关资源的 `update`、`rollback`。Agent 统一发布程序包和登记开关，卸载时保留数据及已更改的文件，并记住已卸载的内置插件，避免启动时自动恢复。对话进程提供只读 `_plugins/catalog`，写入操作不注册为模型工具。
+桌面主进程调用 `box-agent-acp --manage-plugins`，从标准输入传一个 JSON 请求，读取一行 JSON 响应。两种来源共用 `list`、`status`、`install`、`setEnabled` 和 `uninstall`。主进程提供文件选择、用户确认、原生权限和下载进度。本机扩展可在任务运行中安装、替换、启停或卸载，即使任务正在使用该扩展。安装扩展时，先用 `preview` 预览 `folder`，安装时带回确认凭据，启用前可用 `check` 检查依赖。旧调用默认安装后停用。需要安装即启用时，宿主在 `preview` 和 `install` 中均传 `activate: true`，用户确认选择后，安装请求还须带 `confirmed: true`。预览返回的 `replacing` 描述当前启用的旧包，供宿主核对资源归属和刷新新旧服务。若旧包的激活身份发生变化，需重新预览。缺少依赖或占用保留名称时仅可确认 `available` 子集。内置插件的原生适配器另支持 `sync` 和相关资源的 `update`、`rollback`。Agent 统一发布程序包和登记开关，卸载时保留数据及已更改的文件，并记住已卸载的内置插件，避免启动时自动恢复。对话进程提供只读 `_plugins/catalog`，写入操作不注册为模型工具。
 
 首次导入内置插件时，Agent 从旧版 `plugins/skills` 和原生配置读取已安装的技能与开关。导入后只读统一登记，原有 `mcp.system.json` 用于连接浏览器服务。首次请求管理列表时，Agent 从旧版客户端的 `standard-plugins` 目录识别本机安装，校验完整的包并默认停用。原账号的授权和私有数据不自动共享，旧文件留在原处。缺失项可卸载或重装，同名冲突由用户重新选择安装包。只有旧宿主指定原路径时才读取原投影。新客户端需要配套的 Agent，不向旧目录回写。降级前请先停用新插件，并检查旧目录内独立保留的授权。
 
-Agent 提交启停变更后，桌面主进程可调用 `_mcp/reconcile`，指定 `source: "standard-plugin"` 和
-`serverNames`（该包声明的 1–64 个服务名，区分大小写）。只协调这些名称，新定义仍由当前
+安装登记变更后，桌面主进程可在当前 ACP 进程调用 `_mcp/reconcile`，指定 `source: "standard-plugin"` 和
+`serverNames`（每次 1–64 个服务名，区分大小写）。替换时分批包含新旧两版的服务名。只协调这些名称，新定义仍由当前
 Agent 目录中的安装记录和原有来源优先级决定，不接收客户端传入的服务配置。省略列表仍协调整个来源，
 旧运行时可能忽略列表。回包不代替 `_list_skills`、`_mcp/status` 的归属及就绪检查。
+使用本机 `plugins/installed.json` 时，按名、按来源或全量刷新均直接更新工具目录和服务状态，
+不向进行中的对话插入插件变更消息。全量刷新按服务单独判断来源，同批普通 MCP 变更仍会通知。
+即使该轮已查找或使用工具，用户安装、停用或卸载插件也不会因此多触发一次模型请求。
+需要再次查找工具时，Agent 使用更新后的目录。首次发现完成通知保持原有行为。
 
 指定 `serverNames` 时，其他服务的坏配置不阻止目标服务启停。若目标定义损坏、整份文件不可读、
 JSON 无法解析或 `mcpServers` 不是对象，更新返回 `success: false` 并保留原连接。缺失文件或有效空映射仍可撤回。
@@ -344,9 +348,17 @@ JSON 无法解析或 `mcpServers` 不是对象，更新返回 `success: false` �
 宿主不能根据工具搜索为空就认定插件已撤回。文件恢复后可再次调用 `_mcp/reconcile`，并通过
 `_mcp/status` 确认目标服务的状态。Skill 会在下次刷新时重新扫描，名称占用检查超时后应稍后重试。
 
+本机扩展每次启动 stdio 服务时，Agent 为该连接复制并校验程序包。运行时 `PLUGIN_ROOT` 指向私有副本，
+命令、参数、环境变量和工作目录按同一份声明绑定。需要持久保存的文件应写入 `PLUGIN_DATA`，
+该变量始终指向安装目录下的 `data`，请勿从程序目录推算数据路径。卸载或替换时，旧调用仍能读取原版本文件，
+连接关闭后清理程序副本。复制期间撤销授权会使本次启动失败，不会阻塞管理操作。
+
 若目标服务有已接收的调用或资源读取，回包包含 `success: false, busy: true`，未切换的服务不列入
-`results`。同批其他服务可能已生效。宿主核对 `source` 和 `configPaths` 后提示稍后重试，不因此重启
-共享进程或自动补发。超时、断线和来源不符不属于明确的忙碌回包。
+`results`。同批其他服务可能已生效。对于使用 `plugins/installed.json` 的本机扩展，确认旧授权已撤回或被替换后，
+Agent 立即从工具目录移除旧工具并拒绝新调用。此时服务状态为 `disabled`，旧连接仍可返回已接收的结果。
+历史卡片和标题栏已发出的资源读取在回包时仍校验原会话、连接和权限。历史记录已撤销时不再返回卡片内容。
+宿主核对 `source` 和 `configPaths` 后，在调用结束时根据最新登记再次刷新相关服务。已提交的操作无需用户重试，
+不得重放安装、授权或工具调用，也无需重启共享进程。超时、断线和来源不符不属于明确的忙碌回包。
 
 同名更新按请求进入顺序判定新旧。后到的请求读到有效投影后，先到请求仍未提交的同名变更不能再覆盖它；
 即使新请求撤回时服务尚不存在，也要阻止旧启用迟到。服务锁内按当前定义确认是否无需更新；读取期间发生冲突时返回 `busy`，不影响其他名称。直接断开后，仍在校验工作目录的旧连接不得启动进程。
