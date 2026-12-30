@@ -151,7 +151,10 @@ class KernelVenv(venv.EnvBuilder):
                         if Path(p).name == "site-packages" and Path(p).is_dir())
         sources = [p for p in site.getsitepackages()
                    if Path(p).is_absolute() and Path(p).is_dir() and len(p.splitlines()) == 1]
-        (packages / "box-agent.pth").write_text("".join(p + "\n" for p in sources), encoding="utf-8")
+        # Older Python decodes .pth with the system locale. ascii() quotes and
+        # escapes each path, including non-ASCII characters and backslashes.
+        line = "import sys; sys.path.extend(p for p in " + ascii(sources) + " if p not in sys.path)\n"
+        (packages / "box-agent.pth").write_text(line, encoding="ascii")
 
 KernelVenv(symlinks=sys.platform != "win32", with_pip=False).create(sys.argv[1])
 """
@@ -669,7 +672,19 @@ class SandboxEnvironment:
             )
         await asyncio.to_thread(self.base_dir.mkdir, parents=True, exist_ok=True)
         for python in await asyncio.to_thread(standalone_python_candidates):
-            stage = Path(await asyncio.to_thread(tempfile.mkdtemp, dir=self.base_dir, prefix=".setup-"))
+            creating = asyncio.create_task(asyncio.to_thread(tempfile.mkdtemp, dir=self.base_dir, prefix=".setup-"))
+            try:
+                stage = Path(await asyncio.shield(creating))
+            except asyncio.CancelledError:
+                # Cancelling the waiter cannot stop a thread already inside mkdtemp.
+                async def discard_stage():
+                    await asyncio.to_thread(shutil.rmtree, await creating)
+
+                cleanup = start_cleanup(
+                    discard_stage(), name="standalone-stage-cleanup", owner=("standalone-stage", id(creating)),
+                )
+                await await_cleanup(cleanup, timeout=_KERNEL_STOP_TIMEOUT_SECONDS)
+                raise
             try:
                 try:
                     proc = await _create_sandbox_process(

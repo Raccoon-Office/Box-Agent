@@ -855,7 +855,7 @@ async def test_standalone_explicit_install_bootstraps_missing_pip_offline(tmp_pa
     monkeypatch.setattr(jupyter_tool, "SANDBOX_BASE_DIR", tmp_path / "sandbox")
     monkeypatch.setattr(jupyter_tool, "IS_FROZEN", frozen)
     # A minimal candidate supplies the kernel entry point but no site-wide pip.
-    seed = SandboxEnvironment(tmp_path / "seed")
+    seed = SandboxEnvironment(tmp_path / "中文 'seed'")
     venv.EnvBuilder(with_pip=False, symlinks=os.name != "nt").create(seed.venv_dir)
     packages = next(seed.venv_dir.rglob("site-packages"))
     (packages / "ipykernel_launcher.py").touch()
@@ -880,6 +880,9 @@ async def test_standalone_explicit_install_bootstraps_missing_pip_offline(tmp_pa
     tool.auto_prepare_python = True
     env = tool._get_sandbox_env()
     await env.ensure_ready(provision=False)
+    pth = next(env.venv_dir.rglob("box-agent.pth")).read_bytes()
+    # Older Python reads .pth using the locale even when the source path is Unicode.
+    assert pth.decode("gbk") == pth.decode("utf-8") == pth.decode("ascii")
     initial = await jupyter_tool.probe_python(str(env.python_path), ["pip"], isolated=True)
     assert initial["missing_modules"] == ["pip"]
     installer = jupyter_tool.InstallPythonPackagesTool(tool)
@@ -899,6 +902,34 @@ async def test_standalone_explicit_install_bootstraps_missing_pip_offline(tmp_pa
     assert not outside.exists()
     assert installed["status"] == "ready"
     assert original["missing_modules"] == ["pip", "tabulate"]
+
+
+@pytest.mark.asyncio
+async def test_standalone_cancel_during_directory_creation_cleans_late_result(tmp_path, monkeypatch):
+    _clear_python_runtime_env(monkeypatch)
+    monkeypatch.setattr(jupyter_tool, "standalone_python_candidates", lambda: [Path(sys.executable)])
+    original = jupyter_tool.tempfile.mkdtemp
+    created = asyncio.Event()
+    release = threading.Event()
+    loop = asyncio.get_running_loop()
+
+    def delayed_create(**kwargs):
+        directory = original(**kwargs)
+        loop.call_soon_threadsafe(created.set)
+        assert release.wait(timeout=10)
+        return directory
+
+    env = SandboxEnvironment(tmp_path, standalone=True)
+    monkeypatch.setattr(jupyter_tool.tempfile, "mkdtemp", delayed_create)
+    task = asyncio.create_task(env.ensure_ready(provision=False))
+    try:
+        await asyncio.wait_for(created.wait(), timeout=5)
+        task.cancel()
+    finally:
+        release.set()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert not list(tmp_path.iterdir())
 
 
 @pytest.mark.asyncio
