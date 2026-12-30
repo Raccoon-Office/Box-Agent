@@ -27,6 +27,8 @@ python "<SKILL_ROOT>/scripts/dsl.py" review "<DECK_DIR>/presentation.pptx" --pag
 最终审阅由写稿的 Agent 在当前会话完成。对最终 PPTX 的分批 JPG 和风险页原图，调用 `inspect_images(image_paths=[...], question=...)`。在接到这些图片的下一次作者回复中，根据可见内容逐页指出观察或登记返修。原生模式的工具回执说明图片已读取；实际送达的图片紧跟整批工具回执。若某图没有到达，或尺寸影响辨认，单独补看相应页。原生看图不可用时保留待审页码。代理意见不代替作者的最终观察。
 
 
+`review` 返回的 `ok` 表示本次登记是否成功，`visual_review` 表示整册进度。修订页标为 `awaiting_review` 时，先看当前稿再按实际情况登记。复看通过用 `pass`，只有确实仍有缺陷才用 `fix`。尚有待看页时，整册可以是 `partial`，已通过的页无需重查。
+
 ## 层级与阅读顺序的成品判断
 
 静态零错误只说明程序检查通过。看实际 PPTX 预览时，对每页分别判断：

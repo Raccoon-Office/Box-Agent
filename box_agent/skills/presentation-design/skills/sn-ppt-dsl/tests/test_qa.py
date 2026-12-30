@@ -176,10 +176,17 @@ def test_preview_reviews_follow_current_pixels_and_remove_managed_stale_pages(tm
     assert current_review_status(pptx) == "stale"
     result = run("preview", pptx, "--output", preview)
     assert result["preview"]["pending_pages"] == [1, 2, 3]
+    assert result["visual_review"] == "partial" and result["next_action"] == "inspect_pending_pages"
+    assert result["fix_pages"] == [] and "delivery_path" not in result
+    assert [issue["status"] for issue in result["repair_issues"]] == ["awaiting_review"]
+    assert unresolved_status(pptx) == "needs_fix"  # The repair is still open until the author reviews it.
     assert not (preview / "slide_99.png").exists()
     assert not (preview / "review_batch_99.png").exists()
     assert (preview / "user-note.txt").read_text() == "保留用户文件"
     manifest = json.loads((preview / "manifest.json").read_text())
+    partial = review_command(pptx, manifest, [1], "pass", "本页文字和布局可读，第二页尚未复看")
+    assert partial["status"] == partial["visual_review"] == "partial"
+    assert partial["pending_pages"] == [2, 3] and "delivery_path" not in partial
     review_command(pptx, manifest, [2], "fix", "测试待修复项")
     assert current_review_status(pptx) == "needs_fix"
     run("repair-start", pptx, "--pages", 2)
@@ -310,8 +317,10 @@ def test_review_requires_readable_page_evidence_and_observation(tmp_path):
                                  "--evidence-image", "contact-sheet.png")
     risk = manifest["risk_pages"][0]
     batch = next(item["file"] for item in manifest["batches"] if risk in item["pages"])
-    assert "风险页" in rejected("--pages", risk, "--status", "pass", "--finding", "已检查风险页",
-                                 "--evidence-image", batch)
+    message = rejected("--pages", risk, "--status", "pass", "--finding", "已检查风险页",
+                       "--evidence-image", batch)
+    assert "风险页" in message and "--evidence-image" in message
+    assert str(deck / "preview" / manifest["pages"][risk - 1]["view_file"]) in message
     review_command(pptx, manifest, [risk], "pass", "原尺寸检查文字和图表，未见异常")
     report = json.loads((deck / "qa/visual_review.json").read_text())
     record = next(item for item in report["page_results"] if item["page"] == risk)

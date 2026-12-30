@@ -148,7 +148,7 @@ def manifest_for_digest(preview: Path, source_sha256: str, *, require_text_verif
     return data
 
 
-def _page_evidence(manifest: dict, page: int, filenames: list[str]) -> list[dict]:
+def _page_evidence(manifest: dict, page: int, filenames: list[str], *, preview: Path = Path()) -> list[dict]:
     """Accept only current per-page or small-batch preview images for this page."""
     if not filenames:
         raise ValueError("review 须提供已查看的 --evidence-image；总览图不能作为逐页证据")
@@ -170,7 +170,9 @@ def _page_evidence(manifest: dict, page: int, filenames: list[str]) -> list[dict
     if not evidence:
         raise ValueError(f"第 {page} 页没有对应的审阅图证据")
     if page in manifest["risk_pages"] and not any(item["scale"] == "full" for item in evidence):
-        raise ValueError(f"第 {page} 页是风险页，须查看 slide_NN.png 原尺寸单页图")
+        item = manifest["pages"][page - 1]
+        image = preview / item.get("view_file", item["file"])
+        raise ValueError(f"第 {page} 页是风险页，须查看原尺寸单页图 {image}，用实际看过的本稿单页图完整路径补充 --evidence-image。")
     return evidence
 
 
@@ -217,7 +219,7 @@ def _write_review(pptx: Path, preview: Path, manifest: dict, results: dict) -> d
     passed = sorted(page for page, record in results.items() if record["status"] == "pass")
     fixes = sorted(page for page, record in results.items() if record["status"] == "fix")
     pending = sorted(set(range(1, manifest["slide_count"] + 1)) - set(passed) - set(fixes))
-    repair_status = unresolved_status(pptx)
+    repair_status = unresolved_status(pptx, visual_review=True)
     status = "partial" if repair_status == "partial" else "needs_fix" if fixes or repair_status else "partial" if pending else "passed"
     text_failures = [page["page"] for page in manifest["text_verification"].get("pages", []) if not page["ok"]]
     if not manifest["text_verification"].get("ok"):
@@ -318,7 +320,7 @@ def record_review(pptx: Path, preview: Path, pages: list[int], status: str, find
                 if folder.resolve() != preview and other.is_file() and file_hash(other) != current_hash:
                     raise ValueError(f"{value} 在前后两稿中对应不同画面。请直接看 {current}，把这个完整路径传给 --evidence-image。")
         names.append(value)
-    evidence_by_page = {page: _page_evidence(manifest, page, names) for page in set(pages)}
+    evidence_by_page = {page: _page_evidence(manifest, page, names, preview=preview) for page in set(pages)}
     for page in pages:
         if status == "pass":
             validate_pass(pptx, page)
@@ -367,7 +369,7 @@ def current_review_status(pptx: Path) -> str:
     from verify import text_verification_current
     if not text_verification_current(manifest["text_verification"]):
         return "stale"
-    return unresolved_status(pptx) or report.get("status", "partial")
+    return unresolved_status(pptx, visual_review=True) or report.get("status", "partial")
 
 
 def managed_preview_name(name: str) -> bool:

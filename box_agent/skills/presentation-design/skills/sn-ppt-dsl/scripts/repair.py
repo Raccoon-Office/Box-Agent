@@ -407,9 +407,12 @@ def close_issue(pptx: Path, page: int) -> None:
         _save(pptx, ledger)
 
 
-def unresolved_status(pptx: Path) -> str | None:
+def unresolved_status(pptx: Path, *, visual_review: bool = False) -> str | None:
     issues = [issue for issue in load_ledger(pptx)["issues"].values() if issue["status"] != "closed"]
     if any(issue["status"] == "exhausted" for issue in issues):
+        return "partial"
+    # A rebuilt page still has an open repair until reviewed, but does not request another edit.
+    if visual_review and issues and all(issue["status"] == "awaiting_review" for issue in issues):
         return "partial"
     return "needs_fix" if issues else None
 

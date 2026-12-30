@@ -181,6 +181,9 @@ def main() -> int:
         print("Readback incomplete. See unverified for details.")
         return 1
     if readback is not None:
+        if any(page["tables"] for page in readback["pages"]):
+            print("text 已包含原生表格的非空段落。请按列对照原文，不要拼接相邻单元格的数字再匹配百分比。"
+                  "只对缺失、截断或有疑问的内容补查，无需另写脚本重复解包。")
         print("PASSED (structure and numeric checks only). Review the returned text, chart labels, "
               "source comparisons and any omissions. Chart caches do not establish visual quality.")
     else:

@@ -106,6 +106,21 @@ def test_fast_readback_uses_slide_order_and_distinguishes_label_overrides(tmp_pa
     assert invoke(tmp_path, QUICK, path).strip() == "PASSED"
 
 
+def test_fast_readback_preserves_adjacent_counts_and_rates_as_separate_cells(tmp_path):
+    deck = Presentation()
+    slide = deck.slides.add_slide(deck.slide_layouts[6])
+    table = slide.shapes.add_table(1, 3, 0, 0, Inches(5), Inches(1)).table
+    values = ["160", "124", "77.50%"]
+    for cell, text in zip(table.rows[0].cells, values):
+        cell.text = text
+    path = tmp_path / "table.pptx"
+    deck.save(path)
+    output = invoke(tmp_path, QUICK, path, "--readback")
+    assert json.loads(output.splitlines()[0])["pages"][0]["text"] == values
+    assert "相邻单元格" in output and "缺失" in output
+    assert invoke(tmp_path, QUICK, path).strip() == "PASSED"
+
+
 @pytest.mark.parametrize("value,fmt,expected", [
     (75, "0.00%", "7500.00%"), (0.75, "0.00%", None),
     (75, '0"%"', None), (75, r"0\%", None), (75, "General", None),
