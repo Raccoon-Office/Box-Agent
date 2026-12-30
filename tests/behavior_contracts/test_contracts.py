@@ -97,9 +97,10 @@ async def test_cancel_before_model_tool_delivery_has_no_side_effect(lab):
 
 
 @pytest.mark.asyncio
-async def test_published_artifact_is_real_and_delivered(lab):
+@pytest.mark.parametrize('display_updates', [False, True], ids=['standard', 'display'])
+async def test_published_artifact_is_real_and_delivered(lab, display_updates):
     root, model, create = lab
-    engine = await create()
+    engine = await create(display_updates=display_updates)
     workspace = root / 'workspace'
     session = await engine.open(workspace, 'artifact')
     model.script('artifact', tool('write_file', path='report.md', content='# Result\nTotal: 180\n'),
@@ -107,10 +108,20 @@ async def test_published_artifact_is_real_and_delivered(lab):
     result = await engine.prompt(session, 'artifact')
     assert result['stopReason'] == 'end_turn'
     assert (workspace / 'report.md').read_text() == '# Result\nTotal: 180\n'
-    deliveries = [n['params']['update'].get('rawOutput', {}) for n in engine.notifications
-                  if 'update' in n.get('params', {})]
-    artifact = next(x for x in deliveries if x.get('type') == 'artifact'
-                    and x.get('relPath') == 'report.md' and x.get('placement') == 'primary')
+    updates = [n['params']['update'] for n in engine.notifications if n['method'] == 'session/update']
+    starts = [u['toolCallId'] for u in updates if u['sessionUpdate'] == 'tool_call']
+    notices = [u for u in updates if u['sessionUpdate'] == 'tool_call_update']
+    results = [u for u in notices if u.get('status') == 'completed']
+    assert len(starts) == 2 and [u['toolCallId'] for u in results] == starts
+    published = results[-1]['rawOutput']
+    assert published['absPath'] == str((workspace / 'report.md').resolve())
+    assert published['placement'] == 'primary' and published['sessionId'] == session
+    if not display_updates:
+        assert notices == results
+        return
+    deliveries = [u.get('rawOutput') or {} for u in notices]
+    artifact, = [x for x in deliveries if x.get('type') == 'artifact'
+                 and x.get('relPath') == 'report.md' and x.get('placement') == 'primary']
     assert artifact['sha256'] == hashlib.sha256((workspace / 'report.md').read_bytes()).hexdigest()
     assert artifact['sessionId'] == session
     assert artifact['size'] == (workspace / 'report.md').stat().st_size
