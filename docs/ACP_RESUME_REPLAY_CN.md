@@ -175,7 +175,9 @@ Session Log JSONL
 
 前端按 `sessionId` 和 `turnId` 关联耗时。多块输入仅在首块携带耗时，后续块和补充输入不覆盖已有值。运行中、旧日志或回执不可用时省略该字段，不能按 0 处理。回放不会额外发送计时通知，也不累加各次工具或模型调用时间。
 
-技能明细用于展示。按原 `turnId` 合并有效日志中的成功回执，以 `invocationId` 去重。返回 `acpSessionId`、`turnId`、`skills`、`skillInvocations` 和可用的 `taskId`。回放沿用历史 `eventId` 规则，传入的 `replayRequestId` 随通知返回。客户端按轮替换历史快照。不要再次执行工具、累计用量或触发结算。
+技能明细仅在当前连接启用 [展示事件扩展](integration/acp-sdk-0.12.md#展示事件协商) 时回放。分页、`session/load` 和 `replayFromTurnId` 均使用读取端的协商结果。关闭展示不影响技能记录持久化、真实工具调用及结果回放或轮次耗时。
+
+启用后按原 `turnId` 合并有效日志中的成功回执，以 `invocationId` 去重。返回 `acpSessionId`、`turnId`、`skills`、`skillInvocations` 和可用的 `taskId`。回放沿用历史 `eventId` 规则，传入的 `replayRequestId` 随通知返回。客户端按轮替换历史快照。不要再次执行工具、累计用量或触发结算。
 
 已确认没有成功调用时返回空数组。缺少记录的历史不发送该通知，不从技能选择、工具名或费用推断成功调用。旧日志无需迁移。
 

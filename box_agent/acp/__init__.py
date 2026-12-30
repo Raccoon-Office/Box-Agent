@@ -4058,7 +4058,7 @@ class BoxACPAgent:
         try:
             updates, info = await run_session_io(
                 history_page, _session_storage_root, upstream, handle, source, cwd=cwd, request_id=request_id,
-                checkpoint=checkpoint,
+                checkpoint=checkpoint, display_updates=self._display_updates_enabled,
             )
             after = running_turn()
             for update in updates:
@@ -4237,6 +4237,7 @@ class BoxACPAgent:
             history = session_log.history_messages(events=events, checkpoint=checkpoint)
             replay_status, anchors, hidden_inputs, receipts, durations = replay_anchors(
                 session_id, events, history, replay_device_inputs, checkpoint,
+                display_updates=self._display_updates_enabled,
             )
             if replay_from_turn_id is not None:
                 starts = [seq for seq, identifier in anchors.items()

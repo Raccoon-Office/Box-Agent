@@ -55,7 +55,7 @@ def _merge_skill_usage(
             seen[row["invocationId"]] = {k: row[k] for k in _INVOCATION_FIELDS if isinstance(row.get(k), str)}
 
 
-def replay_anchors(session_id, events, history, replay_device_inputs, checkpoint=None):
+def replay_anchors(session_id, events, history, replay_device_inputs, checkpoint=None, *, display_updates: bool):
     replay_status = {}
     durations = {}
     receipts = []
@@ -85,7 +85,8 @@ def replay_anchors(session_id, events, history, replay_device_inputs, checkpoint
             elapsed = data.get("durationMs")
             if type(elapsed) is int and elapsed >= 0:
                 durations[bound_turn] = elapsed
-        elif kind == "turn/skill_usage" and isinstance(bound_turn, str) and data.get("turnId") == bound_turn:
+        elif (kind == "turn/skill_usage" and display_updates
+              and isinstance(bound_turn, str) and data.get("turnId") == bound_turn):
             # Retain references only. Pagination hasn't selected the visible turns yet.
             receipts.append(data)
         elif kind == "turn/end" and bound_turn:
@@ -411,7 +412,7 @@ def list_saved(root_for: RootResolver, cwd: str | None, title: str = "") -> List
 
 def history_page(
     root_for: RootResolver, upstream: str, handle: str, source: dict[str, Any],
-    *, cwd: str, request_id: int | str, checkpoint: Callable[[], None],
+    *, cwd: str, request_id: int | str, checkpoint: Callable[[], None], display_updates: bool,
 ) -> tuple[list[Any], dict[str, Any]]:
     """Return a chronological slice ending strictly before the supplied prompt."""
     checkpoint()
@@ -441,7 +442,9 @@ def history_page(
             "code": "HISTORY_REVISION_CONFLICT", "historyRevisionId": revision,
         })
     history = display_history(active, checkpoint=checkpoint)
-    statuses, anchors, hidden_inputs, receipts, durations = replay_anchors(handle, active, history, False, checkpoint)
+    statuses, anchors, hidden_inputs, receipts, durations = replay_anchors(
+        handle, active, history, False, checkpoint, display_updates=display_updates,
+    )
     starts = []
     cursor = source.get("cursor")
     cursor_index = None

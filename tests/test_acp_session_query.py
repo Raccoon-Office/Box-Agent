@@ -180,7 +180,10 @@ async def test_nonempty_skill_receipt_failure_preserves_live_turn(tmp_path, monk
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("display_updates", [True, False])
-async def test_skill_receipts_survive_lost_progress_restart_and_paging(tmp_path, monkeypatch, display_updates):
+@pytest.mark.parametrize("reader_enabled", [True, False])
+async def test_skill_receipts_survive_lost_progress_restart_and_paging(
+    tmp_path, monkeypatch, display_updates, reader_enabled,
+):
     from box_agent.input_preparation import prepare_user_input
 
     lost = []
@@ -224,6 +227,10 @@ async def test_skill_receipts_survive_lost_progress_restart_and_paging(tmp_path,
 
     llm = CaptureLLM()
     reader = adapter(tmp_path, llm)
+    if reader_enabled:
+        await initialize_display_host(reader)
+    else:
+        await reader.initialize(1)
     try:
         original = log.path.read_bytes()
         info, latest = await page(reader, tmp_path, sid, count=1)
@@ -234,8 +241,10 @@ async def test_skill_receipts_survive_lost_progress_restart_and_paging(tmp_path,
         assert not reader._sessions and log.path.read_bytes() == original
         combined = older + latest
         assert len({u["_meta"]["eventId"] for u in combined}) == len(combined)
+        assert any(u.get("toolCallId") == "read-1" and u.get("status") == "completed" for u in combined)
+        assert [u["_meta"]["turnId"] for u in combined if "durationMs" in u["_meta"]] == ["T1", "T2"]
         usage = [u for u in combined if "rawOutput" in u]
-        assert [u["rawOutput"]["skillInvocations"] for u in usage] == [receipts, []]
+        assert [u["rawOutput"]["skillInvocations"] for u in usage] == ([receipts, []] if reader_enabled else [])
         for u, tid in zip(usage, ("T1", "T2")):
             raw = u["rawOutput"]
             assert u["sessionUpdate"] == "tool_call_update" and raw["type"] == "turn_usage"
@@ -251,6 +260,11 @@ async def test_skill_receipts_survive_lost_progress_restart_and_paging(tmp_path,
 
         reader._conn.session_update = collect
         await reader.load_session(str(tmp_path), sid, replayRequestId="load")
+        assert loaded == usage and not llm.requests
+        loaded.clear()
+        await reader.resume_session(str(tmp_path), sid, replayFromTurnId="T1")
+        for update in usage:
+            del update["_meta"]["replayRequestId"]
         assert loaded == usage and not llm.requests
         assert len(list(reader._sessions[sid].agent.session_log.events_of_type("turn/skill_usage"))) == len(saved) + 2
     finally:
@@ -272,6 +286,7 @@ async def test_page_merges_only_selected_skill_receipts(tmp_path, monkeypatch):
     from box_agent.acp import session_query
 
     host = adapter(tmp_path, CaptureLLM())
+    await initialize_display_host(host)
     try:
         session = await host.new_session(str(tmp_path))
         sid = session.session_id
@@ -325,6 +340,7 @@ async def test_page_merges_only_selected_skill_receipts(tmp_path, monkeypatch):
 @pytest.mark.asyncio
 async def test_duration_receipt_failure_is_optional_and_independent_of_skills(tmp_path, monkeypatch):
     host = adapter(tmp_path, CaptureLLM())
+    await initialize_display_host(host)
     try:
         session = await host.new_session(str(tmp_path))
         sid = session.session_id
@@ -358,6 +374,7 @@ async def test_duration_receipt_failure_is_optional_and_independent_of_skills(tm
 @pytest.mark.asyncio
 async def test_replay_rejects_unbound_skill_facts_and_drops_revised_turns(tmp_path):
     host = adapter(tmp_path, CaptureLLM())
+    await initialize_display_host(host)
     try:
         session = await host.new_session(str(tmp_path))
         sid = session.sessionId
@@ -578,6 +595,7 @@ async def test_pages_survive_restart_and_do_not_repair_partial_tail(tmp_path, mo
     original = log.path.read_bytes()
     llm = CaptureLLM()
     host = adapter(tmp_path, llm)
+    await initialize_display_host(host)
     try:
         info, = (await host.list_sessions(cwd=str(tmp_path))).sessions
         assert info.session_id == session.sessionId and info.title == "question 1"
@@ -1130,6 +1148,13 @@ async def test_history_wire_is_read_only_during_prompt_and_rejection_is_local(tm
         assert (await prompt(peer))["stopReason"] == "end_turn"
         release.set()
         assert (await pending)["stopReason"] == "end_turn"
+        # This connection did not negotiate the extra display notifications.
+        del query["_meta"]["replayFrom"]["cursor"]
+        before = len(updates)
+        await call("session/resume", query)
+        completed = [u["update"] for u in updates[before:] if u["update"].get("_meta", {}).get("replay")]
+        assert [u["sessionUpdate"] for u in completed] == ["user_message_chunk", "agent_message_chunk"]
+        assert completed[0]["_meta"]["durationMs"] >= 0
         replaced = await call("session/prompt", regeneration)
         assert replaced["_meta"]["historyRevisionId"] == "replacement"
     finally:
@@ -1284,6 +1309,7 @@ async def test_page_tracks_prompt_crossing_snapshot_boundary(tmp_path, monkeypat
                 yield event
 
     host = adapter(tmp_path, BlockingLLM())
+    await initialize_display_host(host)
     tasks, statuses = [], []
 
     async def collect(session_id, update, **meta):
@@ -1374,6 +1400,7 @@ async def test_cancel_page_stops_worker_before_next_record(tmp_path, monkeypatch
     from box_agent.acp import session_query
 
     host = adapter(tmp_path, CaptureLLM())
+    await initialize_display_host(host)
     entered, release = asyncio.Event(), Event()
     loop = asyncio.get_running_loop()
     calls, sent, tasks = [], [], []
