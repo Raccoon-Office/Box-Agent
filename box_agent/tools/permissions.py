@@ -549,7 +549,9 @@ class PermissionEngine:
         if tool_name == "bash" and self._is_bash_product_path(path):
             return PermissionDecision(allowed=True)
 
-        if self._grant_store and self._grant_store.has_attachment_file_grant(resolved):
+        if self._grant_store and self._grant_store.has_attachment_file_grant(
+            resolved, for_write=operation == "write",
+        ):
             return PermissionDecision(allowed=True)
 
         # Directory-level grants take precedence over scope checks. These are
@@ -825,10 +827,12 @@ class GrantStore:
                     return Path(registered)
         return None
 
-    def has_attachment_file_grant(self, target: Path) -> bool:
-        # PermissionEngine resolves user spelling before this check; compare the
-        # resulting canonical spelling without WindowsPath's case folding.
-        if str(target) not in self._attachment_files:
+    def has_attachment_file_grant(self, target: Path, *, for_write: bool = False) -> bool:
+        # Only reads may vary the UNC server's case. Keep the share and path exact.
+        if not for_write and target.drive.startswith("\\\\"):
+            if self.match_unc_attachment(target) is None:
+                return False
+        elif str(target) not in self._attachment_files:
             return False
         try:
             info = target.stat()

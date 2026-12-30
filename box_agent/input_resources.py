@@ -47,10 +47,10 @@ def normalize_file_inputs(
             unc = parts.netloc not in {"", "localhost"}
             if unc:
                 host = unquote(parts.netloc, encoding="utf-8", errors="strict")
-                if (os.name != "nt" or host in {".", ".."} or re.search(r"[:@/\\?#\x00]", host)
+                if (os.name != "nt" or host in {".", ".."} or re.search(r"[:@/\\?#\x00\s]", host)
                         or not re.match(r"^/(?!\.{1,2}/)[^/]+/.+", decoded)):
                     raise ValueError("unsupported_uri")
-                if host.lower().startswith("xn--"):
+                if any(label.startswith("xn--") for label in host.lower().split(".")):
                     host = host.encode("ascii").decode("idna")
                 decoded = f"//{host}{decoded}"
             elif os.name == "nt" and re.match(r"^/[a-zA-Z]:/", decoded):

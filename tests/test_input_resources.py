@@ -60,14 +60,25 @@ def test_unc_host_is_not_a_local_path_even_with_full_access(tmp_path):
                               tmp_path, allow_full_access=True)
 
 
+@pytest.mark.parametrize("space", ["%20", "%09", "%E3%80%80"])
+def test_unc_host_rejects_encoded_whitespace_before_io(tmp_path, monkeypatch, space):
+    block = link(tmp_path / "a.docx", uri=f"file://nas{space}box/share/a.docx")
+    monkeypatch.setattr(Path, "resolve", lambda *a, **kw: pytest.fail("unexpected network lookup"))
+    with pytest.raises(ValueError, match="unsupported_uri"):
+        normalize_file_inputs([block], tmp_path, allow_full_access=True)
+
+
 @pytest.mark.skipif(os.name != "nt", reason="Windows UNC paths")
 @pytest.mark.parametrize("full_access", [False, True])
-def test_unc_original_round_trip_and_session_scope(tmp_path, monkeypatch, full_access):
+@pytest.mark.parametrize("host", ["NAS", "法务部.local", "NAS.法务部.local"])
+def test_unc_original_round_trip_and_session_scope(tmp_path, monkeypatch, full_access, host):
     from box_agent.api.input import UserInput
     from box_agent.input_preparation import prepare_user_input
 
-    source = Path(r"\\NAS\法务部\合同 % #.docx")
-    uri = source.as_uri().replace("NAS", "nas")
+    source = Path(rf"\\{host}\法务部\合同 % #.docx")
+    ascii_host = host.lower().encode("idna").decode("ascii")
+    uri = f"file://{ascii_host}/" + source.as_uri().split("/", 3)[3]
+    alias = str(source).replace(host, host.lower(), 1)
     sample = tmp_path / "sample.docx"
     sample.write_bytes(b"original")
     grants = GrantStore()
@@ -88,7 +99,7 @@ def test_unc_original_round_trip_and_session_scope(tmp_path, monkeypatch, full_a
     block = link(source, uri=uri, mimeType="application/vnd.openxmlformats-officedocument.wordprocessingml.document")
     record, _ = prepare_user_input(UserInput((block,)), tmp_path, engine, **options)
     files = record["context"]["files"]
-    assert files[0]["path"] == (str(source).replace("NAS", "nas") if full_access else str(source))
+    assert files[0]["path"] == (alias if full_access else str(source))
     assert verify_input_versions(files, tmp_path, engine, **options) == []
     assert record["resourceImages"] == {}
     image, _ = prepare_user_input(UserInput(({**block, "mimeType": "image/png"},)), tmp_path, engine, **options)
@@ -96,6 +107,14 @@ def test_unc_original_round_trip_and_session_scope(tmp_path, monkeypatch, full_a
     with pytest.raises(ValueError, match="invalid_path"):
         normalize_file_inputs([link(source, uri="file:////nas/share/a.docx")], tmp_path, engine, **options)
     if not full_access:
+        assert engine.check("filesystem.read", {"path": alias}, tool_name="read_file").allowed
+        assert not grants.has_attachment_file_grant(Path(alias.replace("docx", "DOCX")))
+        if alias != str(source):
+            monkeypatch.setattr(grants.attachment_versions, "check_write", lambda _: None)
+            assert not engine.check("filesystem.write", {"path": alias}).allowed
+            # SMB can also return the lowercase host while preparing the input.
+            monkeypatch.setattr(Path, "resolve", lambda path, **kw: Path(alias) if path == source else resolve(path, **kw))
+            assert normalize_file_inputs([block], tmp_path, engine, **options)[0]["path"] == alias
         with pytest.raises(ValueError, match="permission_denied"):
             normalize_file_inputs([link(source.with_name("other.docx"))], tmp_path, engine, **options)
         grants.replace_attachment_files([])
