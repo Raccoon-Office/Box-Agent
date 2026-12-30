@@ -56,6 +56,14 @@ def test_data_analysis_workflow_description_fits_prompt_budget_without_truncatio
     assert "Catalog metadata was truncated" not in prompt
 
 
+def test_excel_row_check_explains_when_to_preserve_or_map_headers():
+    _, skill = _load_skill()
+    assert "明细保留原始列名" in skill.content
+    assert "按用户要求改名" in skill.content
+    assert "按列名映射" in skill.content
+    assert "summary.header_map" in skill.content
+
+
 def test_reconciliation_exposes_a_rank_check_against_the_chosen_comparison_set():
     loader, skill = _load_skill()
     assert "对账" in skill.description and "排名" in skill.description

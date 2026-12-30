@@ -21,6 +21,13 @@ from .read_tool import ReadTool
 from .table_validation import _open_regular, fingerprint
 from .validate_table_tool import TableCompletionGate
 
+_INCOMPLETE_COMPARISON = (
+    "业务比对未完成。先按 issues 核对参数。key 和公式引用用原始列名，rules 只定义新增公式列。"
+    "表头改名时，分别用 header_map 和 summary.header_map 指明原始列或计算列到实际表头的对应关系。"
+    "summary.by 取原始列，summary.sum 只选 rules 中的列，chart 取自 sum。"
+    "请核对原件和最终工作簿，不为通过校验增设辅助表或制作改名副本。"
+)
+
 
 @dataclass(frozen=True)
 class _Evidence:
@@ -87,10 +94,19 @@ class WorkbookChecks:
         # Scope follows the columns being checked, so a corrected rule can
         # replace a mistaken rule without losing checks on other columns.
         def rows(field=""):
-            return ("rows", options.get("sheet"), options.get("key"), field)
+            labels = options.get("header_map", {})
+            key = options.get("key")
+            # Rows are matched by source ID even when the ID header is renamed.
+            # Input checks cover all source values, independent of requested formulas.
+            column = labels.get(field, field) if field else sorted(
+                (name, label) for name, label in labels.items()
+                if name != key and name != label and name not in options["rules"]
+            ) or ""
+            return ("rows", options.get("sheet"), key, column)
 
         def group(kind, field):
-            return (kind, summary.get("sheet"), summary.get("by"), field)
+            column = summary.get("header_map", {}).get(field, field)
+            return (kind, summary.get("sheet"), summary.get("by"), column)
 
         if report["status"] == "valid":
             record("workbook")
@@ -113,7 +129,7 @@ class WorkbookChecks:
             return
         if report.get("business") == "incomplete":
             records["summary" if summary else "comparison"] = {
-                "version": digests["path"], "unverified": "业务比对未完成，请核对字段和规则。",
+                "version": digests["path"], "unverified": _INCOMPLETE_COMPARISON,
                 "inputs": {str(files["source"]): digests["source"]} if "source" in files else {},
             }
         if report["status"] in {"error", "unverified"} or report.get("formula_check", {}).get("status") == "unverified":
@@ -226,7 +242,8 @@ def _acceptance(report: dict, context: ToolInvocationContext | None, source: Pat
         if report.get("formula_check", {}).get("status") == "calculated":
             verified.append("formulas_recalculated")
         result["scope"] = (
-            "verified 列出了本版已完成的回读。对照用户要求判断 review，缺哪项只补哪项，否则直接交付。"
+            "本版已通过 XLSX 专用结构校验（validate_xlsx.py 的 validate_workbook）。"
+            "verified 列出已核实的内容。对照用户要求判断 review，缺哪项只补哪项，否则直接交付。"
             "除非用户要求，空公式缓存、额外预览和另写验证脚本都无需补做。"
         )
         if "added_formulas" in report:
@@ -242,7 +259,7 @@ def _acceptance(report: dict, context: ToolInvocationContext | None, source: Pat
         if report.get("formula_check", {}).get("status") == "unverified":
             review.append("公式未能重算。")
         if report.get("business") == "incomplete":
-            review.append("业务比对未完成，检查字段和规则。")
+            review.append(_INCOMPLETE_COMPARISON)
     business = report.get("business")
     # With a chart-only discrepancy the source comparison is still useful.
     only_chart = (report.get("issues") and not report.get("issue_count")
@@ -325,13 +342,19 @@ class VerifyExcelTool(ReadTool):
         return (
             "Verify a saved .xlsx on a copy. Scans formulas, errors, chart links and filters. "
             "For editable CSV/TSV models supply source, sheet, key and rules together to check ALL "
-            "inputs and formula cells by ID. Derive rules from the request, not the saved formulas. "
+            "inputs and formula cells by ID. For renamed columns use header_map on the relevant sheet. "
+            "Derive rules from the request, not the saved formulas. "
             "This is the independent readback for the checked rules. Reuse it instead of writing a checker."
         )
 
     @property
     def parameters(self) -> dict:
         text = {"type": "string", "minLength": 1}
+        header_map = {
+            "type": "object", "minProperties": 1, "maxProperties": 128,
+            "additionalProperties": text,
+            "description": "Source or rule name -> actual header on this sheet, only for renamed columns.",
+        }
         return {
             "type": "object",
             "properties": {
@@ -339,6 +362,7 @@ class VerifyExcelTool(ReadTool):
                 "source": {**text, "description": "Original UTF-8 CSV/TSV path."},
                 "sheet": {**text, "description": "Detail sheet with headers in row 1."},
                 "key": {**text, "description": "Unique source ID column."},
+                "header_map": header_map,
                 "rules": {
                     "type": "object", "minProperties": 1, "maxProperties": 64,
                     "additionalProperties": {**text, "maxLength": 512},
@@ -346,8 +370,10 @@ class VerifyExcelTool(ReadTool):
                 },
                 "summary": {
                     "type": "object",
+                    "description": "Use a source column for by. Only include columns defined in rules in sum.",
                     "properties": {
                         "sheet": text, "by": text,
+                        "header_map": header_map,
                         "sum": {"type": "array", "minItems": 1, "uniqueItems": True, "items": text},
                         "chart": {**text, "description": "Summed field that a native chart must plot by group."},
                     },
@@ -419,7 +445,7 @@ class VerifyExcelTool(ReadTool):
     async def execute(self, path: str, refresh: bool = False, *, context: ToolInvocationContext | None = None,
                       **checks) -> ToolResult:
         required = {"source", "sheet", "key", "rules"}
-        if (required | {"summary"}) & checks.keys() and not required <= checks.keys():
+        if (required | {"summary", "header_map"}) & checks.keys() and not required <= checks.keys():
             return ToolResult(success=False, error="Provide source, sheet, key and rules together for a row check.")
         arguments = {"path": path, **checks}
         try:

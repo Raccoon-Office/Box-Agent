@@ -82,6 +82,16 @@ the sheet, a unique key and numeric rules. Optional grouped sums and chart
 references use those same source records. The Agent chooses the rules and
 remains responsible for requirements outside the declared comparisons.
 
+The 2026-12-30 update extends the checks in `7bd7a505` with optional
+[`header_map` and `summary.header_map`](../../box_agent/skills/data-analysis-workflow/references/verification.md).
+Each sheet can map a source or rule name to a renamed header. The original
+CSV/TSV and all row, formula and chart checks still apply. Checks track the
+saved headers so reusing a rule name for another column cannot clear an
+earlier failure. Recheck the affected column after a correction. Ambiguous labels
+leave the comparison incomplete. Existing calls need no migration. For an
+older tool without these fields, omit the maps and keep matching headers
+where the user allows them.
+
 The report lists the checked rules. Optional `text_sheet` returns up to
 120 static text cells and 3,000 characters for the Agent to review. It
 does not establish that the explanations are correct. The tool records

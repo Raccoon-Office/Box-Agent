@@ -69,9 +69,10 @@ def _saved_cache(path, book, calculated, issues):
     return {"present": present, "absent": missing}
 
 
-def _index(sheet, key, fields, *, summary=False):
+def _index(sheet, key, fields, *, summary=False, header_map=None):
     """Locate by real header names and unique IDs, including reordered detail rows."""
-    candidates = sorted(r for (r, _), c in sheet._cells.items() if c.value == key)
+    key_label = (header_map or {}).get(key, key)
+    candidates = sorted(r for (r, _), c in sheet._cells.items() if c.value == key_label)
     header = candidates[0] if summary and candidates else 1
     columns = {}
     for (row, col), cell in sorted(sheet._cells.items()):
@@ -79,6 +80,16 @@ def _index(sheet, key, fields, *, summary=False):
             if cell.data_type != "s" or cell.value in columns:
                 raise ValueError(f"{sheet.title}!{cell.coordinate}: expected unique text headers")
             columns[cell.value] = col
+    if header_map:
+        # An alias may explain a rename, never hide an existing column or share its data.
+        inverse = {label: field for field, label in header_map.items()}
+        if len(inverse) != len(header_map) or any(
+            field not in fields or label not in columns
+            or (field != label and (field in columns or label in fields))
+            for field, label in header_map.items()
+        ):
+            raise ValueError(f"{sheet.title}: header_map must match renamed fields to unique existing headers")
+        columns = {inverse.get(name, name): col for name, col in columns.items()}
     if missing := set(fields) - columns.keys():
         raise ValueError(f"{sheet.title}: missing columns {sorted(missing)}")
     used = {columns[field] for field in fields}
@@ -256,7 +267,8 @@ def _check_rows(book, calculated, options, charts, issues, review):
         if not all(headers) or len(set(headers)) != len(headers) or key not in headers:
             raise ValueError(f"Expected unique source headers including {key!r}")
         expressions = RowRules(rules, headers)
-        columns, rows, _ = _index(detail, key, [*headers, *rules])
+        labels = options.get("header_map", {})
+        columns, rows, _ = _index(detail, key, [*headers, *rules], header_map=labels)
         if group and (group["by"] not in headers or set(group["sum"]) - rules.keys()
                       or ("chart" in group and group["chart"] not in group["sum"])):
             raise ValueError("summary.by must name a source field, sum derived fields and chart one of those sums")
@@ -287,14 +299,15 @@ def _check_rows(book, calculated, options, charts, issues, review):
         if not seen or rows.keys() != seen:
             raise ValueError(f"{detail.title}: found {len(rows)} rows for {len(seen)} source records, expected equal nonzero counts")
 
-    result = {"rows": len(seen), "headers": list(columns), "fields": list(rules),
+    result = {"rows": len(seen), "headers": [labels.get(k, k) for k in columns], "fields": list(rules),
               "sheet": detail.title, "key": key, "rules": rules,
               "totals": {name: float(value) for name, value in totals.items()}}
     if facts:
         result["text_key_facts"] = facts
     if group:
         sheet, by = book[group["sheet"]], group["by"]
-        cols, ids, header = _index(sheet, by, [by, *group["sum"]], summary=True)
+        group_labels = group.get("header_map", {})
+        cols, ids, header = _index(sheet, by, [by, *group["sum"]], summary=True, header_map=group_labels)
         # A final grand total is not a category. Check it against the original
         # records, without extending the category ranges expected in the chart.
         label = next(reversed(ids), "")
@@ -310,7 +323,8 @@ def _check_rows(book, calculated, options, charts, issues, review):
         for label, sums in groups.items():
             for field, value in sums.items():
                 compare(sheet, ids[label], cols, field, label, value, formula=True)
-        result.update(groups=len(groups), summary=group, summary_header=header, summary_columns=list(cols))
+        result.update(groups=len(groups), summary=group, summary_header=header,
+                      summary_columns=[group_labels.get(k, k) for k in cols])
         if len(groups) <= 12 and len(group["sum"]) <= 8:
             result["group_totals"] = {
                 label: {field: float(amount) for field, amount in amounts.items()}
