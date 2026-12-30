@@ -3230,6 +3230,17 @@ for (const layout of registry.layouts) {
     collectionControls += 1;
   }
 }
+const proofs = [{ label: "Renewal target", value: "80%" }, { label: "Budget", value: "Pending" }];
+const fromProofs = () => registry.createEditorProps("table-data-v1", {
+  layout_id: "statement-focus-v1", props: { proofs },
+});
+const pairs = fromProofs();
+require("node:assert/strict").deepEqual(pairs.rows, [["Renewal target", "80%"], ["Budget", "Pending"]]);
+if (pairs.columns.length !== 2) throw new Error("Duplicated proof column");
+proofs[0].detail = "Based on last quarter";
+const details = fromProofs();
+if (details.columns.length !== 3 || details.rows[0][2] !== proofs[0].detail)
+  throw new Error("Lost a distinct explanation during table migration");
 let migrations = 0;
 for (const source of slides) {
   for (const target of slides) {

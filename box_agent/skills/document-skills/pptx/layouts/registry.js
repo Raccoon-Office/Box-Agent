@@ -4777,6 +4777,12 @@ function createEditorProps(layoutId, sourceSlide = null) {
         fitText(firstText(unit.value, unit.title), 48, "—"),
         fitText(firstText(unit.body), 48, "—"),
       ]);
+      // contentUnit uses the label as a fallback body for simple proof pairs.
+      if (sourceSlide.layout_id === "statement-focus-v1" && mapped.length >= 2 &&
+          snapshot.units.every(unit => unit.label && unit.value && unit.body === unit.label)) {
+        props.columns.pop();
+        for (const row of mapped) row.pop();
+      }
       props.rows = fillFromDefaults(mapped, props.rows, 2);
     }
   } else if (layoutId === "timeline-horizontal-v1" && snapshot.units.length) {
