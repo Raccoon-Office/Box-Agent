@@ -1116,6 +1116,21 @@ def test_explanation_review_distinguishes_a_zero_target_and_a_negative_balance(r
     assert f"{target}=0" in review and "balance<0" in review and "required=-balance>0" in review
 
 
+def test_explanation_review_points_to_the_verified_formula_row_only():
+    from box_agent.tools.file.verify_excel_tool import _acceptance
+
+    cells = {"A3": "示例", "B3": "other_required = max(0, quota - balance)",
+             "A7": "差额不大于零", "B7": "required = MAX(0, quota - balance)。按期更新。"}
+    report = {"status": "valid", "business": {"rules": {"required": "max(0, quota-balance)"}},
+              "text_review": {"cells": cells}}
+    evidence = _acceptance(report, None, None, "")
+    review, = evidence["review"]
+    assert "B7" in review and "B3" not in review and "标题" in review
+    assert "required≥0" in review and "下限" in review and "failed" not in evidence
+    cells["B7"] = "required = max(0, quota-balance) * 2"
+    assert "B7" not in _acceptance(report, None, None, "")["review"][0]
+
+
 @pytest.mark.parametrize("rule", ["max(0, a - a)", "max(0, a - 1)", "max(1, a - b)", "max(0, a - b * 2)"])
 def test_explanation_review_does_not_assume_a_simple_difference(rule):
     from box_agent.tools.file.verify_excel_tool import _acceptance

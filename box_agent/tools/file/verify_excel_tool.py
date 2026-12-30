@@ -267,17 +267,26 @@ class WorkbookChecks:
         return incomplete or stale
 
 
-def _boundary_review(rules: dict[str, str]) -> str:
+def _boundary_review(rules: dict[str, str], cells: Mapping[str, object]) -> str:
     """Explain a checked rule without claiming that a hypothetical input occurred."""
     for name, rule in rules.items():
         # Only a difference of two distinct fields with a zero floor, in either order.
-        match = re.fullmatch(r"max\((0,)?(\w+)-(\w+)(,0)?\)", "".join(rule.split()))
+        expression = "".join(rule.split())
+        match = re.fullmatch(r"max\((0,)?(\w+)-(\w+)(,0)?\)", expression)
         if not match or not (match[1] or match[4]):
             continue
         left, right = match[2], match[3]
         if left != right and left.isidentifier() and right.isidentifier():
-            return (f"若 {left}=0 且 {right}<0，则 {name}=-{right}>0。"
-                    "请在说明里区分这一组合和单独的零值条件，勿把单行结果当作通则。")
+            boundary = f"若 {left}=0 且 {right}<0，则 {name}=-{right}>0。"
+            # Point to an explicit formula example without inferring a verdict from prose.
+            for ref, value in cells.items():
+                if not isinstance(value, str):
+                    continue
+                clause = re.split(r"[。；;]", value, maxsplit=1)[0]
+                if "".join(clause.split()).replace("MAX(", "max(") == f"{name}={expression}":
+                    return (f"请核对 {ref} 同一行的标题和正文。{name}≥0，0 是下限，不能写成上限。"
+                            f"{boundary}只改与规则矛盾的文字，保留已写明条件的正确说明。")
+            return boundary + "请在说明里区分这一组合和单独的零值条件，勿把单行结果当作通则。"
     return "留意多个边界条件同时成立时的结果。"
 
 
@@ -354,7 +363,8 @@ def _acceptance(report: dict, context: ToolInvocationContext | None, source: Pat
             review.append("未读到说明页的文字或常量。请核对要求的说明是否齐全。")
         else:
             rules = business.get("rules", {}) if "rules" in verified else {}
-            review.append("直接对照 text_review 的说明文字与规则。" + _boundary_review(rules)
+            guidance = _boundary_review(rules, report["text_review"]["cells"])
+            review.append("直接对照 text_review 的说明文字与规则。" + guidance
                           + ("按 text_key_facts 核对实际编号。" if facts else ""))
         if report["text_review"].get("truncated"):
             review.append("文字截断，只补读遗漏的说明。")
