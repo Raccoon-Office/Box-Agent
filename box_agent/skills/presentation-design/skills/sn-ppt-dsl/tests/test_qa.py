@@ -295,6 +295,29 @@ def test_post_preview_edit_is_registered_only_by_a_successful_build(tmp_path):
     assert ledger["issues"]["2"]["status"] == "closed"
 
 
+def test_build_report_cannot_overwrite_the_baseline_before_repair_detection(tmp_path):
+    deck = create_deck(tmp_path / "deck")
+    pptx = deck / "presentation.pptx"
+    build_report = deck / "qa/build.json"
+    run("build", deck, "--report", build_report)
+    run("preview", pptx)
+    manifest = json.loads((deck / "preview/manifest.json").read_text())
+    review_command(pptx, manifest, [2], "fix", "第二页标题需要调整")
+    page = deck / "slides/slide_02.xml"
+    page.write_text(page.read_text().replace("先检查结构，再交付真实成品", "先检查结构，再交付新版成品"))
+    rebuilt = run("build", deck, "--report", build_report)
+    issue = json.loads((deck / "qa/repair_ledger.json").read_text())["issues"]["2"]
+    assert issue["status"] == "awaiting_review" and len(issue["attempts"]) == 1
+    assert json.loads(build_report.read_text())["verification"]["sha256"] == file_hash(pptx)
+    assert Path(rebuilt["report"]) == deck / "qa/xml-lint.json"
+    preview = run("preview", pptx)
+    assert preview["visual_review"] == "partial" and "delivery_path" not in preview
+    directory = Path(preview["preview"]["directory"])
+    current = json.loads((directory / "manifest.json").read_text())
+    review_command(pptx, current, [2], "pass", "新标题清晰", directory)
+    assert unresolved_status(pptx) is None
+
+
 def test_review_requires_readable_page_evidence_and_observation(tmp_path):
     deck = create_deck(tmp_path / "deck")
     run("build", deck)

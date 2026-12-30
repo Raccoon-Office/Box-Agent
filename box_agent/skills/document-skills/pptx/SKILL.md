@@ -39,7 +39,10 @@ and the loader-expanded script path:
 ```
 
 Use the outline example for field names and fix any issues returned by prepare
-together. Pass its prepared task to the designer once validation succeeds. The
+together. If `number_review` flags a ratio, check its numerator and denominator
+against the source. Use the computed result consistently in the title, body and
+notes. A self-written expected value is not independent evidence. Re-run prepare
+after correcting the outline. Pass its prepared task to the designer once validation succeeds. The
 designer reads its role instructions then, and the main agent reads the media
 instructions when acquiring planned assets. For research-backed decks and
 outline-only requests, use the applicable content and review steps below.

@@ -540,6 +540,9 @@ def main() -> int:
             return 0
         base = source if source.is_dir() else source.parent
         report_path = (args.report or base / "qa" / "xml-lint.json").resolve()
+        # validate_build needs the last successful build until the new PPTX is verified.
+        if args.command == "build" and report_path == (base / "qa" / "build.json").resolve():
+            report_path = base / "qa" / "xml-lint.json"
         captured = {} if args.command == "build" and source.is_dir() else None
         payload, report = check_source(source, report_path, captured)
         if args.command == "check":
