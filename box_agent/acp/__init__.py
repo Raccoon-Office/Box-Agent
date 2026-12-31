@@ -6375,8 +6375,7 @@ class BoxACPAgent:
                 owner = state._prompt_control
                 async with state._inject_lock:
                     input_engine, preview = _preview_input_grants(state, host_meta)
-                    active = (state.turn_active and not state._summary_only_active and not state.cancelled
-                              and state._prompt_control is owner)
+                    active = state.turn_active and not state._summary_only_active and state._prompt_control is owner
                     prepared = None
                     if active and local_reply is None and any(b["type"] == "resource_link" for b in value.blocks):
                         previous = input_receipt(value, state.agent, state.inject_queue)
@@ -6392,7 +6391,7 @@ class BoxACPAgent:
                             )
                         finally:
                             state._reading_injection = None
-                        if (not state.turn_active or state.cancelled
+                        if (not state.turn_active or state._summary_only_active or state.cancelled
                                 or state._prompt_control is not owner or self._sessions.get(session_id) is not state):
                             raise ValueError("no_active_turn")
                         if prepared is None:
