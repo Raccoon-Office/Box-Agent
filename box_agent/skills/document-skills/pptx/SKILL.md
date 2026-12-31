@@ -65,6 +65,9 @@ use its current local definition, looking it up with `tool_search` and
 `{"tool_names":["sub_agent"]}` when needed. Use the exact local name `sub_agent`
 and follow the current discovery instructions with the complete role arguments.
 Never substitute a connector or run the same role through both routes.
+Pass the role task unchanged. Use only fields in the current tool schema.
+On older hosts with an optional delegation budget, use the host defaults
+within the parent limits.
 
 If the invocation route is unclear, before falling back run this read-only
 check from the presentation directory, using the expanded path:
