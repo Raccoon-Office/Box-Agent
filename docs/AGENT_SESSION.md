@@ -332,6 +332,13 @@ and deliver text and thinking updates through the live event stream. New runs
 omit `assistant/chunk` records. Existing version 1 records of this type remain
 readable as raw events and are skipped when reconstructing message history.
 
+An interrupted partial response can carry `data.responseIncomplete: true`
+on its `assistant/message` event. The original text, thinking and usage stay in
+the log. When only unfinished thinking remains, the next model request and
+its input estimate omit that fragment. Older logs can identify it through
+the adjacent runtime connection-recovery notice or a matching `interrupted`
+or `max_tokens` turn ending. Replay leaves the original records intact.
+
 Session logs are parsed one JSONL record at a time; damaged-log backups are
 copied in bounded blocks. Parsed events still remain in memory. ACP runs log
 opening, validation and interrupted-turn repair outside its event loop, and

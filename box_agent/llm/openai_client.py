@@ -1024,6 +1024,8 @@ class OpenAIClient(LLMClientBase):
         api_messages = []
 
         for msg in messages:
+            if msg.is_incomplete_thinking:
+                continue
             if msg.role == "system":
                 # OpenAI includes system message in messages array
                 api_messages.append({"role": "system", "content": msg.content})
@@ -1071,18 +1073,8 @@ class OpenAIClient(LLMClientBase):
 
                 # Fill only the request copy; preserve tool/reasoning-only turns
                 # and the original transcript, including historical empty replies.
-                if not msg.tool_calls and not (msg.thinking or "").strip():
-                    if isinstance(msg.content, str):
-                        is_empty_content = not msg.content.strip()
-                    else:
-                        is_empty_content = all(
-                            block.get("type") == "text"
-                            and isinstance(block.get("text"), str)
-                            and not block["text"].strip()
-                            for block in msg.content
-                        )
-                    if is_empty_content:
-                        assistant_msg["content"] = _EMPTY_ASSISTANT_CONTENT_PLACEHOLDER
+                if not msg.tool_calls and not (msg.thinking or "").strip() and msg.has_blank_content:
+                    assistant_msg["content"] = _EMPTY_ASSISTANT_CONTENT_PLACEHOLDER
 
                 api_messages.append(assistant_msg)
 

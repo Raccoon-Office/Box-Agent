@@ -344,6 +344,8 @@ class AnthropicClient(LLMClientBase):
         api_messages = []
 
         for msg in messages:
+            if msg.is_incomplete_thinking:
+                continue
             if msg.role == "system":
                 system_message = msg.content
                 continue
