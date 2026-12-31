@@ -1,7 +1,7 @@
 ---
 name: html-templates
 description: 设计、生成或美化 HTML 网页，包括活动邀请、菜单、产品页、文章和图文报告，处理响应式布局与视觉验收。也为海报和已确定制作模式的演示提供风格参考。HTML slide decks start with pptx.
-keywords: [html, website, landing page, template, visual, style, 网页, 网页设计, 网页美化, 落地页, 去 AI 味, 视觉风格, 模板]
+keywords: [html, website, landing page, template, visual, style, poster, posters, 网页, 网页设计, 网页美化, 落地页, 去 AI 味, 视觉风格, 模板]
 ---
 
 # HTML 网页设计与风格参考
@@ -32,7 +32,8 @@ repeating mode selection. Choose a visual profile without asking the user. This 
 
 ## 在已有预览中验收
 
-- 自包含网页优先运行 `"$BOX_AGENT_NODE" "<Skill Root Directory>/scripts/preview.cjs" <HTML文件>`，复用宿主浏览器，返回桌面和手机首屏截图路径、横向溢出和可疑侧边框（`sideAccents`）。已有项目预览时沿用现有流程。环境不可用时核查 CSS 并说明未实测项，不全盘搜索或安装浏览器。
+- 自包含网页优先运行 `"$BOX_AGENT_NODE" "<Skill Root Directory>/scripts/preview.cjs" <HTML文件>`。脚本复用宿主浏览器，分别预览桌面和手机页面，手机端模拟触屏。已有项目预览时沿用现有流程。环境不可用时核查 CSS 并说明未实测项，不全盘搜索或安装浏览器。
+- 脚本返回首屏截图路径、横向溢出（`overflow`）和可疑侧边框（`sideAccents`）。如果手机布局宽度（`layoutWidth`）大于屏幕宽度（`width`），即使没有溢出，也要检查 `<meta name="viewport">` 是否缺失或配置不当，导致整页缩小。
 - 查看截图和 `sideAccents` 对应元素，包括首屏以外的内容。删掉仅为强调而画的色条，保留用户指定的样式、交互状态和数据标记。核对主要操作、断行、对比度和裁切，只复查有问题的部分，避免反复换风格。
 
 ## Attribution

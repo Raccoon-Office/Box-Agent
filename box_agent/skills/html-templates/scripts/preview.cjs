@@ -23,8 +23,11 @@ function inspectLayout() {
       });
     }
   }
+  // On mobile, innerWidth can expand to include overflowing content.
+  const root = document.scrollingElement || document.documentElement;
   return {
-    overflow: document.documentElement.scrollWidth > innerWidth,
+    layoutWidth: root.clientWidth,
+    overflow: root.scrollWidth > root.clientWidth,
     sideAccents,
   };
 }
@@ -39,16 +42,24 @@ async function main() {
     executablePath: process.env.BOX_AGENT_PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH,
   });
   try {
-    const page = await browser.newPage({ offline: true });
-    page.on("pageerror", error => console.error(error.message));
-    for (const width of [1366, 390]) {
-      await page.setViewportSize({ width, height: 860 });
+    for (const { width, isMobile } of [
+      { width: 1366, isMobile: false },
+      { width: 390, isMobile: true },
+    ]) {
+      const page = await browser.newPage({
+        offline: true,
+        viewport: { width, height: 860 },
+        isMobile,
+        hasTouch: isMobile,
+      });
+      page.on("pageerror", error => console.error(error.message));
       await page.goto(url, { timeout: 15000 });
       await page.evaluate(() => document.fonts.ready.then(() => true));
       const screenshot = path.join(output, width + ".png");
       await page.screenshot({ path: screenshot, animations: "disabled", timeout: 10000 });
       const layout = await page.evaluate(inspectLayout);
       console.log(JSON.stringify({ width, screenshot, ...layout }));
+      await page.close();
     }
   } finally {
     await browser.close();

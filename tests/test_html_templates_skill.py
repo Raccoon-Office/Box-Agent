@@ -9,6 +9,8 @@ from pathlib import Path
 
 import pytest
 
+from box_agent.tools.skill_loader import SkillLoader, SkillSelector
+
 WEB = Path(__file__).resolve().parents[1] / "box_agent" / "skills" / "html-templates"
 
 
@@ -41,19 +43,21 @@ def test_web_styles_exclude_slide_layout_and_decoration(tmp_path: Path) -> None:
         assert "border-left" not in str(detail)
 
 
-def test_preview_reports_asymmetric_accents_without_changing_html(tmp_path: Path) -> None:
+@pytest.mark.parametrize("query", ["Design conference posters", "Create a concert poster", "做一张海报"])
+def test_poster_requests_recommend_html_templates_on_first_turn(tmp_path: Path, query: str) -> None:
+    loader = SkillLoader(WEB.parent, skill_settings_path=tmp_path / "settings.json")
+    loader.discover_skills()
+    selector = SkillSelector(loader)
+    selector.render_catalog(query)
+    assert "html-templates" in selector.matched_skill_names
+
+
+def _preview(tmp_path: Path, original: str) -> tuple[dict, dict]:
     node = os.getenv("BOX_AGENT_NODE") or shutil.which("node")
     if not node or not os.getenv("BOX_AGENT_PLAYWRIGHT_MODULE_PATH"):
         pytest.skip("Requires the desktop Playwright runtime")
 
     page = tmp_path / "本地 页面.html"
-    original = """<!doctype html><style>
-        p { padding: 1em }
-        .notice { border-left: 4px solid blue }
-        .box { border: 2px solid black }
-        .line { border-left: 1px solid gray }
-        @media(max-width: 500px) { .notice { border: 0 } }
-        </style><p class="notice">Notice</p><p class="box">Box</p><p class="line">Row</p>"""
     page.write_text(original, encoding="utf-8")
     output = subprocess.check_output(
         [node, WEB / "scripts/preview.cjs", page],
@@ -64,9 +68,43 @@ def test_preview_reports_asymmetric_accents_without_changing_html(tmp_path: Path
     )
     desktop, phone = [json.loads(line) for line in output.splitlines()]
     assert desktop["width"] == 1366 and phone["width"] == 390
-    assert [item["classes"] for item in desktop["sideAccents"]] == ["notice"]
-    assert not phone["sideAccents"]
     for item in (desktop, phone):
-        assert not item["overflow"]
         assert Path(item["screenshot"]).read_bytes().startswith(b"\x89PNG")
     assert page.read_text(encoding="utf-8") == original
+    return desktop, phone
+
+
+def test_preview_reports_asymmetric_accents_without_changing_html(tmp_path: Path) -> None:
+    desktop, phone = _preview(tmp_path, """<!doctype html>
+        <meta name="viewport" content="width=device-width, initial-scale=1">
+        <style>
+        p { padding: 1em }
+        .notice { border-left: 4px solid blue }
+        .box { border: 2px solid black }
+        .line { border-left: 1px solid gray }
+        @media(max-width: 500px) { .notice { border: 0 } }
+        </style><p class="notice">Notice</p><p class="box">Box</p><p class="line">Row</p>""")
+    assert [item["classes"] for item in desktop["sideAccents"]] == ["notice"]
+    assert not phone["sideAccents"]
+    assert not desktop["overflow"] and not phone["overflow"]
+
+
+def test_phone_preview_detects_touch_only_overflow(tmp_path: Path) -> None:
+    desktop, phone = _preview(tmp_path, """<!doctype html>
+        <meta name="viewport" content="width=device-width, initial-scale=1">
+        <style>@media (pointer: coarse) { nav { min-width: 500px; border-left: 4px solid red } }</style>
+        <nav>Menu</nav>""")
+    assert not desktop["overflow"] and not desktop["sideAccents"]
+    assert phone["overflow"]
+    assert [item["tag"] for item in phone["sideAccents"]] == ["nav"]
+    assert phone["layoutWidth"] == 390
+
+
+def test_phone_preview_exposes_default_layout_without_viewport_meta(tmp_path: Path) -> None:
+    desktop, phone = _preview(tmp_path, """<!doctype html>
+        <style>@media (min-width: 600px) { p { border-left: 4px solid blue } }</style>
+        <p>No viewport declaration</p>""")
+    assert [item["tag"] for item in phone["sideAccents"]] == ["p"]
+    assert desktop["layoutWidth"] == desktop["width"]
+    assert phone["layoutWidth"] > phone["width"]
+    assert not phone["overflow"]
