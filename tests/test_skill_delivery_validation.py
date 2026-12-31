@@ -58,6 +58,259 @@ def test_line_chart_review_reports_only_data_wholly_outside_an_explicit_axis(tmp
     reviews = {item["page"]: item["review"] for item in report["chart_verification"] if "review" in item}
     assert set(reviews) == {1, 2}
     assert all(text in reviews[1] for text in ("0.88", "0.96", "85", "100", "纵轴"))
+    data = report["chart_verification"][5]["data"]["series"]
+    assert data == [
+        {"name": "Rate", "labels": ["A", "B"], "values": ["0.4", "0.5"]},
+        {"name": "Other", "labels": ["A", "B"], "values": ["0.4", "0.5"]},
+    ]
+
+
+def test_target_comparison_uses_aligned_chart_values_in_both_readbacks(tmp_path):
+    from copy import deepcopy
+
+    from pptx.chart.data import CategoryChartData
+    from pptx.enum.chart import XL_CHART_TYPE
+
+    deck = Presentation()
+    deck.slide_width, deck.slide_height = 12191695, 6858000
+    slide = deck.slides.add_slide(deck.slide_layouts[6])
+    data = CategoryChartData()
+    data.categories = ["Q1", "Q2", "Q3", "Q4"]
+    data.add_series("目标｜时长（秒）", [4, 2, 3, 6])
+    data.add_series("实际｜时长（秒）", [5, 2, 1, 4])
+    slide.shapes.add_chart(XL_CHART_TYPE.LINE, 0, 0, Inches(6), Inches(3), data)
+    path = tmp_path / "duration.pptx"
+    deck.save(path)
+    design = json.loads(invoke(tmp_path, DSL / "dsl.py", "verify", path))["chart_verification"][0]["data"]
+    fast = json.loads(invoke(tmp_path, QUICK, path, "--readback").splitlines()[0])["pages"][0]["charts"][0]
+    comparison = design["target_comparison"]
+    assert comparison == fast["target_comparison"]
+    assert "Q1 5>4、Q2 2=2、Q3 1<3、Q4 4<6" in comparison
+    assert all(text in comparison for text in ("高于 1 项（Q1）", "等于 1 项（Q2）", "低于 2 项（Q3、Q4）"))
+    assert "达标" not in comparison  # Lower duration might be better.
+
+    readback = runpy.run_path(str(DSL / "chart_verification.py"))["chart_readback"]
+    chart = slide.shapes[0].chart._chartSpace
+    plot = chart.xpath(".//c:plotArea")[0]
+    plot.append(deepcopy(chart.xpath(".//c:valAx")[0]))
+    assert "target_comparison" not in readback(chart)
+    plot.remove(plot[-1])
+    fmt = chart.xpath(".//c:val//c:formatCode")[0]
+    before = fmt.text
+    fmt.text = "0.00%"
+    assert "target_comparison" not in readback(chart)
+    fmt.text = before
+    chart.xpath(".//c:val//c:pt")[0].set("idx", "3")
+    assert "target_comparison" not in readback(chart)
+
+
+def test_target_comparison_skips_partial_or_ambiguous_pairs():
+    compare = runpy.run_path(str(DSL / "chart_verification.py"))["_target_comparison"]
+    actual = {"name": "Actual | Power (kW)", "labels": ["Jan", "Feb"], "values": ["1", "3"]}
+    target = {"name": "Target | Power (kW)", "labels": ["Jan", "Feb"], "values": ["2", "3"]}
+    assert "低于 1 项（Jan）" in compare([actual, target])
+    for changes in ({"labels": ["Feb", "Jan"]}, {"values": ["2"]}, {"name": "Target audience"},
+                    {"values": ["NaN", "0"]}, {"values": ["", "0"]}):
+        assert compare([actual, {**target, **changes}]) is None
+    assert compare([actual, target, target]) is None
+    duplicates = [{**row, "labels": ["Jan", "Jan"]} for row in (actual, target)]
+    assert compare(duplicates) is None
+    assert compare([{**actual, "name": "实际营收"}, {**target, "name": "目标成本"}]) is None
+    assert compare([{**actual, "name": "实际与目标差距"}, {**target, "name": "目标线"}]) is None
+    for left, right in (("实际", "目标差距"), ("实际", "目标达成率"), ("实际", "目标"),
+                        ("实际值", "90% 目标线"), ("实际｜成本（元）", "目标｜成本（万元）"),
+                        ("实际｜成本（元）", "目标｜收入（元）"), ("实际｜流量", "目标｜流量")):
+        assert compare([{**actual, "name": left}, {**target, "name": right}]) is None
+
+
+@pytest.mark.parametrize("target", ["目标差距", "目标达成率", "目标｜电流（A）"])
+def test_ambiguous_pairs_keep_values_in_both_readbacks(tmp_path, target):
+    from pptx.chart.data import CategoryChartData
+    from pptx.enum.chart import XL_CHART_TYPE
+
+    deck = Presentation()
+    slide = deck.slides.add_slide(deck.slide_layouts[6])
+    data = CategoryChartData()
+    data.categories = ["A", "B"]
+    data.add_series("实际", [80, 75])
+    data.add_series(target, [20, 25])
+    slide.shapes.add_chart(XL_CHART_TYPE.LINE, 0, 0, Inches(6), Inches(3), data)
+    path = tmp_path / "data.pptx"
+    deck.save(path)
+    design = json.loads(invoke(tmp_path, DSL / "dsl.py", "verify", path))["chart_verification"][0]["data"]
+    fast = json.loads(invoke(tmp_path, QUICK, path, "--readback").splitlines()[0])["pages"][0]["charts"][0]
+    assert design == fast and "target_comparison" not in design
+    assert [row["values"] for row in design["series"]] == [["80", "75"], ["20", "25"]]
+
+
+def test_readback_checks_every_page_after_details_are_omitted(tmp_path):
+    from pptx.chart.data import CategoryChartData
+    from pptx.enum.chart import XL_CHART_TYPE
+
+    deck = Presentation()
+    for page in range(1, 25):
+        slide = deck.slides.add_slide(deck.slide_layouts[6])
+        slide.shapes.add_textbox(0, 0, Inches(4), Inches(2)).text = "A" * 950
+        if page == 22:
+            slide.shapes.add_textbox(0, 0, Inches(1), Inches(1)).text = "TODO"
+        if page in (2, 21, 24):
+            data = CategoryChartData()
+            data.categories = ["east", "west"]
+            data.add_series("Time", [2, 6])
+            frame = slide.shapes.add_chart(XL_CHART_TYPE.LINE, 0, 0, Inches(4), Inches(3), data)
+            chart = frame._element.xpath(".//c:chart")[0]
+            chart.getparent().remove(chart)
+    path = tmp_path / "briefing.pptx"
+    deck.save(path)
+    output = invoke(tmp_path, QUICK, path, "--readback", rc=1)
+    report = json.loads(output.splitlines()[0])
+    assert report["omitted_from_page"] < 21 and report["empty_chart_pages"] == [2, 21, 24]
+    assert report["placeholder_pages"] == [22]
+    assert report["slides"] == 24 and len(report["pages"]) == report["omitted_from_page"] - 1
+    assert output.index("empty_chart_pages") < output.index('"pages"') and "PASSED" not in output
+
+
+def test_fast_readback_uses_slide_order_and_distinguishes_label_overrides(tmp_path):
+    from pptx.chart.data import CategoryChartData
+    from pptx.enum.chart import XL_CHART_TYPE
+    from pptx.oxml import parse_xml
+    from pptx.oxml.ns import nsdecls
+
+    deck = Presentation()
+    deck.slide_width, deck.slide_height = 12191695, 6858000
+    slide = deck.slides.add_slide(deck.slide_layouts[6])
+    slide.shapes.add_textbox(0, 0, Inches(3), Inches(1)).text = "渠道比较"
+    data = CategoryChartData()
+    data.categories = ["网点", "合伙人"]
+    data.add_series("达成率", [0.725, 0.81])
+    chart = slide.shapes.add_chart(XL_CHART_TYPE.COLUMN_CLUSTERED, Inches(1), Inches(1),
+                                   Inches(6), Inches(3), data).chart
+    chart.plots[0].has_data_labels = True
+    chart.plots[0].data_labels.number_format = "0.00%"
+    chart.value_axis.tick_labels.number_format = "0%"
+    chart._chartSpace.xpath(".//c:dLbls")[0].append(parse_xml(
+        f'<c:dLbl {nsdecls("c", "a")}><c:idx val="1"/><c:tx><c:rich>'
+        '<a:p><a:r><a:t>计划 97%</a:t></a:r></a:p></c:rich></c:tx></c:dLbl>'))
+    other = deck.slides.add_slide(deck.slide_layouts[6])
+    other.shapes.add_table(1, 1, 0, 0, Inches(3), Inches(1)).table.cell(0, 0).text = "年度目标 TODO"
+    order = deck.slides._sldIdLst
+    order.insert(0, order[-1])
+    path = tmp_path / "readback.pptx"
+    deck.save(path)
+    output = invoke(tmp_path, QUICK, path, "--readback")
+    result = json.loads(output.splitlines()[0])
+    assert result["slides"] == 2 and result["aspect_ratio"] == pytest.approx(16 / 9, rel=1e-4)
+    first, second = result["pages"]
+    assert first["tables"] == 1 and first["text"] == ["年度目标 TODO"] and first["placeholder_candidates"] == ["TODO"]
+    assert second["text_shapes"] == 1 and second["text"] == ["渠道比较"]
+    saved = second["charts"][0]
+    assert saved["series"] == [{"name": "达成率", "labels": ["网点", "合伙人"], "values": ["0.725", "0.81"]}]
+    assert saved["label_formats"] == ["0.00%"] and saved["axis_formats"] == ["0%"]
+    assert "计划 97%" in str(saved["custom_labels"]) and "review" in saved
+    assert "PASSED" in output
+    assert invoke(tmp_path, QUICK, path).strip() == "PASSED"
+
+
+def test_fast_readback_preserves_adjacent_counts_and_rates_as_separate_cells(tmp_path):
+    deck = Presentation()
+    slide = deck.slides.add_slide(deck.slide_layouts[6])
+    table = slide.shapes.add_table(1, 3, 0, 0, Inches(5), Inches(1)).table
+    values = ["160", "124", "77.50%"]
+    for cell, text in zip(table.rows[0].cells, values):
+        cell.text = text
+    path = tmp_path / "table.pptx"
+    deck.save(path)
+    output = invoke(tmp_path, QUICK, path, "--readback")
+    assert json.loads(output.splitlines()[0])["pages"][0]["text"] == values
+    assert "相邻单元格" in output and "缺失" in output
+    assert invoke(tmp_path, QUICK, path).strip() == "PASSED"
+
+
+@pytest.mark.parametrize("value,fmt,expected", [
+    (75, "0.00%", "7500.00%"), (0.75, "0.00%", None),
+    (75, '0"%"', None), (75, r"0\%", None), (75, "General", None),
+])
+def test_chart_readback_shows_percentage_scaling_without_rewriting_units(tmp_path, value, fmt, expected):
+    from pptx.chart.data import CategoryChartData
+    from pptx.enum.chart import XL_CHART_TYPE
+
+    deck = Presentation()
+    slide = deck.slides.add_slide(deck.slide_layouts[6])
+    data = CategoryChartData()
+    data.categories = ["项目"]
+    data.add_series("进度", [value])
+    chart = slide.shapes.add_chart(XL_CHART_TYPE.BAR_CLUSTERED, 0, 0, Inches(6), Inches(3), data).chart
+    chart.plots[0].has_data_labels = True
+    chart.plots[0].data_labels.number_format = fmt
+    path = tmp_path / "units.pptx"
+    deck.save(path)
+    before = path.read_bytes()
+    report = json.loads(invoke(tmp_path, QUICK, path, "--readback").splitlines()[0])
+    info = report["pages"][0]["charts"][0]
+    assert info["series"][0]["values"] == [str(value)] and path.read_bytes() == before
+    if expected:
+        assert expected in info["percent_review"]
+    else:
+        assert "percent_review" not in info
+
+
+def test_readback_reports_an_empty_chart_frame_alongside_a_valid_chart(tmp_path):
+    from pptx.chart.data import CategoryChartData
+    from pptx.enum.chart import XL_CHART_TYPE
+
+    deck = Presentation()
+    slide = deck.slides.add_slide(deck.slide_layouts[6])
+    data = CategoryChartData()
+    data.categories = ["A", "B"]
+    data.add_series("Sales", (12, 16))
+    for x in (0, 4):
+        frame = slide.shapes.add_chart(XL_CHART_TYPE.LINE, Inches(x), 0, Inches(4), Inches(3), data)
+    # Consolidating charts by hand can remove the reference but leave the second frame.
+    chart = frame._element.xpath(".//c:chart")[0]
+    chart.getparent().remove(chart)
+    path = tmp_path / "consolidated.pptx"
+    deck.save(path)
+
+    output = invoke(tmp_path, QUICK, path, "--readback", rc=1)
+    result = json.loads(output.splitlines()[0])
+    assert "empty chart frame" in result["unverified"] and "1" in result["unverified"]
+    assert result["pages"][0]["charts"][0]["series"][0]["values"] == ["12", "16"]
+    assert "PASSED" not in output
+
+
+def test_large_chart_readback_signals_incomplete_evidence(tmp_path):
+    from pptx.chart.data import CategoryChartData
+    from pptx.enum.chart import XL_CHART_TYPE
+
+    deck = Presentation()
+    slide = deck.slides.add_slide(deck.slide_layouts[6])
+    data = CategoryChartData()
+    data.categories = ["Category " + str(i) for i in range(90)]
+    data.add_series("Calls", list(range(90)))
+    slide.shapes.add_chart(XL_CHART_TYPE.LINE, 0, 0, Inches(6), Inches(3), data)
+    path = tmp_path / "large.pptx"
+    deck.save(path)
+    record = json.loads(invoke(tmp_path, QUICK, path, "--readback").splitlines()[0])
+    chart = record["pages"][0]["charts"][0]
+    assert chart["truncated"] and len(chart["series"][0]["values"]) < 90
+
+
+def test_fast_readback_does_not_move_a_later_value_into_a_blank_point(tmp_path):
+    from pptx.chart.data import CategoryChartData
+    from pptx.enum.chart import XL_CHART_TYPE
+
+    deck = Presentation()
+    slide = deck.slides.add_slide(deck.slide_layouts[6])
+    data = CategoryChartData()
+    data.categories = ["A", "B", "C"]
+    data.add_series("Count", [1, None, 3])
+    slide.shapes.add_chart(XL_CHART_TYPE.LINE, 0, 0, Inches(6), Inches(3), data)
+    path = tmp_path / "gap.pptx"
+    deck.save(path)
+    record = json.loads(invoke(tmp_path, QUICK, path, "--readback").splitlines()[0])
+    saved = record["pages"][0]["charts"][0]
+    assert saved["truncated"] and "values" not in saved["series"][0]
+    assert "unverified" in saved["series"][0]
 
 
 def test_exported_rate_is_checked_against_the_adjacent_explicit_division(tmp_path):
