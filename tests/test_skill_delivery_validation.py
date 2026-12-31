@@ -421,3 +421,65 @@ def test_window_receipt_distinguishes_inclusion_from_last_observation_without_a_
     assert missing["last_eligible_group"] == {"group": "2026-02-02", "count": 1}
     empty = audit(source, [], zone="Europe/Berlin", cutoff="2026-02-01T00:00:00Z", hours=24)
     assert empty["ok"] and empty["last_eligible_group"] is None
+
+
+def test_design_receipt_leads_with_pending_work_and_saved_slide_properties(tmp_path):
+    from pptx.dml.color import RGBColor
+
+    deck = Presentation()
+    slide = deck.slides.add_slide(deck.slide_layouts[6])
+    slide.background.fill.solid()
+    slide.background.fill.fore_color.rgb = RGBColor.from_string("ECEFF1")
+    slide.shapes.add_textbox(0, 0, Inches(6), Inches(1)).text = "财务复盘"
+    deck.slides.add_slide(deck.slide_layouts[6])
+    path = tmp_path / "brief.pptx"
+    deck.save(path)
+    raw = invoke(tmp_path, DSL / "dsl.py", "verify", path)
+    result = json.loads(raw)
+    assert raw.index('"next_action"') < raw.index('"pages"')
+    assert result["next_action"] == "preview" and result["pending_pages"] == [1, 2]
+    assert result["aspect_ratio"] == pytest.approx(deck.slide_width / deck.slide_height, rel=1e-5)
+    assert result["pages"][0]["background_rgb"] == "ECEFF1"
+    assert result["pages"][0]["text_shapes"] == 1
+    assert "background_rgb" not in result["pages"][1] and "delivery_path" not in result
+
+
+def test_next_inspection_uses_full_risk_images_and_never_reopens_reviewed_pages(monkeypatch):
+    monkeypatch.syspath_prepend(str(DSL))
+    select = runpy.run_path(str(DSL / "verify.py"))["next_inspection"]
+    pages = [{"page": i, "inspect": f"/deck/{i}.jpg", "risks": ["chart_rendering"] if i in (3, 6) else []}
+             for i in range(1, 7)]
+    batches = [{"pages": [1, 2, 3], "inspect": "/deck/group1.jpg"},
+               {"pages": [4, 5, 6], "inspect": "/deck/group2.jpg"}]
+    remaining = [p for p in pages if p["page"] != 2]
+    first = select(remaining, batches)
+    assert first == {"pages": [1, 3, 4, 5], "image_paths": ["/deck/1.jpg", "/deck/3.jpg", "/deck/4.jpg", "/deck/5.jpg"]}
+    assert select(remaining[4:], batches) == {"pages": [6], "image_paths": ["/deck/6.jpg"]}
+    pages[2]["risks"] = []
+    assert select(pages, batches) == {"pages": [1, 2, 3], "image_paths": ["/deck/group1.jpg"]}
+    assert select(pages[1:], batches)["image_paths"][0] == "/deck/2.jpg"
+
+
+def test_review_reopens_only_the_page_with_changed_speaker_notes(tmp_path):
+    deck = Presentation()
+    for title in ["Results", "Next steps"]:
+        slide = deck.slides.add_slide(deck.slide_layouts[6])
+        slide.shapes.add_textbox(Inches(1), Inches(1), Inches(6), Inches(1)).text = title
+        slide.notes_slide.notes_text_frame.text = "First draft"
+    path = tmp_path / "presentation.pptx"
+    deck.save(path)
+
+    def run(*args):
+        return json.loads(invoke(tmp_path, DSL / "dsl.py", args[0], path, *args[1:]))
+
+    first = run("preview")
+    images = first["next_inspection"]["image_paths"]
+    approved = run("review", "--pages", "1", "2", "--status", "pass", "--finding", "Both headings are legible.",
+                   *(arg for image in images for arg in ("--evidence-image", image)))
+    assert approved["visual_review"] == "passed"
+    deck.slides[1].notes_slide.notes_text_frame.text = "Revised recommendation"
+    deck.save(path)
+    current = run("preview")
+    assert current["reviewed_final_pages"] == [1]
+    assert current["pending_pages"] == current["next_inspection"]["pages"] == [2]
+    assert "delivery_path" not in current

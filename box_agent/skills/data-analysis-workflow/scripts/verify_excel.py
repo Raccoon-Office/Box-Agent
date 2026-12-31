@@ -127,7 +127,8 @@ def _chart_lengths(charts):
                        "actual": {**item, x + "_count": nx, y + "_count": ny}}
 
 
-def _chart_problem(charts, sheet, columns, rows, by, value):
+def _compare_chart(charts, sheet, columns, rows, by, value):
+    """Return the matching native series or a diagnosis from the closest single series."""
     start, end = min(rows.values()), max(rows.values())
     expected = {"count": len(rows)}
     if end - start + 1 == len(rows):
@@ -151,12 +152,12 @@ def _chart_problem(charts, sheet, columns, rows, by, value):
             continue
         score = matches(item, "cat") + matches(item, "val")
         if score == 2:
-            return None
+            return item, None
         if score > best:
             best = score
             actual = {**item, "cat_count": _point_count(item.get("cat")), "val_count": _point_count(item.get("val"))}
-    return {"code": "chart_mismatch", "sheet": sheet, "by": by, "field": value,
-            "expected": expected, "actual": actual}
+    return None, {"code": "chart_mismatch", "sheet": sheet, "by": by, "field": value,
+                  "expected": expected, "actual": actual}
 
 
 def _text_keys(review, rows):
@@ -387,11 +388,12 @@ def _check_rows(book, calculated, options, charts, issues, review):
                 for label, amounts in groups.items() if len(label) <= 80
             }
         if value := group.get("chart"):
-            problem = _chart_problem(charts, sheet.title, cols, ids, by, value)
+            series, problem = _compare_chart(charts, sheet.title, cols, ids, by, value)
             if problem:
                 issues.append(problem)
             else:
                 result["chart"] = value
+                result["chart_series"] = series
     return result
 
 
