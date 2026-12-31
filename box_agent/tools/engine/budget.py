@@ -188,6 +188,7 @@ class ToolBudgetState:
                 self._script_document_seen = True
                 self.pending_deliverable_guidance.append(
                     "脚本已写出文件。对最终版本，复用已有证据，优先用专用工具集中核验尚未覆盖的要求。"
+                    "直接核对交付文件，额外的校验文件放在会话临时目录，不为收尾删除文件。"
                     "自写检查时让报错指出首个差异。若只是检查方法有误且已有充分证据，就舍弃这项检查。"
                     "保留必要的全量校验和独立审计，要求已满足就交付，不另写脚本重复核验。"
                 )

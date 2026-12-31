@@ -642,7 +642,11 @@ def _assert_schema_contract(tools, profile):
         if tool.name == "write_file":
             entry["schema"]["input_schema"]["properties"]["temporary"] = {
                 "type": "boolean", "default": False,
-                "description": "On the final chunk, explicitly mark a new disposable file for later approval-free exact rm. Does not grant cleanup rights over existing files or published deliverables.",
+                "description": (
+                    "For disposable scripts and checks, use a resolved absolute path under BOX_AGENT_SCRATCH_DIR "
+                    "and mark the new file as intermediate on the final chunk. "
+                    "This does not schedule deletion or grant cleanup rights over existing files or published deliverables."
+                ),
             }
             entry["schema"]["input_schema"]["properties"]["cancel"] = {
                 "type": "boolean", "default": False,
