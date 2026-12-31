@@ -22,6 +22,59 @@ def _tool(root):
 
 
 @pytest.fixture
+def frozen_python(monkeypatch):
+    from box_agent.resource_paths import bundled_resource_dir
+
+    skills = bundled_resource_dir("skills")
+    monkeypatch.setattr("box_agent.tools.file.verify_excel_tool.bundled_resource_dir", lambda name: skills)
+    monkeypatch.setattr(sys, "frozen", True, raising=False)
+    for key in ("BOX_AGENT_SANDBOX_PYTHON", "BOX_AGENT_BUNDLED_PYTHON", "BOX_AGENT_PYTHON"):
+        monkeypatch.delenv(key, raising=False)
+    return monkeypatch
+
+
+@pytest.mark.asyncio
+async def test_frozen_verifier_runs_with_process_sandbox_python(tmp_path, frozen_python):
+    frozen_python.setenv("BOX_AGENT_SANDBOX_PYTHON", sys.executable)
+    tool = VerifyExcelTool(str(tmp_path), allow_full_access=False, runtime_env={})
+    assert tool.python == sys.executable
+    book = Workbook()
+    book.active.append(["id", "value"])
+    book.active.append([1, 42])
+    book.save(tmp_path / "sample.xlsx")
+    result = await tool.execute(path="sample.xlsx")
+    assert result.success, result.error
+    assert result.raw_output["status"] == "valid"
+
+
+@pytest.mark.parametrize("key", ["BOX_AGENT_BUNDLED_PYTHON", "BOX_AGENT_PYTHON"])
+def test_frozen_verifier_skips_missing_process_python(tmp_path, frozen_python, key):
+    frozen_python.setenv("BOX_AGENT_SANDBOX_PYTHON", str(tmp_path / "missing"))
+    frozen_python.setenv(key, sys.executable)
+    assert VerifyExcelTool(str(tmp_path)).python == sys.executable
+
+
+def test_frozen_verifier_prefers_session_and_explicit_python(tmp_path, frozen_python):
+    frozen_python.setenv("BOX_AGENT_SANDBOX_PYTHON", sys.executable)
+    assert VerifyExcelTool(str(tmp_path), python="explicit").python == "explicit"
+    tool = VerifyExcelTool(str(tmp_path), runtime_env={"BOX_AGENT_PYTHON": "session"})
+    assert tool.python == "session"
+    tool.update_runtime_env({"BOX_AGENT_SANDBOX_PYTHON": "updated"})
+    assert tool.python == "updated"
+
+
+@pytest.mark.asyncio
+async def test_frozen_verifier_without_managed_python_reports_unavailable(tmp_path, frozen_python):
+    frozen_python.chdir(tmp_path)
+    Path("python-local").touch(mode=0o755)
+    frozen_python.setenv("BOX_AGENT_PYTHON", "python-local")
+    Workbook().save("sample.xlsx")
+    result = await VerifyExcelTool(str(tmp_path)).execute(path="sample.xlsx")
+    assert not result.success
+    assert "needs the managed Python runtime" in result.error
+
+
+@pytest.fixture
 def example(tmp_path):
     path = tmp_path / "sales.xlsx"
     (tmp_path / "input.csv").write_text(

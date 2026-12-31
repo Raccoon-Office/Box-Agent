@@ -8,6 +8,7 @@ from copy import deepcopy
 from dataclasses import dataclass
 from hashlib import sha256
 import json
+import os
 from pathlib import Path
 import shutil
 import sys
@@ -17,6 +18,7 @@ from ...resource_paths import bundled_resource_dir
 from ..base import ToolInvocationContext, ToolResult
 from ..completion_checks import CompletionContext, CompletionIssue
 from ..jupyter_tool import _communicate_sandbox_process, _create_sandbox_process
+from ..runtime import _safe_host_executable_path
 from .read_tool import ReadTool
 from .table_validation import _open_regular, fingerprint
 from .validate_table_tool import TableCompletionGate
@@ -336,6 +338,9 @@ def _acceptance(report: dict, context: ToolInvocationContext | None, source: Pat
     return result
 
 
+_PYTHON_KEYS = ("BOX_AGENT_SANDBOX_PYTHON", "BOX_AGENT_BUNDLED_PYTHON", "BOX_AGENT_PYTHON")
+
+
 class VerifyExcelTool(ReadTool):
     aliases = ()
     uses_invocation_context = True
@@ -351,10 +356,15 @@ class VerifyExcelTool(ReadTool):
         self._last: _Evidence | None = None
         self._skill_resource = skill_resource
         self.update_runtime_env(runtime_env or {})
+        # Frozen ACP hosts may supply Python only through the process environment.
+        if not self.python:
+            for key in _PYTHON_KEYS:
+                self.python = _safe_host_executable_path(os.environ.get(key))
+                if self.python:
+                    break
 
     def update_runtime_env(self, values: Mapping[str, str]) -> None:
-        python = (values.get("BOX_AGENT_SANDBOX_PYTHON") or values.get("BOX_AGENT_BUNDLED_PYTHON")
-                  or values.get("BOX_AGENT_PYTHON"))
+        python = next((values[key] for key in _PYTHON_KEYS if values.get(key)), None)
         if python and python != self.python:
             self.python = python
             self._last = None
