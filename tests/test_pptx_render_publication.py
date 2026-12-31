@@ -135,3 +135,38 @@ def test_conversion_is_isolated_bounded_and_rejects_stale_pdf(tmp_path, monkeypa
         assert pdf.read_bytes() == b"stale"
     if mode == "timeout":
         assert "timed out" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("rendered", [[1], [1, 3], [1, 2]])
+def test_overview_uses_only_current_complete_pptx_pages(tmp_path, monkeypatch, rendered):
+    from pptx import Presentation
+
+    monkeypatch.syspath_prepend(str(SCRIPTS))
+    main = runpy.run_path(str(SCRIPTS / "render_pptx.py"))["main"]
+    source = tmp_path / "input.pptx"
+    deck = Presentation()
+    for _ in range(2):
+        deck.slides.add_slide(deck.slide_layouts[6])
+    deck.save(source)
+    before = source.read_bytes()
+    output = tmp_path / "overview.png"
+    (tmp_path / "slide-02.png").write_bytes(b"stale")
+
+    def render(args):
+        for page in rendered:
+            (args.out / f"slide-{page:02}.png").write_bytes(b"current")
+        return 0
+
+    def sheet(cmd, **kwargs):
+        assert "--publish-artifact" in cmd
+        assert all(path.read_bytes() == b"current" for path in Path(cmd[2]).glob("*.png"))
+        Path(cmd[cmd.index("--out") + 1]).write_bytes(b"overview")
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+
+    monkeypatch.setitem(main.__globals__, "render", render)
+    monkeypatch.setitem(main.__globals__, "node_command", lambda: "node")
+    monkeypatch.setitem(main.__globals__, "run", sheet)
+    monkeypatch.setattr(sys, "argv", ["render_pptx.py", str(source), "--overview", str(output)])
+    assert main() == (0 if rendered == [1, 2] else 1)
+    assert output.exists() == (rendered == [1, 2])
+    assert source.read_bytes() == before

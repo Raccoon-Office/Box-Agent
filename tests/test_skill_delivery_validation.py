@@ -154,15 +154,53 @@ def test_quick_review_reads_native_chart_points_without_assuming_business_roles(
     data = CategoryChartData()
     data.categories = ["North", "West", "East"]
     data.add_series("Change", [-3, None, 4])
-    slide.shapes.add_chart(XL_CHART_TYPE.COLUMN_CLUSTERED, 0, 0, Inches(5), Inches(4), data)
+    chart = slide.shapes.add_chart(XL_CHART_TYPE.COLUMN_CLUSTERED, 0, 0, Inches(5), Inches(4), data).chart
+    chart.chart_title.text_frame.text = "Departure"
+    chart.value_axis.axis_title.text_frame.text = "Minutes"
     path = tmp_path / "chart.pptx"
     deck.save(path)
     report = json.loads(invoke(tmp_path, QUICK, path, "--json"))
     series = report["pages"][0]["charts"][0][0]
     assert series["cat"]["2"] == "East"
     assert series["val"] == {"0": "-3", "2": "4"}
+    assert report["pages"][0]["chart_titles"] == ["Departure", "Minutes"]
     assert report["pages"][0]["text_shapes"] == 0
     assert not report["findings"]
+
+
+def test_quick_review_compares_each_artifact_to_the_original_plan(tmp_path):
+    deck = Presentation()
+    for text, notes in [("Return 13.13 kg", "Original note"), ("\u200bTotal 3.13 kg", "Wrong note")]:
+        slide = deck.slides.add_slide(deck.slide_layouts[6])
+        slide.shapes.add_textbox(0, 0, Inches(5), Inches(1)).text = text
+        slide.notes_slide.notes_text_frame.text = notes
+    path = tmp_path / "weights.pptx"
+    deck.save(path)
+    source = tmp_path / "source.md"
+    source.write_text("Original note\nKeep upright\nDo not shake. Store flat.", encoding="utf-8")
+    calc = {"label": "Return", "expression": "(7.5 + 5) / 4", "unit": "kg", "places": 2}
+    review_input = {
+        "html": [{"text": "Return 3.13 kg\nKeep upright", "notes": "Original note"},
+                 {"text": "Total 3.13 kg", "notes": "Wrong note"}],
+        "outline": [{"bullets": ["Keep upright", "Do not shake"], "notes": "Original note",
+                     "calculations": [calc, {**calc, "expression": "1 / 0"}, {**calc, "expression": "abs(-2)"}]},
+                    {"notes": "Other note", "calculations": [{**calc, "label": "Total"}]}],
+    }
+    result = subprocess.run([sys.executable, QUICK, path, "--json", "--source", source, "--review-input"],
+                            input=json.dumps(review_input), text=True, capture_output=True, timeout=20)
+    assert result.returncode == 0, result.stdout + result.stderr
+    review = json.loads(result.stdout)["content_review"]
+    assert review["status"] == "review"
+    assert review["calculations"][0]["expected"] == "3.13 kg"
+    assert review["calculations"][0]["missing_from"] == ["pptx"]
+    assert review["calculations"][0]["observed"] == {"pptx": ["13.13 kg"]}
+    assert [item["status"] for item in review["calculations"]] == ["review", "unverified", "unverified", "located"]
+    assert [(gap["page"], gap["field"], gap["missing_from"]) for gap in review["gaps"]] == [
+        (1, "bullet", ["pptx"]), (1, "bullet", ["html", "pptx"]), (2, "notes", ["html", "pptx"]),
+    ]
+    assert {item["page"] for item in review["differences"]} == {1}
+    assert review["sources"][0]["unmatched"] == ["Do not shake.", "Store flat."]
+    assert review["sources"][0]["pptx_only_missing"] == ["Keep upright"]
 
 
 def test_story_and_saved_deck_pair_dated_claims_with_sources_without_certifying_them(tmp_path):

@@ -120,7 +120,7 @@ def chart_series(chart: ET.Element) -> list[dict]:
 
 def read_pages(path: str) -> dict:
     """Read every slide in presentation order, including grouped text and table cells."""
-    from extract_text import NS, extract_slide_text, paragraphs_in, relationships, slide_order
+    from extract_text import NS, paragraphs_in, relationships, slide_order
 
     pages = []
     findings = []
@@ -128,9 +128,13 @@ def read_pages(path: str) -> dict:
         for page, part in enumerate(slide_order(zf), 1):
             slide = ET.fromstring(zf.read(part))
             text = paragraphs_in(slide)
-            notes = [line for target in relationships(zf, part, "notesSlide").values()
-                     for line in extract_slide_text(zf, target)]
+            notes = []
+            for target in relationships(zf, part, "notesSlide").values():
+                for shape in ET.fromstring(zf.read(target)).findall(".//p:sp", NS):
+                    if shape.find(".//p:ph[@type='sldNum']", NS) is None:
+                        notes.extend(paragraphs_in(shape))
             charts = []
+            titles = []
             targets = relationships(zf, part, "chart")
             for frame in slide.findall(".//a:graphicData[@uri='" + NS["c"] + "']", NS):
                 ref = frame.find("c:chart", NS)
@@ -139,6 +143,8 @@ def read_pages(path: str) -> dict:
                     findings.append({"page": page, "issue": "missing chart reference"})
                     continue
                 chart = ET.fromstring(zf.read(target))
+                for title in chart.findall(".//c:title", NS):
+                    titles.extend(paragraphs_in(title) or [v.text for v in title.findall(".//c:v", NS) if v.text])
                 series = chart_series(chart)
                 if not series or any(not (s.get("val") or s.get("yVal")) for s in series):
                     findings.append({"page": page, "issue": "chart data not verified"})
@@ -148,7 +154,7 @@ def read_pages(path: str) -> dict:
             if any(re.search(r"\b(?:lorem|ipsum|todo|placeholder|x{4,})\b", line, re.I) for line in text):
                 findings.append({"page": page, "issue": "possible placeholder"})
             pages.append({
-                "page": page, "text": text, "notes": notes, "charts": charts,
+                "page": page, "text": text, "notes": notes, "charts": charts, "chart_titles": titles,
                 "text_shapes": sum(bool(paragraphs_in(shape)) for shape in slide.findall(".//p:sp", NS)),
                 "tables": len(slide.findall(".//a:tbl", NS)), "pictures": len(slide.findall(".//p:pic", NS)),
             })
@@ -160,6 +166,7 @@ def main() -> int:
     parser.add_argument("pptx")
     parser.add_argument("--source", type=Path, action="append", default=[], help="Original text or Markdown")
     parser.add_argument("--numeric-dates", action="store_true")
+    parser.add_argument("--review-input", action="store_true", help="Compare HTML and outline JSON from stdin")
     parser.add_argument("--json", action="store_true", help="Return package, page and numeric evidence as one JSON object")
     args = parser.parse_args()
 
@@ -187,6 +194,13 @@ def main() -> int:
     except OSError as exc:
         report = {"status": "unverified", "reason": str(exc)}
     if args.json:
+        if args.review_input:
+            from delivery_review import compare_delivery
+
+            try:
+                pages["content_review"] = compare_delivery(pages["pages"], json.load(sys.stdin), args.source)
+            except (ValueError, TypeError, AttributeError, KeyError) as exc:
+                pages["content_review"] = {"status": "unverified", "reason": str(exc)}
         print(json.dumps({"package": "valid", **pages, "number_review": report}))
         return 0 if report["status"] == "no_conflicts" else 1
     if report.get("fact_review"):

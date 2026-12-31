@@ -94,6 +94,8 @@ def test_invalid_fact_additions_leave_deck_unchanged(tmp_path, text, field, fact
     patch.write_text(json.dumps({'truth_contract': {field: [fact]}}))
     result = _run('apply_deck_patch.js', str(deck_path), str(patch), env=source_env(text))
     assert result.returncode == 1
+    if field == 'add_source_facts':
+        assert '--source PATH' in result.stderr
     assert deck_path.read_bytes() == before
 
 

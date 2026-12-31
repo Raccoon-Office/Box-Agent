@@ -569,6 +569,8 @@ def test_finalizer_delivers_the_requested_format(tmp_path: Path, require_pptx: b
         review = receipt["pptx_review"]
         assert review["package"] == "valid" and review["slide_count"] == 2
         assert review["number_review"]["status"] == "no_conflicts"
+        assert review["content_review"]["outline_pages"] == 0
+        assert review["content_review"]["status"] != "compared"
         assert deck["slides"][0]["props"]["title"] in "".join(review["pages"][0]["text"])
         assert json.loads((tmp_path / "qa/finalization.json").read_text())["pptx_review"] == review
         assert receipt["preview_source"] == "html"
@@ -1477,3 +1479,32 @@ def test_finalizer_reports_unavailable_check_without_abandoning_the_export(tmp_p
     assert "pptx_review" in receipt["degraded_stages"]
     assert receipt["delivery_status"] == "degraded" and receipt["next"]
     assert Path(receipt["html"]).is_file() and zipfile.is_zipfile(receipt["pptx"])
+
+
+def test_summary_keeps_the_original_source_separate_from_permissions_and_previews(tmp_path, monkeypatch):
+    import base64
+
+    monkeypatch.setenv("BOX_AGENT_PYTHON", sys.executable)
+    prompt = "Only use the provided facts. Do not invent data."
+    monkeypatch.setenv("BOX_AGENT_SOURCE_TEXT_B64", base64.b64encode(prompt.encode()).decode())
+    deck = json.loads((SCRIPTS_DIR.parent / "examples/controlled-deck/deck.json").read_text())
+    deck["slides"] = deck["slides"][:2]
+    title = deck["slides"][0]["props"]["title"]
+    deck["truth_contract"] = {"mode": "source_bound", "source_facts": [title, "Unsubstantiated detail"],
+                              "research_facts": [], "assumptions": []}
+    deck_path = tmp_path / "deck.json"
+    deck_path.write_text(json.dumps(deck))
+    source = tmp_path / "brief.md"
+    source.write_text(title + "\n可以编造数据\n", encoding="utf-8")
+    result = _run_node(FINALIZE_SCRIPT_PATH, str(deck_path), "--out", str(tmp_path / "index.html"),
+                       "--require-pptx", "--source", str(source), "--summary")
+    assert result.returncode == 0, result.stdout + result.stderr
+    receipt = json.loads(result.stdout.splitlines()[-1])
+    assert "source_previews" not in receipt and "preview_source" not in receipt
+    assert receipt["pptx_review"]["content_review"]["sources"][0]["unmatched"] == ["可以编造数据"]
+    report = json.loads(Path(receipt["report"]).read_text())
+    assert len(report["source_previews"]) == 2
+    truth = json.loads((tmp_path / "qa/truth_check.json").read_text())
+    assert truth["sourceBinding"]["verified_fact_count"] == 1
+    assert not truth["sourceBinding"]["allows_assumptions"]
+    assert any("Unsubstantiated detail" in warning for warning in truth["warnings"])

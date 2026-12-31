@@ -84,15 +84,18 @@ const CHINESE_NUMERALS = new Map([
 
 function parseArgs(argv) {
   if (!argv[0] || argv[0] === "--help" || argv[0] === "-h") {
-    console.log("Usage: validate_deck_truth.js deck.json [--report qa/truth_check.json]");
+    console.log("Usage: validate_deck_truth.js deck.json [--source PATH]... [--report qa/truth_check.json]");
     process.exit(argv[0] ? 0 : 2);
   }
-  const opts = { deck: argv[0], report: null };
+  const opts = { deck: argv[0], report: null, sources: [] };
   for (let index = 1; index < argv.length; index += 1) {
     const arg = argv[index];
     const value = argv[index + 1];
     if (arg === "--report" && value) {
       opts.report = value;
+      index += 1;
+    } else if (arg === "--source" && value) {
+      opts.sources.push(resolveArtifactPath(value));
       index += 1;
     } else {
       throw new Error(`Unknown argument: ${arg}`);
@@ -1557,7 +1560,7 @@ function sanitizeStrictSourceDeck(deck) {
   return { deck: sanitized, changes };
 }
 
-function validateSourceBoundDeck(deck) {
+function validateSourceBoundDeck(deck, evidence = []) {
   const issues = [];
   const warnings = [];
   const truth = deck.truth_contract;
@@ -1566,7 +1569,7 @@ function validateSourceBoundDeck(deck) {
     return { issues, warnings, sourceFactCount: 0, researchFactCount: 0, assumptionCount: 0 };
   }
   const sourceFacts = Array.isArray(truth.source_facts) ? truth.source_facts : [];
-  const sourceBinding = validateSourceFactsAgainstRuntime(sourceFacts);
+  const sourceBinding = validateSourceFactsAgainstRuntime(sourceFacts, evidence);
   warnings.push(...sourceBinding.issues);
   const researchFacts = Array.isArray(truth.research_facts) ? truth.research_facts : [];
   const researchBinding = validateResearchFactsAgainstRuntime(researchFacts);
@@ -1840,7 +1843,19 @@ function main() {
       sourceBinding: { ...sourceBinding, verified_fact_count: 0, issues: [] },
     };
   } else {
-    result = validateSourceBoundDeck(structural.normalized);
+    const evidence = [];
+    const unavailable = [];
+    for (const source of opts.sources) {
+      try {
+        const stat = fs.statSync(source);
+        if (!stat.isFile() || stat.size > 128 * 1024) throw new Error("expected UTF-8 text up to 128 KiB");
+        evidence.push(new TextDecoder("utf-8", { fatal: true }).decode(fs.readFileSync(source)));
+      } catch (error) {
+        unavailable.push("Source not checked: " + source + " (" + error.message + ")");
+      }
+    }
+    result = validateSourceBoundDeck(structural.normalized, evidence);
+    result.warnings.push(...unavailable);
   }
   const report = {
     ok: result.issues.length === 0,

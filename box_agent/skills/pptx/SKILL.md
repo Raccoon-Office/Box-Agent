@@ -105,7 +105,9 @@ metadata:
 
 用户选设计模式且需要新建 PowerPoint 文件时，默认采用 `choices.output="xml_pptx"`、`ppt_mode="dsl"`。最终交付同一任务目录中的 `.pptx`，按 DSL 的预览和看图流程完成验收。把素材和原题一并交给设计入口。Standard / Deep 完成大纲后沿用客户端大纲确认卡，收到批准后开始写页；用户已明确要求跳过大纲确认时直接继续。最终回复提供经过看图检查的 PPTX 的可点击文件链接。
 
-用户明确要求 HTML 文件（包括同时需要 HTML 和 PPTX）时，交给原网页入口。静态网页用 `static_html` / `standard`，交付审阅通过的整册 `present.html`，同时要求 PPTX 时运行对应导出。静态网页沿用 Standard 的 `deck.py review-prep`，检查最终全册像素；已有相同版本验收时不重复准备，并给出真实 HTML 链接。可播放的动态网页用 `dynamic_html` / `dazzle`，交付 `deck.html`。要求在 PowerPoint 内播放原生动画时，先澄清可接受的播放格式。
+快速模式同时交付 HTML 和 PPTX 时沿用 `ppt-fast`，由同一份稿件导出并核对两份文件。仅在用户要求看图或有具体显示疑点时检查相应页面。
+
+在设计模式下，用户明确要求 HTML 文件（包括同时需要 HTML 和 PPTX）时，交给原网页入口。静态网页用 `static_html` / `standard`，交付审阅通过的整册 `present.html`，同时要求 PPTX 时运行对应导出。静态网页沿用 Standard 的 `deck.py review-prep`，检查最终全册像素；已有相同版本验收时不重复准备，并给出真实 HTML 链接。可播放的动态网页用 `dynamic_html` / `dazzle`，交付 `deck.html`。要求在 PowerPoint 内播放原生动画时，先澄清可接受的播放格式。
 
 继续已确认的设计任务时，复用 `task_pack.json` 的绝对 `deck_dir` 和已有输出。`xml_pptx` 继续 DSL 流程，`static_html` / `dynamic_html` 继续原网页流程。已有大纲、附件和用户确认随原任务传递。`sn-deep-research` 是可选外部 Skill，先确认可用再使用。
 

@@ -348,7 +348,7 @@ function normalizeArrayItem(layoutId, fieldName, item, changes, fieldPath) {
   return normalized;
 }
 
-function normalizeValueToContract(value, contract, layoutId, fieldName, changes, fieldPath) {
+function normalizeValueToContract(value, contract, layoutId, fieldName, changes, fieldPath, omitted) {
   if (
     contract.type === "text"
     && fieldName === "source"
@@ -400,7 +400,7 @@ function normalizeValueToContract(value, contract, layoutId, fieldName, changes,
           layoutId,
           key,
           changes,
-          `${itemPath}.${key}`
+          `${itemPath}.${key}`, omitted
         );
         if (normalizedNested !== undefined) filtered[key] = normalizedNested;
       });
@@ -418,6 +418,8 @@ function normalizeValueToContract(value, contract, layoutId, fieldName, changes,
     });
     const bounded = normalizedItems.slice(0, contract.maxItems);
     if (bounded.length !== normalizedItems.length) {
+      omitted.push({ field: fieldPath, first_index: bounded.length, count: value.length - bounded.length,
+        excerpt: JSON.stringify(value.slice(bounded.length)).slice(0, 400) });
       recordChange(changes, `${fieldPath}: truncated to ${contract.maxItems} items`);
     }
     return bounded;
@@ -425,7 +427,7 @@ function normalizeValueToContract(value, contract, layoutId, fieldName, changes,
   return clone(value);
 }
 
-function normalizePatchProps(slide, supplied, changes) {
+function normalizePatchProps(slide, supplied, changes, omitted) {
   const layout = getLayout(slide.layout_id);
   if (!layout) return supplied;
   const normalized = clone(supplied);
@@ -511,14 +513,11 @@ function normalizePatchProps(slide, supplied, changes) {
       slide.layout_id,
       key,
       changes,
-      `${basePath}.${key}`
+      `${basePath}.${key}`, omitted
     );
     if (normalizedValue === undefined) return;
     if (contract.type === "array" && Array.isArray(normalizedValue)) {
-      const bounded = normalizedValue.slice(0, contract.maxItems);
-      if (bounded.length !== normalizedValue.length) {
-        recordChange(changes, `${basePath}.${key}: truncated to ${contract.maxItems} items`);
-      }
+      const bounded = normalizedValue.slice();
       const fallbacks = Array.isArray(slide.props[key]) ? slide.props[key] : [];
       let fallbackIndex = 0;
       while (bounded.length < contract.minItems && fallbackIndex < fallbacks.length) {
@@ -630,6 +629,7 @@ function main() {
   const deckPath = resolveArtifactPath(argv[0]);
   const patchPath = resolveArtifactPath(argv[1]);
   const normalizationChanges = [];
+  const omitted = [];
   const deck = readJson(deckPath);
   let patch = readPatchJson(patchPath, normalizationChanges);
   if (!isPlainObject(patch)) throw new Error("Deck patch must be an object");
@@ -721,7 +721,13 @@ function main() {
         throw new Error("truth_contract.add_source_facts: runtime source is required to verify verbatim additions");
       }
       const binding = validate(additions);
-      if (binding.issues.length) throw new Error(binding.issues.join("\n"));
+      if (binding.issues.length) {
+        const hint = field === "source_facts"
+          ? "add_source_facts checks the original message. For a supplied document, omit its quotes from " +
+            "add_source_facts, keep the slide edits and pass --source PATH at finalization. Do not override the runtime source.\n"
+          : "";
+        throw new Error(hint + binding.issues.join("\n"));
+      }
       deck.truth_contract[field] = [...new Set([
         ...(deck.truth_contract[field] || []), ...additions.map(fact => fact.trim()),
       ])];
@@ -766,7 +772,7 @@ function main() {
       const normalizedPatch = normalizePatchProps(
         slide,
         slidePatch.props,
-        normalizationChanges
+        normalizationChanges, omitted
       );
       require("./design_plan_core.js").assertContentPatch(deck, slide, normalizedPatch);
       slide.props = mergeDefaults(slide.props, normalizedPatch);
@@ -845,12 +851,15 @@ function main() {
     deck: deckPath,
     patch: patchPath,
     patched_slides: patchedSlides,
+    omitted_items: omitted,
     normalization_changes: normalizationChanges,
     truth_guard_changes: truthGuard.changes,
     truth_guard_warnings: truthGuard.warnings,
     truth_warning_count: truthGuard.warnings.length,
     blocking: false,
-    next: "Continue rendering/finalization. Review source advisories once; do not reset the deck or retry only to clear warnings.",
+    next: omitted.length
+      ? "Review omitted_items in the original patch. Combine related points or adjust the layout to retain required details."
+      : "Continue rendering/finalization. Review source advisories once; do not reset the deck or retry only to clear warnings.",
     truth_mode: validation.normalized.truth_contract
       ? validation.normalized.truth_contract.mode
       : null,

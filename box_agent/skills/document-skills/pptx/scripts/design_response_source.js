@@ -42,7 +42,18 @@ function readResponse(file, input, root, strict = true) {
   const records = lines.slice(1).map(line => JSON.parse(line));
   const task = records.find(record => record.type === "user/message")?.data?.content;
   const correctionFile = path.join(path.dirname(requestFile), "correction.json");
-  if (typeof task !== "string" || (!task.includes(requestFile) && !task.includes(correctionFile))) return null;
+  if (typeof task !== "string") return null;
+  const viaInput = !task.includes(requestFile) && !task.includes(correctionFile);
+  if (viaInput) {
+    // A copied brief path can be truncated. Only accept the prepare command's
+    // alternate reference after a complete, version-matched read below.
+    const inputFile = path.join(root, "design_input.json");
+    if (!task.includes(path.resolve(__dirname, "../references/design-role.md"))
+      || !task.split(/\r?\n/).includes("If the brief path is unavailable, read request_file from " + inputFile)
+      || task.includes("correction.json") || header.createdAt < input.request_created_at) return null;
+    const current = JSON.parse(fs.readFileSync(inputFile, "utf8"));
+    if (current.request_file !== requestFile || current.input_hash !== input.input_hash) return null;
+  }
   let correction = null;
   if (task.includes(correctionFile) && fs.existsSync(correctionFile)) {
     const candidate = JSON.parse(fs.readFileSync(correctionFile,"utf8"));
@@ -81,7 +92,7 @@ function readResponse(file, input, root, strict = true) {
     : criticalMissing.length ? `designer did not read required packets: ${criticalMissing.map(item=>path.basename(item.path)).join(", ")}`
     : done.data?.reason?.kind !== "completed" ? "designer did not complete"
       : !message || typeof message.content !== "string" ? "designer produced no final text" : null;
-  if (error && strict) return null;
+  if (error && (strict || viaInput)) return null;
   const text = message?.content || "";
   return { session_id: header.id, created_at: header.createdAt, text, response_hash: sha(text), error,
     ...(advisoryMissing.length ? { warnings: [`designer did not read advisory packets: ${advisoryMissing.map(item=>path.basename(item.path)).join(", ")}`] } : {}),

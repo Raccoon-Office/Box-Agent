@@ -9259,6 +9259,11 @@ def test_batch_patch_normalizes_nested_architecture_module_capacity(
         "slides.slide-01.props.layers.1.modules: truncated to 5 items"
         in payload["normalization_changes"]
     )
+    omitted, = payload["omitted_items"]
+    assert omitted["field"] == "slides.slide-01.props.layers.1.modules"
+    assert omitted["first_index"] == 5 and omitted["count"] == 1
+    assert "额外模块" in omitted["excerpt"]
+    assert "omitted_items" in payload["next"]
 
 
 def test_batch_patch_moves_need_solution_value_source_to_table_insight(

@@ -13,6 +13,15 @@ function write(file, value) {
   fs.mkdirSync(path.dirname(file), { recursive: true });
   fs.writeFileSync(file, `${JSON.stringify(value, null, 2)}\n`);
 }
+function outlineCalculations(slides) {
+  if (!slides.some(slide => slide.calculations?.length)) return undefined;
+  if (process.env.BOX_AGENT_PYTHON) {
+    const result = spawnSync(process.env.BOX_AGENT_PYTHON, [path.join(__dirname, "delivery_review.py")],
+      { input: JSON.stringify(slides), encoding: "utf8", timeout: 10000 });
+    if (result.status === 0) return JSON.parse(result.stdout);
+  }
+  return [{ status: "unverified", reason: "Could not compute outline expressions. Check source operands." }];
+}
 function writeCorrection(file, value) {
   fs.mkdirSync(path.dirname(file), { recursive: true });
   // Keep complete correction decisions within the default read_file page.
@@ -454,11 +463,13 @@ function main() {
       task: [
         `Read the designer role instructions: ${path.resolve(__dirname, "../references/design-role.md")}`,
         `Read the designer brief: ${input.request_file}`,
+        `If the brief path is unavailable, read request_file from ${out}`,
         "Follow the brief's reading policy and required packets. Return only the design decision JSON defined in the role instructions.",
         "Use a compatible layout with a media slot where the brief calls for an image. Do not return image_plan, acquire_via, image prompts, or file paths. The main workflow owns image acquisition.",
       ].join("\n"),
     };
     console.log(JSON.stringify({ ok: true, input: out, designer_brief: input.request_file,
+      calculations: outlineCalculations(finalOutline.slides),
       ...(!reusable ? { designer_task: designerTask } : {}),
       plan: planFile, reusable, research_status: researchStatus,
       ...(checked.auto_degraded ? { auto_degraded: true, degraded: checked.degraded, unverified_claims: checked.unverified_claims,

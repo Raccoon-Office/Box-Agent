@@ -11,13 +11,16 @@ renderer is available, Quick Look can produce a lightweight preview thumbnail.
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import platform
 import shutil
 import subprocess
 import sys
 import tempfile
+import zipfile
 from pathlib import Path
+from xml.etree import ElementTree as ET
 
 NODE_RENDER_PACKAGES = ["pdfjs-dist", "@napi-rs/canvas"]
 LIBREOFFICE_DOWNLOAD_URL = "https://www.libreoffice.org/download/download-libreoffice/"
@@ -171,7 +174,7 @@ def ensure_node_render_packages(prefix: Path) -> bool:
     return all(node_package_available(package, prefix) for package in NODE_RENDER_PACKAGES)
 
 
-def render_pdf_with_node(pdf_path: Path, out_dir: Path, image_format: str, dpi: int) -> bool:
+def render_pdf_with_node(pdf_path: Path, out_dir: Path, image_format: str, dpi: int, install=True) -> bool:
     if image_format != "png":
         print("Node pdf.js fallback only supports PNG output.", file=sys.stderr)
         return False
@@ -181,7 +184,9 @@ def render_pdf_with_node(pdf_path: Path, out_dir: Path, image_format: str, dpi: 
         return False
 
     prefix = office_raccoon_prefix()
-    if not ensure_node_render_packages(prefix):
+    if not install and not all(node_package_available(pkg, prefix) for pkg in NODE_RENDER_PACKAGES):
+        return False
+    if install and not ensure_node_render_packages(prefix):
         return False
 
     script = Path(__file__).with_name("pdfjs_render.js")
@@ -208,11 +213,44 @@ def render_pdf_with_node(pdf_path: Path, out_dir: Path, image_format: str, dpi: 
     return True
 
 
+def overview(args) -> int:
+    from extract_text import slide_order
+
+    output = args.overview
+    if output.suffix.lower() != ".png" or output.is_symlink() or (output.exists() and output.samefile(args.pptx)):
+        print("Choose a separate PNG file for the overview.", file=sys.stderr)
+        return 2
+    node = node_command()
+    if not node:
+        print("Overview unavailable: Node is missing.", file=sys.stderr)
+        return 1
+    with zipfile.ZipFile(args.pptx) as archive:
+        count = len(slide_order(archive))
+    output.parent.mkdir(parents=True, exist_ok=True)
+    # Only use this conversion's pages. A single Quick Look thumbnail is not a deck.
+    with tempfile.TemporaryDirectory(dir=output.parent) as scratch:
+        args.out, args.format = Path(scratch), "png"
+        if render(args):
+            return 1
+        numbers = sorted(int(image.stem[6:]) for image in args.out.glob("slide-*.png") if image.stat().st_size)
+        if not count or numbers != list(range(1, count + 1)):
+            print("Incomplete PPTX page renders. No overview created.", file=sys.stderr)
+            return 1
+        sheet = run([node, str(Path(__file__).with_name("make_contact_sheet.js")), scratch,
+                     "--out", str(output), "--publish-artifact"])
+        if sheet.returncode:
+            print(sheet.stderr, file=sys.stderr)
+            return 1
+        print(json.dumps({"source": "pptx", "pages": count, "overview": str(output)}))
+        return 0
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Render PPTX slides for visual QA.")
     parser.add_argument("pptx", type=Path)
     parser.add_argument("--out", type=Path, default=Path("rendered"))
     parser.add_argument("--out_dir", dest="out", type=Path)
+    parser.add_argument("--overview", type=Path, help="Publish a PNG contact sheet of the actual PPTX pages")
     parser.add_argument("--format", choices=["png", "jpeg"], default="png")
     parser.add_argument("--dpi", type=int, default=160)
     args = parser.parse_args()
@@ -221,12 +259,22 @@ def main() -> int:
         print(f"Error: not a .pptx file: {args.pptx}", file=sys.stderr)
         return 2
 
+    if args.overview:
+        try:
+            return overview(args)
+        except (OSError, zipfile.BadZipFile, KeyError, ET.ParseError, ValueError) as exc:
+            print(f"Overview unavailable: {exc}", file=sys.stderr)
+            return 1
+    return render(args)
+
+
+def render(args) -> int:
     soffice = find_binary(soffice_candidates())
     pdftoppm = find_binary(pdftoppm_candidates())
     args.out.mkdir(parents=True, exist_ok=True)
 
     if not soffice:
-        qlmanage = shutil.which("qlmanage") if platform.system() == "Darwin" else None
+        qlmanage = shutil.which("qlmanage") if platform.system() == "Darwin" and not args.overview else None
         if qlmanage:
             result = run_image_renderer(
                 [
@@ -307,18 +355,20 @@ def main() -> int:
             print(image.stdout, end="")
             print(image.stderr, end="", file=sys.stderr)
             print("Warning: Poppler PDF to image conversion failed; trying Node pdf.js fallback.", file=sys.stderr)
-            if not render_pdf_with_node(pdf_path, args.out, args.format, args.dpi):
+            if not render_pdf_with_node(pdf_path, args.out, args.format, args.dpi, not args.overview):
                 print("Error: PDF to image conversion failed.", file=sys.stderr)
                 return 1
     else:
         print("Poppler 'pdftoppm' not found; trying Node pdf.js fallback.")
-        if not render_pdf_with_node(pdf_path, args.out, args.format, args.dpi):
+        if not render_pdf_with_node(pdf_path, args.out, args.format, args.dpi, not args.overview):
             print(
                 "Error: PDF to image conversion failed. Install Poppler or ensure Node/npm can install pdfjs-dist and @napi-rs/canvas into the Office Raccoon runtime.",
                 file=sys.stderr,
             )
             return 1
 
+    if args.overview:
+        return 0
     images = sorted(args.out.glob(f"slide-*.{args.format if args.format == 'png' else 'jpg'}"))
     print(f"PDF: {pdf_path}")
     print(f"Rendered slides: {len(images)}")

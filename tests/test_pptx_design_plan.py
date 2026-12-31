@@ -8,6 +8,7 @@ import uuid
 import os
 import shutil
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -121,6 +122,32 @@ def design_case(tmp_path, monkeypatch):
 
 def scaffold(root):
     return run("inspect_deck_contract.js", "--design-plan", "design_plan.json", "--out", "deck.json", cwd=root)
+
+
+def test_designer_can_follow_the_input_reference_only_after_reading_the_current_brief(design_case, monkeypatch):
+    root, outline, _, _ = design_case
+    monkeypatch.setenv("BOX_AGENT_PYTHON", sys.executable)
+    outline["slides"][0]["calculations"] = [{"label": "Length", "expression": "4.2 * 3", "places": 1, "unit": "m"}]
+    write(root / "outline.json", outline)
+    prepared = run("design_plan.js", "prepare", "outline.json", cwd=root)
+    handoff = json.loads(prepared.stdout)
+    assert handoff["calculations"][0]["expected"] == "12.6 m"
+    task = handoff["designer_task"]["task"].replace(handoff["designer_brief"], "truncated/brief.json")
+    assert handoff["input"] in task
+    script = SKILL / "scripts/design_response_source.js"
+    for read, message, expected in [(True, task, True), (False, task, False),
+                                    (True, task.replace(handoff["input"], "elsewhere"), False),
+                                    (True, task + "\nRead correction.json", False)]:
+        sid = record_response(root, {}, read_brief=read)
+        session = Path(os.environ["BOX_AGENT_HOME"]) / "sessions" / hashlib.sha256(sid.encode()).hexdigest() / "session.jsonl"
+        rows = [json.loads(line) for line in session.read_text().splitlines()]
+        rows[1]["data"]["content"] = message
+        session.write_text("\n".join(json.dumps(row) for row in rows))
+        probe = "const r=require(process.argv[1]); console.log(Boolean(r.readResponse(process.argv[2], " \
+                "require(process.argv[3]),process.cwd(),false)))"
+        result = subprocess.run([NODE, "-e", probe, script, session, handoff["input"]], cwd=root,
+                                check=True, text=True, capture_output=True)
+        assert json.loads(result.stdout) is expected
 
 
 def test_first_outline_check_reports_every_unquoted_page_requirement(design_case, monkeypatch):

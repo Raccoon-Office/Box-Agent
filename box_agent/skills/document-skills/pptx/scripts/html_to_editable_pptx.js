@@ -200,6 +200,8 @@ function parseArgs(argv) {
       if (value !== "always" && value !== "never") failUsage();
       opts.bgCapture = value;
       i += 1;
+    } else if (arg === "--readback") {
+      opts.readback = true;
     } else if (arg === "--allow-self-check-issues") {
       // Backward-compatible no-op: editable export no longer runs HTML self-check.
     } else {
@@ -363,7 +365,7 @@ async function main() {
   const nativeChartSelector = controlledSlideCount
     ? '#deck-root > .slide [data-pptx-chart][data-native-chart="true"]'
     : '[data-pptx-chart][data-native-chart="true"]';
-  const diagnostics = await page.evaluate(({ slideSelector, width, height }) => {
+  const diagnostics = await page.evaluate(({ slideSelector, width, height, readback }) => {
     const warnings = [];
     let researchNotes = "";
     let embeddedDeck = null;
@@ -423,8 +425,11 @@ async function main() {
         }
       });
     });
-    return { warnings, incompleteDiagramCount, researchNotes, slideNotes };
-  }, { slideSelector, width: expectedWidth, height: expectedHeight });
+    const htmlPages = readback ? Array.from(document.querySelectorAll(slideSelector), (slide, index) => ({
+      text: slide.innerText, notes: slideNotes[index],
+    })) : undefined;
+    return { warnings, incompleteDiagramCount, researchNotes, slideNotes, htmlPages };
+  }, { slideSelector, width: expectedWidth, height: expectedHeight, readback: opts.readback });
   diagnostics.warnings.forEach(warning => console.warn(warning));
   const diagramCount = await page.locator(diagramSelector).count();
   const effectiveSvgVector = opts.svgVector || diagramCount > 0;
@@ -675,6 +680,7 @@ async function main() {
         diagramCount: exportResult.diagramCount,
         diagramVectorExport: exportResult.diagramVectorExport && diagnostics.incompleteDiagramCount === 0,
         nativeChartCount: exportResult.nativeChartCount,
+        html_pages: diagnostics.htmlPages,
         previews,
         fontResolution,
         warnings: diagnostics.warnings,

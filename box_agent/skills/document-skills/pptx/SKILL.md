@@ -19,12 +19,21 @@ Explicit HTML-only or outline-only requests need no PPTX. A request for a finish
 pages, not just an outline, unless it says “只要大纲/内容方案” or “不要生成页面”. Existing PPTX/template edits
 preserve the original file structure; `python-pptx` must not create a new deck.
 
+For an overview of an **existing PPTX**, run the built-in renderer directly.
+It creates one PNG from all actual pages. Use the reported result or disclose
+the missing preview. Never redraw slides as a substitute for a render.
+
+```bash
+"$BOX_AGENT_PYTHON" scripts/render_pptx.py input.pptx --overview output/preview.png
+```
+
 ## Default path for a new presentation
 
-Start with the outline, prepare the design, accept and fill the resulting deck.
-Use the controlled finalizer once for the requested formats. This applies also
-when the user wants the HTML source alongside the PPTX. Do not start a custom
-HTML implementation or read alternate export guides for a normal new deck.
+Start with `outline.json` and run `design_plan.js prepare`. The designer selects
+theme and layouts. Accept that decision and fill the deck. Use the controlled
+finalizer with `--summary` once for the requested formats. It already produces
+editable HTML together with PPTX. Alternate authoring guides apply only when
+the user has chosen an alternative route.
 
 A request to check the exported file means verifying the actual file and its
 content against the source. Use the finalizer's `pptx_review` for this. Skip
@@ -37,7 +46,15 @@ output. Recheck changed or affected pages only.
 For a new deck with an ordered page list and enough supplied material to start
 writing, use the direct-writing example in `references/outline.md`. Keep the
 page order and explicit constraints, with placeholders for required missing
-private facts. Write `outline.json` in one `write_file` call if it fits.
+private facts. Preserve the supplied page boundaries and conditions in the
+visible copy. Put verbatim speaker notes in the assigned `slides[].notes` fields. Write `outline.json`
+in one `write_file` call if it fits.
+
+For derived figures, put `calculations` on the corresponding outline slide.
+Each item has a `label`, an arithmetic `expression` using the original operands
+(decimal literals, parentheses and + - * /), `places` for display precision and
+a `unit` suffix. Express percentages in displayed units. Use the results returned
+by prepare when filling the layout. Verify the chosen operands against the source.
 
 For a finished deck that can proceed directly to design, run the combined
 outline check and design preparation next. Use the presentation directory prefix
@@ -494,13 +511,15 @@ Use `--fact` for verbatim user facts, `--research-fact` only after research, and
 `--assumption` only for explicitly authorized assumptions. Use `--require-field`
 only for user-required semantic data fields, never decoration.
 
-After scaffolding, append missing evidence with `apply_deck_patch.js`, for example
+For attachments, use the original files with `--source PATH` at finalization.
+Keep their content on the slides. Do not register document passages as message
+quotes or override the runtime source. For missing message or research evidence use `apply_deck_patch.js`, for example
 `{"truth_contract":{"add_source_facts":["verbatim supplied text"],"add_research_facts":["verified document fact with its table/page reference"]}}`.
 Write that JSON to a patch file and pass its path as the second argument, as in
 `apply_deck_patch.js deck.json deck.patch.json`; do not pass inline JSON as a path.
 Fictional examples authored for the presentation are not user source facts or
 research facts. Label them as examples and do not register them as evidence.
-Source additions must match the runtime user source; document/research additions
+Source additions must match the user message. Research additions
 retain the existing strict-source restrictions. This validates provenance rules,
 not the truth of a statement: read the source before registering it. Additions are
 deduplicated and preserve existing evidence, content and design. Never move patches
@@ -677,7 +696,7 @@ the page title/message/bullets as well; speaker notes do not replace it.
 For PPTX and its editable HTML source, run the single finalizer directly.
 
 ```bash
-"$BOX_AGENT_NODE" scripts/finalize_controlled_deck.js deck.json --out index.html --require-pptx --pptx output.pptx
+"$BOX_AGENT_NODE" scripts/finalize_controlled_deck.js deck.json --out index.html --require-pptx --pptx output.pptx --summary
 ```
 
 Use the requested filenames. For HTML only, omit both PPTX flags. For PPTX,
@@ -688,6 +707,11 @@ Use the last JSON result or `qa/finalization.json`. Progress lines are not JSON.
 Do not pipe or mask the exit status. A nonzero result identifies the failed
 stage and the next action. The program checks the entire deck on each export.
 
+- `delivery_status` describes files. Use `pptx_review.content_review` for content.
+  Review gaps against the original page list and notes. Differences compare HTML
+  with PPTX. Unmatched source passages can be valid paraphrases or unused context.
+  A located result still needs the correct label, operands, units and rounding.
+  Check these against the original, including in the reply. State any uncertainty.
 - Compare the actual `pptx_review.pages` in order with the brief and original
   evidence. Check titles, editable text (including tables), requested figures,
   chart labels and cached values, picture counts and linked notes. The chart
@@ -701,8 +725,9 @@ stage and the next action. The program checks the entire deck on each export.
   establish factual correctness. State any unresolved or unverified requirement.
 - Use these results directly. Do not repeat package checks, text extraction,
   reviewer delegation or exports to reconfirm unchanged evidence. If needed,
-  correct the source, finalize once for that change, then check the affected
-  pages and any dependent claims. Preserve unaffected content.
+  correct the shared deck, re-export both files and check the affected pages.
+  Changing either delivered file invalidates its earlier checks. If space is
+  tight, combine related points without losing conditions, or adjust layout.
 - For confirmed overflow, truncation or unreadable text, use `render_quality`,
   `repair_progress` and `next`. Read **Repairing confirmed defects** in
   `references/qa.md` only for that branch. Minor spacing or text-slack warnings
@@ -857,8 +882,7 @@ that point too. Do not cycle through capture methods or export a PPTX merely to
 obtain pictures for checking an HTML-only delivery.
 
 **Default behavior:** skip rendered visual inspection. The controlled HTML QA
-reports above are sufficient for an HTML-only delivery; PPTX structural QA is
-sufficient for an exported `.pptx`. Do not call `render_pptx.py` for visual
+reports above are sufficient for an HTML-only delivery; use the file and source checks above for an exported `.pptx`. Do not call `render_pptx.py` for visual
 judgment on every deck.
 
 New HTML authored outside the controlled renderer uses the same project fonts.
@@ -870,7 +894,7 @@ into portable HTML and editable PPTX exports.
 
 A request for a preview, thumbnail, contact sheet or rendered file is an
 output request, not by itself a request for visual quality judgment. Reuse the
-finalizer's `source_previews` (labeled `preview_source: "html"`) for the optional
+`qa/finalization.json` field `source_previews` (labeled `preview_source: "html"`) for the optional
 overview; they are the current HTML source captures, not rendered PPTX evidence.
 Do not start font investigations, repeated crops or a browser/server just to
 provide this preview. After the required content/format checks pass, deliver the

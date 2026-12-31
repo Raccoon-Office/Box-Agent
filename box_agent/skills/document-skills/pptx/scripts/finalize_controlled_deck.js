@@ -15,7 +15,7 @@ let failureContext = null;
 function usage() {
   console.error(
     "Usage: finalize_controlled_deck.js deck.json --out index.html " +
-    "[--manifest assets/generated/manifest.json] [--require-pptx [--pptx output.pptx] [--source PATH]... [--numeric-dates]]"
+    "[--manifest assets/generated/manifest.json] [--summary] [--require-pptx [--pptx output.pptx] [--source PATH]... [--numeric-dates]]"
   );
   process.exit(2);
 }
@@ -42,6 +42,8 @@ function parseArgs(argv) {
       index += 1;
     } else if (arg === "--numeric-dates") {
       opts.numericDates = true;
+    } else if (arg === "--summary") {
+      opts.summary = true;
     } else {
       usage();
     }
@@ -131,7 +133,7 @@ function refreshDeckContractReport(deckPath, reportPath, deckSpecReport) {
     `${outlineIssues.length ? "FINALIZE_ADVISORY" : "FINALIZE_PASS"} `
     + `stage=deck_contract warnings=${outlineIssues.length}`
   );
-  return refreshed;
+  return outlineSlides;
 }
 
 function reportSummary(reportPath) {
@@ -419,14 +421,18 @@ function runPostRenderStage(stage, scriptName, args, reportPath, strict = false)
   return normalized;
 }
 
-function checkPptx(candidate, slides, opts) {
+function checkPptx(candidate, slides, opts, htmlPages) {
   const python = process.env.BOX_AGENT_PYTHON;
   if (!python) return { package: "unverified", reason: "Managed Python unavailable" };
+  const html = htmlPages?.map((page, index) => ({
+    ...page, outline_page: slides[index]?.source_outline_page, item_range: slides[index]?.source_outline_item_range,
+  }));
   const result = spawnSync(python, [
-    path.join(__dirname, "validate_pptx_package.py"), candidate, "--json",
+    path.join(__dirname, "validate_pptx_package.py"), candidate, "--json", "--review-input",
     ...opts.sources.flatMap(source => ["--source", source]),
     ...(opts.numericDates ? ["--numeric-dates"] : []),
-  ], { encoding: "utf8", timeout: 30000, maxBuffer: 16 * 1024 * 1024 });
+  ], { encoding: "utf8", timeout: 30000, maxBuffer: 16 * 1024 * 1024,
+    input: JSON.stringify({ html, outline: opts.outline }) });
   if (result.error || ![0, 1].includes(result.status)) {
     return { package: "unverified", reason: result.error?.message || tail(result.stderr) || "PPTX checker failed" };
   }
@@ -464,7 +470,7 @@ function exportRequiredPptx(htmlPath, pptxPath, slides, reportDir, opts) {
     const result = spawnSync(
       process.execPath,
       [path.join(__dirname, "html_to_editable_pptx.js"), htmlPath, candidate,
-        "--out", path.join(reportDir, "export-previews")],
+        "--out", path.join(reportDir, "export-previews"), "--readback"],
       { cwd: process.cwd(), encoding: "utf8", env: process.env, maxBuffer: 16 * 1024 * 1024 }
     );
     if (result.error || result.status !== 0) {
@@ -477,7 +483,7 @@ function exportRequiredPptx(htmlPath, pptxPath, slides, reportDir, opts) {
     if (receipt.pptx !== candidate || receipt.bytes !== fs.statSync(candidate).size || receipt.slideCount !== slideCount) {
       throw new Error("Exported PPTX file size or page count does not match the current deck");
     }
-    const review = checkPptx(candidate, slides, opts);
+    const review = checkPptx(candidate, slides, opts, receipt.html_pages);
     // Export into a fresh sibling directory: an old delivery is never mistaken
     // for this run's output, and stays intact if conversion or validation fails.
     fs.renameSync(candidate, pptxPath);
@@ -558,7 +564,7 @@ function main() {
 
   const deckSpecReport = runDeckSpecStage(deckPath, reports.spec);
   const numericGaps = deckSpecReport.outlineBinding?.numericGaps || [];
-  refreshDeckContractReport(deckPath, reports.contract, deckSpecReport);
+  opts.outline = refreshDeckContractReport(deckPath, reports.contract, deckSpecReport);
   const designReviewReport = runAdvisoryStage(
     "design_review",
     "design_review_receipt.js",
@@ -606,7 +612,7 @@ function main() {
   runAdvisoryStage(
     "truth",
     "validate_deck_truth.js",
-    [deckPath, "--report", reports.truth],
+    [deckPath, "--report", reports.truth, ...opts.sources.flatMap(source => ["--source", source])],
     reports.truth
   );
   const runtimeReport = runPostRenderStage(
@@ -645,7 +651,9 @@ function main() {
   const exportError = exported.error;
   const review = exported.review;
   const unverified = review && (review.package !== "valid" || review.number_review.status === "unverified");
-  const needsReview = unverified || review?.number_review.status === "review" || review?.findings.length > 0;
+  const content = review?.content_review;
+  const checkContent = content && content.status !== "compared";
+  const needsReview = unverified || review?.number_review.status === "review" || review?.findings.length > 0 || checkContent;
   const pptxPending = Boolean(exportError || exportDeferred);
   const qualityNext = correctionNext(quality, used, repairProgress, { pptxPending })
     || (correction === "failed" && !pptxPending
@@ -685,7 +693,7 @@ function main() {
   publishArtifact(outputPath);
   if (pptxPath && !pptxPending) publishArtifact(pptxPath);
   const reviewNext = needsReview
-    ? "Check the named pptx_review findings against the source. Correct confirmed errors only."
+    ? "Check the named pptx_review findings against the source. Unmatched wording may be a valid summary. Correct confirmed errors in the shared deck and re-export both formats."
     : null;
   const payload = {
     ok: !exportError && quality.ok,
@@ -701,7 +709,8 @@ function main() {
     preview_source: exported.previews.length ? "html" : null,
     media_bindings: mediaBindings,
     qa_reports: Object.values(reports),
-    warnings: warningCount + (review?.findings?.length || 0) + (review?.number_review?.status === "review" ? 1 : 0),
+    warnings: warningCount + (review?.findings?.length || 0) + (review?.number_review?.status === "review" ? 1 : 0)
+      + (checkContent ? 1 : 0),
     degraded,
     degraded_stages: degradedStages,
     render_quality: quality,
@@ -722,8 +731,26 @@ function main() {
     const { pages, ...summary } = review;
     payload.pptx_review = { ...summary, pages_in: finalReport, omitted_pages: pages.length };
   }
+  if (opts.summary) {
+    payload.report = finalReport;
+    delete payload.source_previews;
+    delete payload.preview_source;
+    delete payload.qa_reports;
+    if (content) {
+      payload.pptx_review = { ...payload.pptx_review, content_review: summarizeContent(content) };
+    }
+  }
   console.log(JSON.stringify(payload));
   if (exportError || !quality.ok) process.exitCode = 1;
+}
+
+function summarizeContent(content) {
+  // Summarize long evidence lists only on stdout. Preserve counts and every item in the report.
+  const limit = items => items?.length > 5 || JSON.stringify(items || []).length > 1000
+    ? { count: items.length, excerpt: JSON.stringify(items.slice(0, 5)).slice(0, 900) } : items;
+  return { ...content, gaps: limit(content.gaps), differences: limit(content.differences),
+    sources: content.sources?.map(source => ({ ...source, unmatched: limit(source.unmatched),
+      pptx_only_missing: limit(source.pptx_only_missing), html_only_missing: limit(source.html_only_missing) })) };
 }
 
 try {

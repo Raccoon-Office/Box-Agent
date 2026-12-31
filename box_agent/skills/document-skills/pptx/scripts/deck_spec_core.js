@@ -202,18 +202,19 @@ function runtimeSourceBinding() {
   };
 }
 
-function validateSourceFactsAgainstRuntime(sourceFacts) {
+function validateSourceFactsAgainstRuntime(sourceFacts, evidence = []) {
   const binding = runtimeSourceBinding();
   const facts = Array.isArray(sourceFacts) ? sourceFacts : [];
-  if (!binding.available) {
+  if (!binding.available && !evidence.length) {
     return { ...binding, verified_fact_count: 0, issues: [] };
   }
-  const source = normalizeVerbatimSourceText(binding.source_text);
+  // Supplied documents can substantiate a quote. Only the user's request grants permissions.
+  const sources = [binding.source_text, ...evidence].map(normalizeVerbatimSourceText);
   const issues = [];
   let verifiedFactCount = 0;
   facts.forEach((fact, index) => {
     const normalizedFact = normalizeVerbatimSourceText(fact);
-    if (normalizedFact && source.includes(normalizedFact)) {
+    if (normalizedFact && sources.some(source => source.includes(normalizedFact))) {
       verifiedFactCount += 1;
       return;
     }
