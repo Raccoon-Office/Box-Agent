@@ -82,7 +82,7 @@ These changes require an updated Box-Agent runtime and a restarted web-extract
 MCP process.
 
 In public deployments, both streaming and non-streaming OpenAI-compatible and
-Anthropic requests use this domain restriction. Third-party hosts, personal servers, localhost, and IP
+Anthropic requests use this domain restriction on each hop, including redirects. Third-party hosts, personal servers, localhost, and IP
 addresses (including `10.158.136.99`) receive neither `X-RACCOON-*` correlation
 headers nor `x-client-*` metadata. On allowed Raccoon domains, requests using the
 hosted-login API-key placeholders (rather than a user-configured API key) also

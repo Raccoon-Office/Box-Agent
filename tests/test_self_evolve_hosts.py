@@ -19,9 +19,48 @@ from tests.self_evolve_test_support import PROGRESS_TIMEOUT
 from tests.test_self_evolve_qa_switches import open_session, seed_experience
 from tests.test_self_evolve_skill_delivery import LearningProvider, config_at
 from box_agent.sdk import AgentClient
+from box_agent.session_log import SessionLog
 from box_agent.tools.skill_tool import GetSkillTool
 from tests.acp_host.probe import AcpHostProbe, RpcError
 from tests.test_skill_entry_boundaries import CapturingProvider, loader_at
+
+
+@pytest.mark.parametrize("mode", ["default", "opt-in", "borrowed"])
+async def test_sdk_learning_uses_run_session_even_when_storage_id_differs(tmp_path, mode):
+    calls = []
+
+    class Provider(LearningProvider):
+        async def generate_stream(self, messages, tools=None, **kwargs):
+            calls.append(("chat", kwargs.get("session_id")))
+            async for event in super().generate_stream(messages, tools, **kwargs):
+                yield event
+
+        async def generate(self, messages, tools=None, *, call_kind="", **kwargs):
+            if call_kind.startswith("experience_"):
+                calls.append((call_kind, kwargs.get("session_id")))
+            return await super().generate(messages, tools, call_kind=call_kind, **kwargs)
+
+    config = config_at(tmp_path, enabled=mode != "opt-in")
+    log = SessionLog.create(tmp_path / "logs", session_id="storage", cwd=tmp_path) if mode == "borrowed" else None
+    session, runtime = await open_session(None, config, loader_at(tmp_path / "skills"), Provider(), log)
+    try:
+        metadata = {"self_evolve": {"learn": True}} if mode == "opt-in" else {}
+        result = await AgentClient(session).run(RunRequest("run", "upstream", "Read demo", metadata=metadata))
+        assert result.stop_reason == "end_turn"
+        await runtime.drain()
+        job, = runtime.store.jobs()
+        assert job["state"] == "completed"
+        assert job["locator"]["session_id"] != "upstream"
+        await runtime.reextract_facts(job["qa_id"], identity="correction")
+        assert ("chat", "upstream") in calls
+        assert [kind for kind, _ in calls if kind != "chat"] == [
+            "experience_extract", "experience_consolidate", "experience_extract",
+        ]
+        assert {sid for _, sid in calls} == {"upstream"}
+    finally:
+        await session.aclose()
+        if log is not None:
+            log.close()
 
 
 async def test_default_sdk_session_can_opt_in_later_without_changing_the_host_catalog(tmp_path):
@@ -123,7 +162,15 @@ async def test_acp_learning_uses_the_selected_endpoint_even_on_a_deferred_switch
     config = config_at(tmp_path)
     config.llm.context_window = 100_000
     loader = loader_at(tmp_path / "skills")
-    original, selected = LearningProvider(), LearningProvider()
+    sessions = []
+
+    class RecordingProvider(LearningProvider):
+        async def generate(self, messages, *args, call_kind="", **kwargs):
+            if call_kind in ("experience_extract", "experience_consolidate"):
+                sessions.append(kwargs.get("session_id"))
+            return await super().generate(messages, *args, call_kind=call_kind, **kwargs)
+
+    original, selected = RecordingProvider(), RecordingProvider()
     original.api_base, selected.api_base = "https://one.invalid/v1", "https://two.invalid/v1"
     adapter = BoxACPAgent(AsyncMock(), config, original, [GetSkillTool(loader)], "BASE", skill_loader=loader)
     try:
@@ -145,6 +192,7 @@ async def test_acp_learning_uses_the_selected_endpoint_even_on_a_deferred_switch
                                          "contextWindow": 100_000, "maxTokens": 1024})
         await runtime.drain()
         assert original.learning == selected.learning == ["experience_extract", "experience_consolidate"]
+        assert state.upstream_session_id and sessions == [state.upstream_session_id] * 4
         second = runtime.store.jobs()[-1]
         assert first["locator"]["learning_route"] != second["locator"]["learning_route"]
         assert ".invalid" not in json.dumps([first["locator"], second["locator"]])

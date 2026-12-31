@@ -12,7 +12,7 @@ from box_agent.plugins.self_evolve.config import SelfEvolveConfig
 from box_agent.plugins.self_evolve.consolidator import ObservationConsolidator
 from box_agent.plugins.self_evolve.extractor import UtilityModel
 from box_agent.plugins.self_evolve.lifecycle import MemoryLifecycle
-from box_agent.plugins.self_evolve.models import EvidenceRejected, Scope
+from box_agent.plugins.self_evolve.models import EvidenceRejected, LearningSource, Scope
 from box_agent.plugins.self_evolve.prompts import OPERATION_CONSOLIDATION_PROMPT
 from box_agent.plugins.self_evolve.records import LocalRecords, ranked_observations
 from box_agent.plugins.self_evolve.store import ExperienceStore
@@ -61,7 +61,9 @@ def memory(tmp_path):
 async def consolidate(memory, facts, provider, *, qa_id="qa", **settings):
     records, store = memory
     model = UtilityModel(provider, SelfEvolveConfig(**settings))
-    return await ObservationConsolidator(records, model, store).process(store.job(qa_id), facts)
+    return await ObservationConsolidator(records, model, store).process(
+        store.job(qa_id), facts, source=LearningSource("session", qa_id),
+    )
 
 
 def seed(memory, row, obs):
@@ -88,7 +90,7 @@ async def test_only_active_skill_changes_notify_learning(memory, case):
     events = []
     fresh = fact("fresh", None if case == "unassigned" else "sheets")
     refs = await ObservationConsolidator(records, model, store).process(
-        store.job("qa"), [fresh], on_learned=lambda: events.append(1),
+        store.job("qa"), [fresh], source=LearningSource("session", "qa"), on_learned=lambda: events.append(1),
     )
     assert bool(refs) == (case != "unchanged")
     assert not events

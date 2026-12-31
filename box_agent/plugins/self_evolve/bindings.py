@@ -10,6 +10,7 @@ from inspect import unwrap
 from typing import TYPE_CHECKING
 
 from box_agent.events import AgentEvent, DoneEvent
+from box_agent.llm import SessionBoundLLM
 from box_agent.session_log import run_session_write
 
 from .config import SelfEvolveConfig
@@ -134,10 +135,16 @@ class ExperienceBindings:
             defer = (self.runtime.submitting_qa and context.options.profile == "acp"
                      and context.config.agent.goal_autopilot_enabled)
 
+            # A host can reuse one log for runs with different upstream IDs.
+            request_session_id = options.session_id.strip() if isinstance(options.session_id, str) else ""
+            if not request_session_id and isinstance(llm, SessionBoundLLM):
+                request_session_id = llm._session_id
+
             def mark_owner():
                 turn = log.next_turn_number()
                 owner = {"turn": turn, "scope": self.runtime.scope.__dict__, "external_qa": True,
-                         "backend": "local-json", "learning_route": route, "conditions": self.runtime.conditions}
+                         "backend": "local-json", "learning_route": route, "conditions": self.runtime.conditions,
+                         "request_session_id": request_session_id}
                 if self.runtime.tracker is not None:
                     owner["analytics_route"] = self.runtime.tracker.route
                 if defer:
