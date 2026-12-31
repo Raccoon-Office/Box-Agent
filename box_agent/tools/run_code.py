@@ -50,7 +50,7 @@ class _RunCodeDefinition(ToolDefinitionView):
 
 
 def _script_routes(prepared: PreparedTools, names: tuple[str, ...], mode: str) -> dict[str, str]:
-    if mode == "coexist" or (mode != "hide_all_eligible" and prepared.validate_call("run_code")):
+    if mode != "hide_all":
         return {}
     routes = {}
     for name in names:
@@ -58,7 +58,7 @@ def _script_routes(prepared: PreparedTools, names: tuple[str, ...], mode: str) -
         target = (prepared.routed_targets if routed else prepared.targets)[name]
         if route := script_route(target, mode, routed=routed, by_name=prepared.routes_by_name):
             routes[name] = route
-    if mode == "hide_all_eligible" and "call_tool" in prepared.targets and not prepared.validate_call("call_tool"):
+    if "call_tool" in prepared.targets and not prepared.validate_call("call_tool"):
         for name, target in sorted(prepared.routed_targets.items()):
             if name in names or name not in prepared.routed_definitions or prepared.validate_routed_call(name):
                 continue
@@ -315,7 +315,7 @@ def describe_run_code(prepared: PreparedTools) -> PreparedTools:
     if type(target) is not RunCodeTool:
         return prepared
     shortcuts = available_shortcuts(prepared)
-    full_hiding = target.exposure_mode == "hide_all_eligible"
+    full_hiding = target.exposure_mode == "hide_all"
     if full_hiding and prepared.route_visible is not None:
         # Stable sessions cache their direct prefix across turns. An eligible
         # method withheld this step must not reappear as an outer definition.
@@ -427,7 +427,7 @@ def describe_run_code(prepared: PreparedTools) -> PreparedTools:
     view = replace(_RunCodeDefinition.from_tool(target), description=description,
                    shortcuts=shortcuts + (("call",) if allow_refs else ()), help_text="\n".join(lines) + "\n")
     return replace(
-        prepared, script_routes=live_routes, allow_direct_fallback=not full_hiding and target.direct_call_policy == "remind",
+        prepared, script_routes=live_routes,
         script_definitions=tuple(d for d in prepared.definitions if d.name in live_routes),
         definitions=tuple(
             view if d.name == "run_code" else _discovery_view(d, target.exposure_mode, by_name=prepared.routes_by_name)
@@ -729,17 +729,14 @@ class RunCodeTool(EventEmittingTool):
         _purpose + _usage + "Prefer direct tools for a single lookup or full output. " + _access
     )
 
-    def __init__(self, *, exposure_mode: str = "coexist", direct_call_policy: str = "strict") -> None:
+    def __init__(self, *, exposure_mode: str = "coexist") -> None:
         super().__init__()
         self.exposure_mode = exposure_mode
-        self.direct_call_policy = direct_call_policy
-        self._default_timeout, self._max_timeout = (60, 120) if exposure_mode == "hide_readonly" else (360, 600)
+        self._default_timeout, self._max_timeout = 360, 600
 
     @property
     def timeout_help(self) -> str:
         total = f"All steps share the timeout (default {self._default_timeout}s, capped at {self._max_timeout}s). "
-        if self.exposure_mode == "hide_readonly":
-            return total + "Tool waits cannot extend the script deadline."
         return total + f"JS execution is limited to {_JS_TIMEOUT_SECONDS}s. Tool waits count only toward the overall timeout."
 
     @property
@@ -803,8 +800,7 @@ class RunCodeTool(EventEmittingTool):
                     dispatch.script_timeout = timer
                     progress.file_changes = dispatch.file_changes
                 # QuickJS excludes async host waits from its own execution timer.
-                js_timeout = timeout if self.exposure_mode == "hide_readonly" else _JS_TIMEOUT_SECONDS
-                return await self._run(code, dispatch, js_timeout, progress, notes)
+                return await self._run(code, dispatch, _JS_TIMEOUT_SECONDS, progress, notes)
         except asyncio.TimeoutError:
             return progress.failure("run_code timed out", keep_output=True)
         except _ChildStopped as exc:
@@ -876,7 +872,7 @@ class RunCodeTool(EventEmittingTool):
                         if len(progress.calls) >= MAX_CALLS:
                             raise _ChildStopped("run_code child call limit reached")
                         # Preserve only output captured between settled calls if the next call times out.
-                        if (self.exposure_mode == "hide_all_eligible" and progress.output.tell() > output_before_call
+                        if (self.exposure_mode == "hide_all" and progress.output.tell() > output_before_call
                                 and progress.calls and progress.calls[-1]["status"] == "ok"
                                 and all(child.done() for child in children)):
                             progress.confirmed_length = progress.output.tell()

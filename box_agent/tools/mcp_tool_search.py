@@ -1326,7 +1326,7 @@ class MCPToolExposureManager:
     def script_definitions(self) -> tuple[ToolDefinitionView, ...]:
         """Support exact lookup outside an engine invocation, e.g. agent-side discovery."""
         mode = self._script_mode()
-        if mode not in {"hide_all_eligible", "hide_readonly"}:
+        if mode != "hide_all":
             return ()
         from .engine.nested import script_route
 

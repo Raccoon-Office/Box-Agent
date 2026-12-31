@@ -359,7 +359,7 @@ def uses_script_first_prompt(tool: object) -> bool:
         return False
     from .tools.run_code import RunCodeTool
 
-    return type(tool) is RunCodeTool and tool.exposure_mode == "hide_all_eligible"
+    return type(tool) is RunCodeTool and tool.exposure_mode == "hide_all"
 
 
 def _render_tool_selection(tools: Collection[str] | None, *, script_first: bool = False) -> str:

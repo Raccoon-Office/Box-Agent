@@ -112,7 +112,6 @@ _DIRECT_ONLY = frozenset({
     "goal_write", "sub_agent", "sub_agent_checkpoint", "ensure_cua_ready",
     "read_image_attachment", "suggest_connectors", "mcp_app_followup",
 })
-_HIDE_READONLY = frozenset({"web_search", "web_extract", "read_file", "search_files", "glob", "grep"})
 
 
 def script_method(target: Tool, *, routed: bool) -> str | None:
@@ -138,7 +137,7 @@ def script_call_signature(*, by_name: bool) -> str:
 
 def script_route(target: Tool, mode: str | None, *, routed: bool, by_name: bool = False) -> str | None:
     """One routing decision for discovery, model schemas and dispatch."""
-    if mode != "hide_all_eligible" and not (mode == "hide_readonly" and target.name in _HIDE_READONLY):
+    if mode != "hide_all":
         return None
     return script_signature(target, routed=routed, by_name=by_name)
 

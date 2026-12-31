@@ -351,7 +351,7 @@ for (const path of ["broken.csv", "invalid.csv"]) {
 
 
 @pytest.mark.parametrize("version", [2, 3])
-@pytest.mark.parametrize("mode", ["coexist", "hide_readonly", "hide_all_eligible"])
+@pytest.mark.parametrize("mode", ["coexist", "hide_all"])
 def test_initial_schema_includes_bootstrap_tools_without_granting_access(version, mode):
     docs = document_tools(version=version)
     docs.tools["run_code"] = RunCodeTool(exposure_mode=mode)
@@ -388,7 +388,7 @@ def test_initial_schema_includes_bootstrap_tools_without_granting_access(version
 @pytest.mark.parametrize("version", [2, 3])
 async def test_search_returns_invocation_without_changing_run_code_schema(version):
     docs = document_tools(version=version)
-    docs.tools["run_code"] = RunCodeTool(exposure_mode="hide_all_eligible")
+    docs.tools["run_code"] = RunCodeTool(exposure_mode="hide_all")
     tool = docs.readers[0]
     tool.script_description = "Use the cursor."
     engine = DefaultToolEngine(tools=docs.tools, tool_exposure=docs.manager)
@@ -426,7 +426,7 @@ async def test_hidden_search_invocation_survives_compaction_without_native_promo
     from tests.test_named_tool_discovery import CompactionModel, SummarizationEvent, call, fill_history
 
     docs = document_tools(version=version)
-    docs.tools["run_code"] = RunCodeTool(exposure_mode="hide_all_eligible")
+    docs.tools["run_code"] = RunCodeTool(exposure_mode="hide_all")
     name = docs.readers[0].name
     history = [Message(role="system", content="BASE"), Message(role="user", content="start")]
     model = CompactionModel()
@@ -463,7 +463,7 @@ def test_bootstrap_preview_counts_oversize_notice_before_next_signature(monkeypa
     from tests.test_mcp_tool_search import FakeMCPTool
 
     docs = document_tools(version=version)
-    docs.tools["run_code"] = RunCodeTool(exposure_mode="hide_all_eligible")
+    docs.tools["run_code"] = RunCodeTool(exposure_mode="hide_all")
     too_big = FakeMCPTool("aaa", "aaa", "x" * 50_000, always_load=True)
     extract = web_tools()["web_extract"]
     extract._always_load = True
@@ -495,7 +495,7 @@ def test_bootstrap_preview_counts_oversize_notice_before_next_signature(monkeypa
     assert notice not in following and schema in following
 
 
-@pytest.mark.parametrize("mode", ["coexist", "hide_all_eligible"])
+@pytest.mark.parametrize("mode", ["coexist", "hide_all"])
 def test_bash_return_type_is_complete_and_shown_once(tmp_path, mode):
     bash = BashTool(str(tmp_path))
     tools = {"run_code": RunCodeTool(exposure_mode=mode), "bash": bash}
@@ -530,7 +530,7 @@ def test_file_script_returns_match_the_specialized_tool(tmp_path):
     from box_agent.tools.video_tool import ReadVideoTool
 
     root = str(tmp_path)
-    tools = [RunCodeTool(exposure_mode="hide_all_eligible"), JsonlQueryTool(root), ValidateTableTool(root), ReadEmailTool(root),
+    tools = [RunCodeTool(exposure_mode="hide_all"), JsonlQueryTool(root), ValidateTableTool(root), ReadEmailTool(root),
              ReadVideoTool(workspace_dir=root), VerifyExcelTool(root)]
     prepared = DefaultToolEngine(tools={t.name: t for t in tools}).prepare_tools()
     runner = next(d for d in prepared.definitions if d.name == "run_code")
@@ -588,7 +588,7 @@ def script_help(tools):
 
 
 @requires_quickjs
-@pytest.mark.parametrize("mode", ["coexist", "hide_readonly", "hide_all_eligible"])
+@pytest.mark.parametrize("mode", ["coexist", "hide_all"])
 async def test_web_example_chains_each_search_and_keeps_siblings_after_a_page_failure(tmp_path, monkeypatch, mode):
     tools = web_tools()
     tools["run_code"] = RunCodeTool(exposure_mode=mode)
@@ -795,7 +795,7 @@ console.log(second.images[0].path);
     llm = RecordingLLM([ToolCall(id="parent", type="function", function=FunctionCall(
         name="run_code", arguments={"code": code},
     ))])
-    agent = make_agent(tmp_path, llm, tools=[RunCodeTool(exposure_mode="hide_all_eligible"), inspector])
+    agent = make_agent(tmp_path, llm, tools=[RunCodeTool(exposure_mode="hide_all"), inspector])
     agent.add_user_message("Inspect two images")
     await run_agent(agent)
     assert vision.calls == 0
@@ -878,7 +878,7 @@ console.log(clip.visual.status, clip.frames.length);
 
 
 @requires_quickjs
-@pytest.mark.parametrize("mode", ["coexist", "hide_all_eligible"])
+@pytest.mark.parametrize("mode", ["coexist", "hide_all"])
 @pytest.mark.parametrize("role", ValidateTableTool().parameters["properties"]["source_mode"]["enum"])
 async def test_table_roles_use_native_completion_gate(tmp_path, monkeypatch, mode, role):
     source = tmp_path / "a.csv"
@@ -1459,24 +1459,22 @@ async def test_serial_limit_stops_before_the_51st_read(tmp_path):
     assert not result.success and "child call limit" in result.error
 
 
-@pytest.mark.parametrize("mode", ["coexist", "hide_all_eligible", "hide_readonly"])
+@pytest.mark.parametrize("mode", ["coexist", "hide_all"])
 def test_timeout_schema_matches_the_rendered_guidance(mode):
     tool = RunCodeTool(exposure_mode=mode)
     view, = DefaultToolEngine(tools={tool.name: tool}).prepare_tools().definitions
     params = view.to_schema()["input_schema"]["properties"]
     assert params == view.to_openai_schema()["function"]["parameters"]["properties"]
-    default, cap = (60, 120) if mode == "hide_readonly" else (360, 600)
-    assert params["timeout"]["default"] == default
-    assert f"capped at {cap}" in params["timeout"]["description"]
+    assert params["timeout"]["default"] == 360
+    assert "capped at 600" in params["timeout"]["description"]
     guidance = view.description + params["code"]["description"]
-    assert f"default {default}s, capped at {cap}s" in guidance
-    if mode != "hide_readonly":
-        assert "JS execution is limited to 60s" in guidance
-        assert "Tool waits count only toward the overall timeout" in guidance
+    assert "default 360s, capped at 600s" in guidance
+    assert "JS execution is limited to 60s" in guidance
+    assert "Tool waits count only toward the overall timeout" in guidance
 
 
 @requires_quickjs
-@pytest.mark.parametrize("mode", ["coexist", "hide_all_eligible", "hide_readonly"])
+@pytest.mark.parametrize("mode", ["coexist", "hide_all"])
 @pytest.mark.parametrize("requested", [None, 10, 540, 601])
 async def test_overall_timeout_does_not_raise_js_execution_limit(monkeypatch, mode, requested):
     tool = RunCodeTool(exposure_mode=mode)
@@ -1489,14 +1487,13 @@ async def test_overall_timeout_does_not_raise_js_execution_limit(monkeypatch, mo
         args["timeout"] = requested
     result = await tool.invoke(args)
     assert result.success, result.error
-    legacy = mode == "hide_readonly"
-    overall = min(requested or 60, 120) if legacy else min(requested or 360, 600)
+    overall = min(requested or 360, 600)
     timer.assert_called_once_with(overall)
-    assert worker.await_args.args[2] == (overall if legacy else 60)
+    assert worker.await_args.args[2] == 60
 
 
 @requires_quickjs
-@pytest.mark.parametrize("mode", ["coexist", "hide_all_eligible"])
+@pytest.mark.parametrize("mode", ["coexist", "hide_all"])
 async def test_slow_child_wait_does_not_spend_js_execution_time(monkeypatch, mode):
     monkeypatch.setattr(run_code, "_JS_TIMEOUT_SECONDS", 0.2)
 
@@ -1590,7 +1587,7 @@ async def test_unsupported_operations_fail_closed(code):
 
 
 @requires_quickjs
-@pytest.mark.parametrize("mode", ["coexist", "hide_readonly", "hide_all_eligible"])
+@pytest.mark.parametrize("mode", ["coexist", "hide_all"])
 async def test_code_parameter_examples_read_plain_text_and_json(tmp_path, mode):
     tools = {t.name: t for t in (RunCodeTool(exposure_mode=mode), ReadTool(str(tmp_path), False), CallTool())}
     help_text = script_help(tools)
@@ -1598,7 +1595,7 @@ async def test_code_parameter_examples_read_plain_text_and_json(tmp_path, mode):
     assert help_text.index("TypeScript signatures") < help_text.index("No Node")
     (tmp_path / "a.md").write_text("a" * 50000)
     (tmp_path / "c.md").write_text("last")
-    if mode == "hide_all_eligible":
+    if mode == "hide_all":
         (tmp_path / "b.md").write_text("skip\nTODO: check")
         program = help_text[help_text.index("for (const path of"):].split("\n\n", 1)[0]
         result = await run(tmp_path, program, tools=tools)
@@ -3008,7 +3005,7 @@ catch { await tools.append_file({path: "first.md", content: "should never run"})
 
 @requires_quickjs
 async def test_hidden_script_can_write_long_literal_in_one_call(tmp_path, write_tools):
-    tools = {**write_tools, "run_code": RunCodeTool(exposure_mode="hide_all_eligible")}
+    tools = {**write_tools, "run_code": RunCodeTool(exposure_mode="hide_all")}
     text = "long article " * 1040
     code = f'await tools.write_file({{path: "article.txt", content: "{text}"}});'
     result = await run(tmp_path, code, tools=tools)
@@ -3160,10 +3157,10 @@ await Promise.all([
     assert [c.get("write_completed", False) for c in result.raw_output["calls"]] == [True, True, False, True]
 
 
-@pytest.mark.parametrize("mode", ["off", "coexist", "hide_readonly", "hide_all_eligible"])
+@pytest.mark.parametrize("mode", ["off", "coexist", "hide_all"])
 def test_exposure_config_overrides_legacy_flag_and_preserves_direct_tools_without_worker(tmp_path, monkeypatch, mode):
     config = Config(llm={"model": "fixture"}, agent={}, tools={
-        "enable_run_code": mode == "off", "run_code_exposure_mode": mode, "run_code_direct_call_policy": "remind",
+        "enable_run_code": mode == "off", "run_code_exposure_mode": mode,
         "enable_bash": False, "enable_sub_agent": False,
     })
     for worker in (True, False):
@@ -3175,12 +3172,10 @@ def test_exposure_config_overrides_legacy_flag_and_preserves_direct_tools_withou
         active = mode != "off" and worker
         assert ("run_code" in names) == active
         assert ("read_file" in names) == (not active or mode == "coexist")
-        assert ("write_file" in names) == (not active or mode != "hide_all_eligible")
-        if active:
-            assert prepared.targets["run_code"].direct_call_policy == "remind"
+        assert ("write_file" in names) == (not active or mode != "hide_all")
 
 
-@pytest.mark.parametrize("mode", ["coexist", "hide_readonly", "hide_all_eligible"])
+@pytest.mark.parametrize("mode", ["coexist", "hide_all"])
 def test_exposure_mode_projects_only_available_shortcuts_in_both_provider_schemas(tmp_path, write_tools, mode):
     tools = {**write_tools, **web_tools(), "run_code": RunCodeTool(exposure_mode=mode)}
     for tool in (SearchFilesTool(str(tmp_path), False), GlobTool(workspace_dir=str(tmp_path), executable="rg"),
@@ -3189,11 +3184,7 @@ def test_exposure_mode_projects_only_available_shortcuts_in_both_provider_schema
     engine = DefaultToolEngine(tools=tools)
     prepared = engine.prepare_tools()
     visible = {d.name for d in prepared.definitions}
-    hidden = set()
-    if mode == "hide_readonly":
-        hidden = {"read_file", "glob", "grep", "search_files", "web_search", "web_extract"}
-    if mode == "hide_all_eligible":
-        hidden = set(tools) - {"call_tool", "run_code", "todo_read"}
+    hidden = set(tools) - {"call_tool", "run_code", "todo_read"} if mode == "hide_all" else set()
     assert visible == set(tools) - hidden
     assert set(prepared.script_routes) == hidden
     assert all(prepared.validate_call(name) is None for name in hidden)
@@ -3214,7 +3205,7 @@ def test_exposure_mode_projects_only_available_shortcuts_in_both_provider_schema
         assert "Result.WebResults" in code and "tools.read_file(args: {path: string" in code
         write_sig = next(line for line in code.splitlines() if line.startswith("tools.write_file("))
         assert "cancel?:" in write_sig
-        assert ("default true" in write_sig) == (mode == "hide_all_eligible")
+        assert ("default true" in write_sig) == (mode == "hide_all")
     else:
         assert "tools.read_file(args: {path: string" in code
     limited = engine.prepare_tools(is_tool_visible=lambda n: n != "read_file")
@@ -3226,33 +3217,28 @@ def test_exposure_mode_projects_only_available_shortcuts_in_both_provider_schema
 
 
 @requires_quickjs
-@pytest.mark.parametrize("policy", ["strict", "remind"])
-async def test_hidden_direct_alias_and_nested_calls_obey_distinct_routes(tmp_path, write_tools, policy, monkeypatch):
-    write_tools["run_code"] = RunCodeTool(exposure_mode="hide_all_eligible", direct_call_policy=policy)
-    traces, replies = [], []
-    monkeypatch.setattr(result_pipeline, "emit_session_trace",
-                        lambda event, **kw: traces.append(kw["data"]) if event == "tool.response" else None)
+async def test_hidden_direct_alias_and_nested_calls_obey_distinct_routes(tmp_path, write_tools):
+    write_tools["run_code"] = RunCodeTool(exposure_mode="hide_all")
+    replies = []
     result = await run(tmp_path, "", tools=write_tools, model_replies=replies, direct=FunctionCall(
         name="write-file", arguments={"path": "direct.txt", "content": "once"},
     ))
     assert not result.success, result.error
     assert "await tools.write_file(" in replies[0]
     assert not (tmp_path / "direct.txt").exists()
-    assert not traces[0].get("direct_call_fallback")
     assert "<system-reminder>" not in replies[0]
     nested = await run(tmp_path, """
 await tools.write_file({path: "nested.txt", content: "written"});
 console.log(await tools.read_file({path: "nested.txt"}));
 """, tools=write_tools)
     assert nested.success and nested.content.strip() == "written", nested.error
-    assert not any(t.get("direct_call_fallback") for t in traces[1:])
 
 
 @requires_quickjs
 @pytest.mark.parametrize("version", [2, 3])
 async def test_hide_all_routes_acknowledged_mcp_refs_only_through_script(tmp_path, version):
     docs = document_tools(version=version)
-    docs.tools["run_code"] = RunCodeTool(exposure_mode="hide_all_eligible")
+    docs.tools["run_code"] = RunCodeTool(exposure_mode="hide_all")
     ref = await document_reference(docs)
     opts = dict(tools=docs.tools, tool_exposure_manager=docs.manager)
     wrapper = ({"name": ref, "arguments": {"query": "find"}} if version == 3 else
@@ -3268,9 +3254,8 @@ async def test_hide_all_routes_acknowledged_mcp_refs_only_through_script(tmp_pat
 
 
 @requires_quickjs
-@pytest.mark.parametrize("policy", ["strict", "remind"])
-async def test_hidden_routes_do_not_override_hook_denials(tmp_path, write_tools, policy):
-    write_tools["run_code"] = RunCodeTool(exposure_mode="hide_all_eligible", direct_call_policy=policy)
+async def test_hidden_routes_do_not_override_hook_denials(tmp_path, write_tools):
+    write_tools["run_code"] = RunCodeTool(exposure_mode="hide_all")
 
     async def deny(ctx):
         if ctx.payload["tool_name"] == "write_file":
@@ -3292,7 +3277,7 @@ def test_hidden_script_help_uses_tool_guidance_and_does_not_extend_waits(tmp_pat
     from box_agent.tools.image_generation_tool import GenerateImageTool
 
     root = str(tmp_path)
-    tools = [RunCodeTool(exposure_mode="hide_all_eligible"), BashTool(root, default_timeout_seconds=300),
+    tools = [RunCodeTool(exposure_mode="hide_all"), BashTool(root, default_timeout_seconds=300),
              ReadTool(root), WriteTool(root), JobOutputTool(), JsonlQueryTool(root),
              GenerateImageTool(workspace_dir=root, api_key="", endpoint="https://example.invalid")]
     view, = DefaultToolEngine(tools={t.name: t for t in tools}).prepare_tools().definitions
@@ -3310,7 +3295,7 @@ def test_hidden_script_help_uses_tool_guidance_and_does_not_extend_waits(tmp_pat
 
 
 def test_hidden_tool_help_includes_bounds_defaults_and_action_rules_without_changing_schemas(write_tools):
-    tools = {**write_tools, **web_tools(), "run_code": RunCodeTool(exposure_mode="hide_all_eligible"),
+    tools = {**write_tools, **web_tools(), "run_code": RunCodeTool(exposure_mode="hide_all"),
              "todo_write": TodoWriteTool(TodoStore())}
     code = script_help(tools)
     signatures = {line.split("(", 1)[0]: line for line in code.splitlines() if line.startswith("tools.")}
@@ -3342,7 +3327,7 @@ def test_hidden_tool_help_includes_bounds_defaults_and_action_rules_without_chan
     assert "LINE_NUMBER|" not in code and "default: 500" in code
 
 
-@pytest.mark.parametrize("mode", ["coexist", "hide_readonly", "hide_all_eligible"])
+@pytest.mark.parametrize("mode", ["coexist", "hide_all"])
 def test_only_hidden_tools_inherit_current_descriptions_in_both_provider_schemas(tmp_path, mode):
     from box_agent.mcp_servers.web_extract import WebExtractTool
 
@@ -3401,7 +3386,7 @@ def test_expanded_js_help_tracks_nested_docs_and_schema_constraints_without_muta
 
 
 def test_expanded_script_signatures_follow_native_schemas(tmp_path):
-    tools = [RunCodeTool(exposure_mode="hide_all_eligible"), ReadTool(str(tmp_path), False),
+    tools = [RunCodeTool(exposure_mode="hide_all"), ReadTool(str(tmp_path), False),
              ImageInspectionTool(None, str(tmp_path)), ValidateTableTool(str(tmp_path), False),
              JsonlQueryTool(str(tmp_path), False), ReadEmailTool(str(tmp_path), False),
              ReadVideoTool(workspace_dir=str(tmp_path))]
@@ -3427,7 +3412,7 @@ def test_expanded_script_signatures_follow_native_schemas(tmp_path):
 
 def test_hidden_mcp_bootstrap_help_follows_visibility():
     docs = document_tools()
-    docs.tools["run_code"] = RunCodeTool(exposure_mode="hide_all_eligible")
+    docs.tools["run_code"] = RunCodeTool(exposure_mode="hide_all")
     docs.readers[0].parameters["properties"]["query"].update(description="Find matching titles.", maxLength=64)
     docs.readers[0]._always_load = True
     docs.catalog.replace_server("docs", docs.readers)
@@ -3450,7 +3435,7 @@ async def test_hidden_mcp_without_a_current_definition_is_never_advertised():
     from box_agent.tools.engine.preparation import prepare_tools
 
     docs = document_tools()
-    docs.tools["run_code"] = RunCodeTool(exposure_mode="hide_all_eligible")
+    docs.tools["run_code"] = RunCodeTool(exposure_mode="hide_all")
     await document_reference(docs)
     snapshot = prepare_tools(docs.tools.values(), tool_exposure=docs.manager)
     name = "mcp__docs__find"
@@ -3616,7 +3601,7 @@ async def test_non_callable_expressions_keep_type_error_without_guessing_the_rou
     from box_agent.tools.publish_artifact_tool import PublishArtifactTool
 
     tools = {
-        "run_code": RunCodeTool(exposure_mode="hide_all_eligible"),
+        "run_code": RunCodeTool(exposure_mode="hide_all"),
         "read_file": ReadTool(str(tmp_path), False),
         "report_execution_result": ReportExecutionResultTool(),
         "publish_artifact": PublishArtifactTool(tmp_path),
@@ -3636,7 +3621,7 @@ async def test_v3_tools_call_distinguishes_direct_undiscovered_and_routed_outer_
     from box_agent.tools.publish_artifact_tool import PublishArtifactTool
 
     docs = document_tools(version=3)
-    docs.tools["run_code"] = RunCodeTool(exposure_mode="hide_all_eligible")
+    docs.tools["run_code"] = RunCodeTool(exposure_mode="hide_all")
     docs.tools["read_file"] = ReadTool(str(tmp_path), False)
     docs.tools["publish_artifact"] = PublishArtifactTool(tmp_path)
     docs.tools["mcp_config"] = McpConfigTool()
@@ -3804,7 +3789,7 @@ for (const args of [["a.txt"], []]) {
 @pytest.mark.parametrize("version", [2, 3])
 async def test_mcp_preserves_integer_schema_and_large_result_in_hidden_mode(tmp_path, version):
     docs = document_tools(version=version)
-    docs.tools["run_code"] = RunCodeTool(exposure_mode="hide_all_eligible")
+    docs.tools["run_code"] = RunCodeTool(exposure_mode="hide_all")
     docs.readers[0].parameters["properties"]["query"]["type"] = "integer"
     docs.remote.side_effect = None
     docs.remote.return_value = SimpleNamespace(
@@ -4025,13 +4010,13 @@ class _InventoryLookup(Tool):
 
 
 @requires_quickjs
-@pytest.mark.parametrize("mode", ["coexist", "hide_all_eligible"])
+@pytest.mark.parametrize("mode", ["coexist", "hide_all"])
 async def test_new_tool_needs_no_shortcut_registration(tmp_path, mode):
     target = _InventoryLookup()
     assert target.name not in SHORTCUTS
-    tools = {target.name: target, "run_code": RunCodeTool(exposure_mode=mode, direct_call_policy="remind")}
+    tools = {target.name: target, "run_code": RunCodeTool(exposure_mode=mode)}
     prepared = DefaultToolEngine(tools=tools).prepare_tools()
-    hidden = mode == "hide_all_eligible"
+    hidden = mode == "hide_all"
     assert (target.name in prepared.script_routes) == hidden
     assert (target.name in {v.name for v in prepared.definitions}) != hidden
     view = next(v for v in prepared.definitions if v.name == "run_code")
@@ -4049,7 +4034,7 @@ async def test_new_tool_needs_no_shortcut_registration(tmp_path, mode):
 async def test_host_controls_stay_direct_only(tmp_path, flag):
     target = _InventoryLookup()
     setattr(target, flag, flag != "allow_in_run_code")
-    tools = {target.name: target, "run_code": RunCodeTool(exposure_mode="hide_all_eligible")}
+    tools = {target.name: target, "run_code": RunCodeTool(exposure_mode="hide_all")}
     prepared = DefaultToolEngine(tools=tools).prepare_tools()
     assert {t.name for t in prepared.definitions} == set(tools)
     result = await run(tmp_path, 'await tools.inventory_lookup({sku: "A"})', tools=tools)
@@ -4060,7 +4045,7 @@ async def test_host_controls_stay_direct_only(tmp_path, flag):
 @requires_quickjs
 async def test_full_hiding_search_and_dispatch_agree_for_mixed_hits(tmp_path):
     docs = document_tools()
-    docs.tools["run_code"] = RunCodeTool(exposure_mode="hide_all_eligible", direct_call_policy="remind")
+    docs.tools["run_code"] = RunCodeTool(exposure_mode="hide_all")
     local = _InventoryLookup()
     local.name = "extract_email_attachment"
     host = _InventoryLookup()
@@ -4112,7 +4097,7 @@ async def test_child_inherits_strict_hiding_without_parent_grants(tmp_path, stab
     (tmp_path / "allowed").mkdir()
     (tmp_path / "input.txt").write_text("from parent")
     tools = {
-        "run_code": RunCodeTool(exposure_mode="hide_all_eligible", direct_call_policy="remind"),
+        "run_code": RunCodeTool(exposure_mode="hide_all"),
         "read_file": ReadTool(str(tmp_path), False), "write_file": WriteTool(str(tmp_path)),
         "inventory_lookup": _InventoryLookup(),
     }
@@ -4164,7 +4149,7 @@ async def test_legacy_discovery_matches_full_hiding(tmp_path):
     manager = MCPToolExposureManager(
         catalog, active, activated_local_tools=local, deferred_local_names_provider=lambda: frozenset({target.name}),
     )
-    tools = {t.name: t for t in (RunCodeTool(exposure_mode="hide_all_eligible"), search, target)}
+    tools = {t.name: t for t in (RunCodeTool(exposure_mode="hide_all"), search, target)}
     engine = DefaultToolEngine(tools=tools, tool_exposure=manager)
     assert target.name not in engine.prepare_tools().script_routes
     reply = await run(tmp_path, "", tools=tools, tool_exposure_manager=manager,
@@ -4179,7 +4164,7 @@ async def test_legacy_discovery_matches_full_hiding(tmp_path):
 @pytest.mark.parametrize("version", [2, 3])
 def test_hidden_bootstrap_uses_same_route_after_acknowledgment(version):
     docs = document_tools(version=version)
-    docs.tools["run_code"] = RunCodeTool(exposure_mode="hide_all_eligible")
+    docs.tools["run_code"] = RunCodeTool(exposure_mode="hide_all")
     docs.readers[0]._always_load = True
     docs.catalog.replace_server("docs", docs.readers)
     engine = DefaultToolEngine(tools=docs.tools, tool_exposure=docs.manager)
@@ -4194,13 +4179,8 @@ def test_hidden_bootstrap_uses_same_route_after_acknowledgment(version):
     assert engine.prepare_tools().script_routes[item["name"]] in item["invocation"]
 
 
-def test_legacy_partial_hiding_retains_reminder(tmp_path):
-    runner = RunCodeTool(exposure_mode="hide_readonly", direct_call_policy="remind")
-    step = DefaultToolEngine(tools={"run_code": runner, "read_file": ReadTool(str(tmp_path), False)}).prepare_tools()
-    assert step.allow_direct_fallback and "read_file" in step.script_routes
 
-
-@pytest.mark.parametrize("mode", ["coexist", "hide_all_eligible"])
+@pytest.mark.parametrize("mode", ["coexist", "hide_all"])
 async def test_child_default_grants_do_not_expand_with_hidden_runner(tmp_path, mode):
     from box_agent.tools.sub_agent_tool import SubAgentTool
 
@@ -4218,7 +4198,7 @@ async def test_child_default_grants_do_not_expand_with_hidden_runner(tmp_path, m
     child = SubAgentTool(llm=llm, parent_tools=parent, workspace_dir=str(tmp_path))
     result = await child.execute(task="Check the input")
     assert result.success, result.error
-    if mode == "hide_all_eligible":
+    if mode == "hide_all":
         view, = seen[0]
         assert view.name == "run_code" and set(view.shortcuts) == {"read_file", "write_file"}
     else:
@@ -4233,7 +4213,7 @@ async def test_search_for_already_hidden_method_never_issues_a_bypass_ref(tmp_pa
     if stable:
         manager.enable_stable_prefix(search)
     tools = {t.name: t for t in (
-        RunCodeTool(exposure_mode="hide_all_eligible"), ReadTool(str(tmp_path), False), search, CallTool(),
+        RunCodeTool(exposure_mode="hide_all"), ReadTool(str(tmp_path), False), search, CallTool(),
     )}
     step = DefaultToolEngine(tools=tools, tool_exposure=manager).prepare_tools()
     for view in step.definitions:
@@ -4264,7 +4244,7 @@ async def test_real_attachment_write_is_script_only_and_keeps_receipt(tmp_path):
     message.add_attachment(b"amount", maintype="text", subtype="plain", filename="data.txt")
     (tmp_path / "source.eml").write_bytes(message.as_bytes())
     target = ExtractEmailAttachmentTool(str(tmp_path), False)
-    tools = {target.name: target, "run_code": RunCodeTool(exposure_mode="hide_all_eligible")}
+    tools = {target.name: target, "run_code": RunCodeTool(exposure_mode="hide_all")}
     args = {"path": "source.eml", "attachment_index": 1, "output_path": "data.txt"}
     denied = await run(tmp_path, "", tools=tools, direct=FunctionCall(name=target.name, arguments=args))
     assert not denied.success and not (tmp_path / "data.txt").exists()
@@ -4276,7 +4256,7 @@ async def test_real_attachment_write_is_script_only_and_keeps_receipt(tmp_path):
 
 def test_full_hiding_respects_step_visibility_in_stable_sessions(tmp_path):
     docs = document_tools()
-    docs.tools.update(run_code=RunCodeTool(exposure_mode="hide_all_eligible"),
+    docs.tools.update(run_code=RunCodeTool(exposure_mode="hide_all"),
                       read_file=ReadTool(str(tmp_path), False))
     engine = DefaultToolEngine(tools=docs.tools, tool_exposure=docs.manager)
     first = engine.prepare_tools()
@@ -4308,7 +4288,7 @@ async def test_hidden_timeout_preserves_filtered_prints_from_completed_children(
     replies = []
     result = await run(tmp_path, """
 for (const path of ["first", "second", "third"]) console.log(path, await tools.read_file({path}));
-""", tools={"run_code": RunCodeTool(exposure_mode="hide_all_eligible"), "read_file": reader},
+""", tools={"run_code": RunCodeTool(exposure_mode="hide_all"), "read_file": reader},
         specs=(HookSpec("filter", ("tool.after_execution",), "result_text", filter_result),),
         model_replies=replies, timeout=1)
     assert not result.success and len(replies) == 1
@@ -4325,7 +4305,7 @@ for (const path of ["first", "second", "third"]) console.log(path, await tools.r
 @pytest.mark.parametrize("version", [2, 3])
 async def test_hidden_dynamic_example_keeps_successes_and_reports_individual_errors(tmp_path, version):
     docs = document_tools(version=version)
-    docs.tools["run_code"] = RunCodeTool(exposure_mode="hide_all_eligible")
+    docs.tools["run_code"] = RunCodeTool(exposure_mode="hide_all")
     key = "name" if version == 3 else "ref"
     ref = await document_reference(docs)
     engine = DefaultToolEngine(tools=docs.tools, tool_exposure=docs.manager)

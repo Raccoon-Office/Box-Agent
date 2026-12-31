@@ -788,7 +788,7 @@ def _compose_session_prompt(
 
     # Name-only builders have no tool instance. Never infer availability from config alone.
     if script_first is None:
-        script_first = getattr(getattr(config, "tools", None), "run_code_exposure_mode", None) == "hide_all_eligible"
+        script_first = getattr(getattr(config, "tools", None), "run_code_exposure_mode", None) == "hide_all"
     script_first = script_first and bool(available_tools and "run_code" in available_tools)
     child_template = _child_prompt_template(template) if child_prompt_segments is not None else ""
     if MEMORY_BLOCK_SLOT in template:

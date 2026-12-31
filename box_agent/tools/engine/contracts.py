@@ -121,7 +121,6 @@ class PreparedTools:
     # but never appear in the provider's definitions or its token estimate.
     script_definitions: tuple[ToolDefinitionView, ...] = ()
     script_routes: Mapping[str, str] = field(default_factory=dict)
-    allow_direct_fallback: bool = False
     _definitions_by_name: Mapping[str, ToolDefinitionView] = field(init=False, repr=False)
 
     def __post_init__(self) -> None:

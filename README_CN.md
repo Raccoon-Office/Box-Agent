@@ -127,22 +127,19 @@ V2 用返回的 `tool_ref` 调用 `await tools.call(ref, args)`。两者的 `arg
 如果 Bash 的前台等待时间先于脚本到期，命令也可能自动转入后台。
 两种情况下都可用返回的 `job_id` 调用 `job_output` 或 `job_kill`。
 
-在 `coexist` 和 `hide_all_eligible` 模式下，JavaScript 累计执行时间上限为 60 秒。
+JavaScript 累计执行时间上限为 60 秒。
 脚本总限时 `timeout` 默认 360 秒，最多 600 秒。等待工具返回只计入总限时，等待权限审批时暂停计时。
 
-通过 `tools.run_code_exposure_mode` 选择实验组。未配置时沿用 `tools.enable_run_code`，显式设置模式后以模式为准。
+通过 `tools.run_code_exposure_mode` 选择暴露模式。未配置时沿用 `tools.enable_run_code`，显式设置模式后以模式为准。
 
 | 模式 | 外层工具 |
 | --- | --- |
 | `off` | 保留原有工具，关闭 `run_code`。 |
 | `coexist` | 开启 `run_code`，保留全部外层工具。 |
-| `hide_readonly` | 将本轮可用的 `web_search`、`web_extract`、`read_file`、`search_files`、`glob`、`grep` 转到脚本内调用。 |
-| `hide_all_eligible` | 可用快捷工具和已发现且支持脚本调用的 MCP 工具均在脚本内调用。发现、交互和其他只能直调的工具保留在外层。 |
+| `hide_all` | 可用快捷工具和已发现且支持脚本调用的 MCP 工具均在脚本内调用。发现、交互和其他只能直调的工具保留在外层。 |
 
-隐藏模式下，`run_code` 的说明会列出本轮转入脚本的工具。全隐藏模式始终拒绝直接调用这些工具。
-在 `hide_readonly` 模式下，`tools.run_code_direct_call_policy` 默认值 `strict` 会拒绝误直调并提示脚本写法。
-选用 `remind` 时，按原流程执行并提醒模型，在响应轨迹记录 `direct_call_fallback`。
-两种策略均沿用原权限。缺少 QuickJS 时不会隐藏工具。
+`hide_all` 模式下，`run_code` 的说明会列出本轮转入脚本的工具，并始终拒绝直接调用这些工具、提示脚本写法。
+两种启用模式均沿用原权限。缺少 QuickJS 时不会隐藏工具。
 `todo_write`、`memory_write` 和三个 Obsidian 笔记工具复用当前会话的后端，串行执行。
 
 ### 多 LLM 提供商

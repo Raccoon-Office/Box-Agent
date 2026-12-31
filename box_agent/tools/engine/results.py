@@ -129,7 +129,6 @@ class ToolResultPipelineInput:
     commit_result: Callable[[Message, ToolCallResult, int], None] | None = None
     hook_text_modified: bool = False
     child_web_results: Sequence[dict[str, Any]] = ()
-    direct_call_fallback: str | None = None
     executed: bool = False
     correction_observer: Callable[[str, ToolResult, str | None, str, dict, bool], CorrectionNotice | None] | None = None
     parent_tool_call_id: str | None = None
@@ -420,9 +419,6 @@ def prepare_delivery(
         # Attach to the bounded model copy only. Large stdout can itself become a file.
         receipt = _child_web_receipt(pipeline_input)
         tool_message = tool_message.model_copy(update={"content": f"{tool_message.content}\n{receipt}"})
-    if pipeline_input.direct_call_fallback and not hook_text_modified:
-        reminder = f"<system-reminder>Next time use run_code with {pipeline_input.direct_call_fallback}.</system-reminder>"
-        tool_message = tool_message.model_copy(update={"content": f"{tool_message.content}\n{reminder}"})
     event_metadata = dict(
         tool_call_id=pipeline_input.tool_call_id,
         tool_name=pipeline_input.tool_name,
@@ -556,8 +552,6 @@ def finish_tool_result(
     if pipeline_input.parent_tool_call_id is not None:
         trace_data.update(parent_tool_call_id=pipeline_input.parent_tool_call_id,
                           executed=pipeline_input.executed)
-    if pipeline_input.direct_call_fallback:
-        trace_data["direct_call_fallback"] = True
     if type(getattr(result, "exit_code", None)) is int:
         trace_data["exit_code"] = result.exit_code
     if pipeline_input.parallel or pipeline_input.parent_tool_call_id is not None:

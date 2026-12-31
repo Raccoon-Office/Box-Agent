@@ -1063,10 +1063,6 @@ class DefaultToolEngine:
             hook_text_modified=bool(text_resolution and text_resolution.modified) or suppressed,
             child_web_results=call.child_web_results,
             child_images=call.child_images,
-            direct_call_fallback=(
-                prepared.script_routes.get(call.name)
-                if child_scope is None and call.executed and prepared.allow_direct_fallback else None
-            ),
             correction_observer=context.correction_observer, executed=call.executed,
         )
         if child_scope is None:
@@ -1329,7 +1325,7 @@ class DefaultToolEngine:
                 normalized = prepared.canonicalize_calls([original])[0]
             name, arguments = normalized.function.name, normalized.function.arguments
             # Apply routing only to model calls, after canonicalizing aliases and refs.
-            if not resolution_error and not prepared.allow_direct_fallback and name in prepared.script_routes:
+            if not resolution_error and name in prepared.script_routes:
                 resolution_error = f"Use run_code with {prepared.script_routes[name]} instead of calling {name} directly."
             deduplicate = prepared.allows_batch_deduplication(name)
             signature = (

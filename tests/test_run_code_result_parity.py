@@ -103,7 +103,7 @@ async def test_script_and_direct_tool_persist_same_full_capture(tmp_path, exit_c
     assert sources[0] == sources[1] and "PARITY_MARKER" in sources[0]
 
 
-@pytest.mark.parametrize("mode", ['coexist', 'hide_readonly', 'hide_all_eligible'])
+@pytest.mark.parametrize("mode", ['coexist', 'hide_all'])
 async def test_todos_only_run_as_native_calls_and_emit_their_real_snapshots(tmp_path, mode):
     store = TodoStore()
     tools = {tool.name: tool for tool in (RunCodeTool(exposure_mode=mode), TodoReadTool(store), TodoWriteTool(store))}

@@ -777,9 +777,7 @@ def _workspace_tool_registrations(
         from .run_code import RunCodeTool, quickjs_available
 
         if quickjs_available():
-            yield "run_code", lambda: RunCodeTool(
-                exposure_mode=mode, direct_call_policy=getattr(config.tools, "run_code_direct_call_policy", "strict"),
-            )
+            yield "run_code", lambda: RunCodeTool(exposure_mode=mode)
         else:
             _out("Skipping run_code: install the run-code extra with Python 3.11+")
 

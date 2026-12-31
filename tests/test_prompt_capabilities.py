@@ -260,11 +260,10 @@ def test_excel_instructions_stay_in_the_tool_and_skill():
 @pytest.mark.parametrize("mode,worker,version", [
     ("off", True, 2),
     ("coexist", True, 2),
-    ("hide_readonly", True, 2),
-    ("hide_all_eligible", False, 2),
-    ("hide_all_eligible", True, 1),
-    ("hide_all_eligible", True, 2),
-    ("hide_all_eligible", True, 3),
+    ("hide_all", False, 2),
+    ("hide_all", True, 1),
+    ("hide_all", True, 2),
+    ("hide_all", True, 3),
 ])
 async def test_session_tool_guidance_matches_quickjs_schema(tmp_path, monkeypatch, mode, worker, version):
     from box_agent.tools import run_code
@@ -289,7 +288,7 @@ async def test_session_tool_guidance_matches_quickjs_schema(tmp_path, monkeypatc
         step = engine.prepare_tools()
         outer = {d.name for d in step.definitions}
         enabled = worker and mode != "off"
-        hidden = enabled and mode == "hide_all_eligible"
+        hidden = enabled and mode == "hide_all"
         assert ("run_code" in outer) == enabled
         assert ("read_file" in outer) == (not enabled or mode == "coexist")
         assert ("write_file" in outer) == (not hidden)
@@ -360,7 +359,7 @@ async def test_session_tool_guidance_matches_quickjs_schema(tmp_path, monkeypatc
 def test_hidden_prompt_requires_registered_runner_and_keeps_sandbox_separate(tmp_path):
     from box_agent.session_assembly import build_session_prompt
 
-    config = Config(llm={"api_key": "test"}, agent={}, tools={"run_code_exposure_mode": "hide_all_eligible"})
+    config = Config(llm={"api_key": "test"}, agent={}, tools={"run_code_exposure_mode": "hide_all"})
     template = (Config.get_bundled_config_dir() / "system_prompt.md").read_text(encoding="utf-8")
     names = frozenset({"execute_code", "bash", "read_file", "write_file"})
 
@@ -399,7 +398,7 @@ async def test_hidden_prompt_follows_discovery_for_web_and_local_tools(tmp_path,
     )
     # Host-supplied runner. Only local discovery runs, without contacting an MCP server.
     tools = [
-        RunCodeTool(exposure_mode="hide_all_eligible"),
+        RunCodeTool(exposure_mode="hide_all"),
         MCPTool("web_extract", "extract", {}, object(), server_name="box-agent-web-extract"),
         MCPTool("mcp__docs__lookup", "lookup", {}, object(), server_name="docs", remote_name="lookup"),
         JsonlQueryTool(str(tmp_path)), ExtractEmailAttachmentTool(str(tmp_path)),
@@ -475,7 +474,7 @@ def test_hidden_guidance_and_examples_follow_available_tools(tmp_path):
     )
     assert "`get_skill`" in prompt and "`read_file`" in prompt
     assert all(name not in prompt for name in ("bash", "tool_search", "edit_file", "search_files"))
-    tools = [RunCodeTool(exposure_mode="hide_all_eligible"), ReadTool(str(tmp_path), False),
+    tools = [RunCodeTool(exposure_mode="hide_all"), ReadTool(str(tmp_path), False),
              EditTool(str(tmp_path)), BashTool(workspace_dir=str(tmp_path))]
     engine = DefaultToolEngine(tools={tool.name: tool for tool in tools})
     for available in ({"read_file"}, {"bash"}, {"edit_file"}, {"bash", "edit_file"}, set()):

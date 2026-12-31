@@ -915,7 +915,7 @@ decision, read those entries together.
 
 | Area | Affected paths or keywords | Current effective decision | Relationship | Details |
 | --- | --- | --- | --- | --- |
-| Monty tools | `run_code`, `ChildToolScope`, `ToolResult` | Preserve the native contract for script calls. | Extends `b16ad0b5`. | [Tool contract](#2026-12-28--monty-tool-contract) |
+| QuickJS tools | `run_code`, `ChildToolScope`, `ToolResult` | Preserve the native contract for script calls. | Extends `b16ad0b5`. | [Tool contract](#2026-12-28--quickjs-tool-contract) |
 | Tool concurrency | `is_concurrency_safe`, `tools/engine/` | Group compatible neighbors and commit in order. | Separates read concurrency from plugin offers. | [Concurrent tool groups](#2026-12-25--concurrent-tool-groups) |
 | Execution receipts | `report_execution_result`, `ExecutionReview` | Offer the report directly and keep outcome-specific evidence and correction limits. | Extends [execution receipts](#2026-12-22--execution-receipts). | [Native execution reports](#2026-12-29--native-execution-reports) |
 | Cloud standard plugins v1 | `standard_plugin_cloud.py`, `standardPluginCloud`, `standardCloudFailure` | Launch from a verified copy; match the activation before reporting readiness or failure. | Extends user resources; paired rollout and withdrawal required. | [Cloud projection v1](../integration/acp-sdk-0.12.md#云端标准插件-v1), [rollout](#standard-plugin-import-and-live-updates) |

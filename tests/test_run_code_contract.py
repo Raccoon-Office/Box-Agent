@@ -63,7 +63,7 @@ async def test_unregistered_shortcut_uses_public_schema_and_all_result_channels(
     target = SampleTool()
     target.script_description = "Use the program's result directly."
     assert target.name not in SHORTCUTS
-    tools = {target.name: target, "run_code": RunCodeTool(exposure_mode="hide_all_eligible")}
+    tools = {target.name: target, "run_code": RunCodeTool(exposure_mode="hide_all")}
     view, = DefaultToolEngine(tools=tools).prepare_tools().definitions
     for params in (view.to_schema()["input_schema"], view.to_openai_schema()["function"]["parameters"]):
         help_text = params["properties"]["code"]["description"]
@@ -126,7 +126,7 @@ async def test_mixed_images_keep_source_and_only_anchor_inspections(tmp_path, in
     from box_agent.llm.openai_client import OpenAIClient
 
     (tmp_path / "blue.png").write_bytes(base64.b64decode(image_block("blue")["data"]))
-    tools = [RunCodeTool(exposure_mode="hide_all_eligible"), SampleTool(),
+    tools = [RunCodeTool(exposure_mode="hide_all"), SampleTool(),
              ImageInspectionTool(None, str(tmp_path), native_supported=True)]
     calls = ['console.log(await tools.sample({mode: "text"}))',
              'await tools.inspect_images({image_paths: ["blue.png"], question: "what color?"})']
@@ -156,7 +156,7 @@ async def test_mixed_images_keep_source_and_only_anchor_inspections(tmp_path, in
 
 
 @requires_quickjs
-@pytest.mark.parametrize("mode", ["coexist", "hide_readonly", "hide_all_eligible"])
+@pytest.mark.parametrize("mode", ["coexist", "hide_all"])
 async def test_independent_repls_keep_native_code_and_session_boundary(tmp_path, mode):
     runtime = SimpleNamespace(cua_service=None, invalidate_user_target=lambda: None, reset=AsyncMock(),
                               execute=AsyncMock(return_value=ToolResult(
@@ -239,7 +239,7 @@ async def test_generated_path_from_model_context_and_native_file_receipt(tmp_pat
     reply = await run(tmp_path, f"""
 const result = await tools.generate_image({{prompt: "tree", output_path: "tree.png", publish_artifact: {json.dumps(publish)}}});
 return JSON.parse(result).rel_path;
-""", tools={"generate_image": generator, "run_code": RunCodeTool(exposure_mode="hide_all_eligible")})
+""", tools={"generate_image": generator, "run_code": RunCodeTool(exposure_mode="hide_all")})
     assert reply.success, reply.error
     assert reply.content.strip() == "tree.png"
     assert (tmp_path / "tree.png").read_bytes() == PNG_BYTES
@@ -250,7 +250,7 @@ return JSON.parse(result).rel_path;
 @requires_quickjs
 async def test_acknowledged_mcp_reference_keeps_model_context_and_image(tmp_path, monkeypatch):
     docs = document_tools()
-    docs.tools["run_code"] = RunCodeTool(exposure_mode="hide_all_eligible")
+    docs.tools["run_code"] = RunCodeTool(exposure_mode="hide_all")
     ref = await document_reference(docs)
     invoke = AsyncMock(return_value=ToolResult(
         success=True, content="display", model_context='{"title":"report"}',
@@ -296,7 +296,7 @@ async def test_new_tool_file_receipt_respects_replacement_and_survives_later_fai
 
 
 async def _discover_hidden(docs, *names):
-    docs.tools["run_code"] = RunCodeTool(exposure_mode="hide_all_eligible")
+    docs.tools["run_code"] = RunCodeTool(exposure_mode="hide_all")
     engine = DefaultToolEngine(tools=docs.tools, tool_exposure=docs.manager)
     engine.prepare_tools()
     found = await docs.search.invoke(
@@ -353,7 +353,7 @@ async def test_failed_video_keeps_the_native_diagnostic_in_a_catchable_error(tmp
     native = await run(tmp_path, "", direct=direct, tools=tools, model_replies=messages)
     assert not native.success
     tools[video.name] = make_video_tool(tmp_path, proxy_llm_resolver=lambda: None)
-    tools["run_code"] = RunCodeTool(exposure_mode="hide_all_eligible")
+    tools["run_code"] = RunCodeTool(exposure_mode="hide_all")
     reply = await run(tmp_path, """
 try {
     await tools.read_video({path: "clip.mp4", instruction: "Read"})
@@ -398,7 +398,7 @@ try {
 @pytest.mark.parametrize("fail", [False, True])
 async def test_child_agent_handoff_recognizes_completed_writes_without_artifact_detection(tmp_path, fail):
     tools = {"write_file": WriteTool(str(tmp_path), allow_full_access=False),
-             "run_code": RunCodeTool(exposure_mode="hide_all_eligible")}
+             "run_code": RunCodeTool(exposure_mode="hide_all")}
     code = 'await tools.write_file({path: "doc.txt", content: "saved"})'
     reply = await run(tmp_path, code + ('\nthrow Error("test error")' if fail else ""), tools=tools, artifact_detection_enabled=False)
     assert reply.success is not fail
@@ -503,7 +503,7 @@ def test_interactive_tools_stay_outside_timed_programs_only_while_confirmation_i
 
     image = GenerateImageTool(workspace_dir=str(tmp_path), api_key="",
                               endpoint="https://image.xiaohuanxiong.com/v1/images/generations")
-    tools = {image.name: image, "run_code": RunCodeTool(exposure_mode="hide_all_eligible")}
+    tools = {image.name: image, "run_code": RunCodeTool(exposure_mode="hide_all")}
     engine = DefaultToolEngine(tools=tools)
     assert image.name in engine.prepare_tools().script_routes
     token = confirmation.set(AsyncMock())
@@ -525,7 +525,7 @@ async def test_user_browser_keeps_its_own_tab_receipt_in_full_hiding(tmp_path):
     from tests.test_browser_policy_followup import Gateway, tool
 
     target = tool("user_browser_read_page", Gateway())
-    runner = RunCodeTool(exposure_mode="hide_all_eligible")
+    runner = RunCodeTool(exposure_mode="hide_all")
     engine = DefaultToolEngine(tools={target.name: target, runner.name: runner})
     assert target.name not in engine.prepare_tools().script_routes
     llm = RecordingLLM([ToolCall(id="page", type="function", function=FunctionCall(

@@ -165,28 +165,23 @@ Use `run_in_background: true` for long commands. A foreground command can also
 move to the background if the Bash wait limit is reached before the script deadline.
 In either case, pass the returned `job_id` to `job_output` or `job_kill`.
 
-In `coexist` and `hide_all_eligible`, JavaScript execution has a 60-second limit.
+JavaScript execution has a 60-second limit.
 The overall `timeout` includes tool waits and defaults to 360 seconds, capped at 600.
 Waiting for permission approval pauses the overall timer.
 
-For exposure experiments, set `tools.run_code_exposure_mode`. If omitted,
+Configure exposure via `tools.run_code_exposure_mode`. If omitted,
 `tools.enable_run_code` retains its original behavior. An explicit mode overrides it.
 
 | Mode | Direct calls |
 | --- | --- |
 | `off` | Keep the normal tools without `run_code`. |
 | `coexist` | Add `run_code` and keep all direct tools. |
-| `hide_readonly` | Route available `web_search`, `web_extract`, `read_file`, `search_files`, `glob` and `grep` through scripts. |
-| `hide_all_eligible` | Route available shortcuts and eligible discovered MCP tools through scripts. Keep discovery, control and other direct-only tools outside. |
+| `hide_all` | Route available shortcuts and eligible discovered MCP tools through scripts. Keep discovery, control and other direct-only tools outside. |
 
-Full hiding always rejects direct calls
-to script-only tools. In `hide_readonly`,
-`tools.run_code_direct_call_policy` defaults to `strict`, which rejects a direct
-call and shows the script syntax. `remind` allows normal execution, adds a
-reminder and records `direct_call_fallback` in the response trace. Neither
-mode grants new permissions. Without the QuickJS worker, no tools are hidden.
-State updates through `todo_write`, `memory_write` and the three Obsidian note
-tools are serial and use the session's registered backends.
+`hide_all` always rejects direct calls to script-only tools and shows the script
+syntax. Neither mode grants new permissions. Without the QuickJS worker, no tools
+are hidden. State updates through `todo_write`, `memory_write` and the three
+Obsidian note tools are serial and use the session's registered backends.
 
 ### Multi-Provider LLM
 
