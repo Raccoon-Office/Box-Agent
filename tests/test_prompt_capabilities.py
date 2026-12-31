@@ -294,9 +294,9 @@ async def test_session_tool_guidance_matches_quickjs_schema(tmp_path, monkeypatc
         assert ("read_file" in outer) == (not enabled or mode == "coexist")
         assert ("write_file" in outer) == (not hidden)
         assert ("## 工具调用" in prompt) == hidden
-        assert ("独立调用尽量同一次响应发出" in prompt) == (not hidden)
+        assert ("能同时做的就同时做" in prompt) == (not hidden)
         assert "依赖前一步结果、写同一文件或复用同一 Python 内核时，等前一步完成" in prompt
-        assert ("run_in_background=true" in prompt) == (not hidden)
+        assert ("（`run_in_background=true`）" in prompt) == (not hidden)
         assert ("run_in_background: true" in prompt) == hidden
         assert ('lifetime: "runtime"' in prompt) == hidden
         assert ("lifetime=runtime" in prompt) == (not hidden)

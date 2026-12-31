@@ -9,7 +9,7 @@ from unittest.mock import AsyncMock
 import httpx
 import pytest
 
-from box_agent.events import SubAgentEvent, ToolCallResult
+from box_agent.events import ToolCallResult
 from box_agent.kernel.hook_types import ResultTextDecision
 from box_agent.plugins.hooks import HookSpec
 from box_agent.plugins.repl.tools import ReplTool
@@ -21,7 +21,7 @@ from box_agent.tools.engine.nested import SHORTCUTS
 from box_agent.tools.file_tools import WriteTool
 from box_agent.tools.image_generation_tool import GenerateImageTool
 from box_agent.tools.image_inspection_tool import ImageInspectionTool
-from box_agent.tools.local_tool_exposure import event_reports_file_change
+from box_agent.tools.file_change_receipts import committed_file_changes
 from box_agent.tools.mcp_config_tool import McpConfigTool
 from box_agent.tools.run_code import RunCodeTool
 from box_agent.tools.schedule_tool import CreateScheduledTaskTool
@@ -292,7 +292,7 @@ async def test_new_tool_file_receipt_respects_replacement_and_survives_later_fai
     handoff = SubAgentHandoff()
     handoff.observe(reply)
     assert handoff.artifacts == ({} if filtered else {"example.txt": "a" * 64})
-    assert event_reports_file_change(SubAgentEvent("outer", "test", reply)) is not filtered
+    assert any(committed_file_changes(reply.raw_output)) is not filtered
 
 
 async def _discover_hidden(docs, *names):
@@ -406,7 +406,7 @@ async def test_child_agent_handoff_recognizes_completed_writes_without_artifact_
     handoff = SubAgentHandoff()
     handoff.observe(reply)
     assert handoff.artifacts == {"doc.txt": reply.raw_output["file_changes"][0]["after_sha256"]}
-    assert event_reports_file_change(SubAgentEvent("outer", "test", reply))
+    assert any(committed_file_changes(reply.raw_output))
 
 
 @requires_quickjs
@@ -494,7 +494,7 @@ def test_handoff_ignores_malformed_file_receipts():
     handoff = SubAgentHandoff()
     handoff.observe(reply)
     assert not handoff.artifacts
-    assert not event_reports_file_change(SubAgentEvent("outer", "test", reply))
+    assert not any(committed_file_changes(reply.raw_output))
 
 
 @requires_quickjs

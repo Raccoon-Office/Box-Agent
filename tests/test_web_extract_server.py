@@ -213,7 +213,7 @@ async def test_verification_handoff_survives_mcp_and_agent_wrapper(monkeypatch):
         )
         wrapped = await wrapper.invoke(arguments)
         assert wrapped.success is False
-        assert wrapped.error_kind is None  # A matching server name alone is insufficient.
+        assert wrapped.error_kind == "internal"  # A matching server name alone is insufficient.
         assert "WEB_VERIFICATION_REQUIRED:" in wrapped.error
         assert "take over" in wrapped.error
         managed = MCPTool(
@@ -224,7 +224,7 @@ async def test_verification_handoff_survives_mcp_and_agent_wrapper(monkeypatch):
         assert not trusted.success and trusted.error_kind == "business"
         assert trusted.error == wrapped.error
         denied = await managed.invoke({"url": "https://localhost/"})
-        assert not denied.success and denied.error_kind is None
+        assert not denied.success and denied.error_kind == "internal"
 
 
 @pytest.fixture

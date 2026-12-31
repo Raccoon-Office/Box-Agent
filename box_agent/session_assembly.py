@@ -811,7 +811,10 @@ def _compose_session_prompt(
                 "{SANDBOX_INFO}": build_sandbox_info_prompt(
                     available_tools, script_first=script_first,
                 ) if sandbox_mode else "",
-                "{FILE_DELIVERY_INFO}": build_file_delivery_prompt(available_tools, script_first=script_first),
+                "{FILE_DELIVERY_INFO}": (
+                    build_file_delivery_prompt(available_tools, script_first=True)
+                    if script_first else build_file_delivery_prompt(available_tools)
+                ),
             },
             segments=(build_project_workspace_mode_prompt(available_tools)
                       if session_mode == "code_agent" else None,),

@@ -244,8 +244,7 @@ async def test_read_and_glob_reject_unknown_options_like_direct_calls(tmp_path, 
     code = f"await tools.{name}({json.dumps(arguments)})"
     nested = await run(tmp_path, code, tools=tools)
     assert not direct.success and not nested.success
-    expected = "unexpected keyword argument 'with_meta'" if name == "read_file" else "INVALID_TOOL_ARGUMENTS"
-    assert expected in direct.error and expected in nested.error
+    assert "INVALID_TOOL_ARGUMENTS" in direct.error and "INVALID_TOOL_ARGUMENTS" in nested.error
     assert "with_meta" in direct.error and "with_meta" in nested.error
 
 
@@ -3633,14 +3632,14 @@ async def test_non_callable_expressions_keep_type_error_without_guessing_the_rou
 
 @requires_quickjs
 async def test_v3_tools_call_distinguishes_direct_undiscovered_and_routed_outer_tools(tmp_path):
-    from box_agent.tools.execution_result_tool import ReportExecutionResultTool
+    from box_agent.tools.mcp_config_tool import McpConfigTool
     from box_agent.tools.publish_artifact_tool import PublishArtifactTool
 
     docs = document_tools(version=3)
     docs.tools["run_code"] = RunCodeTool(exposure_mode="hide_all_eligible")
     docs.tools["read_file"] = ReadTool(str(tmp_path), False)
     docs.tools["publish_artifact"] = PublishArtifactTool(tmp_path)
-    docs.tools["report_execution_result"] = ReportExecutionResultTool()
+    docs.tools["mcp_config"] = McpConfigTool()
 
     opts = dict(tools=docs.tools, tool_exposure_manager=docs.manager)
     direct_via_call = await run(
@@ -3662,7 +3661,7 @@ async def test_v3_tools_call_distinguishes_direct_undiscovered_and_routed_outer_
 
     undiscovered = await run(
         tmp_path,
-        'await tools.call("report_execution_result", {outcome: "completed"});',
+        'await tools.call("mcp_config", {action: "list"});',
         **opts,
     )
     assert not undiscovered.success
@@ -3670,21 +3669,21 @@ async def test_v3_tools_call_distinguishes_direct_undiscovered_and_routed_outer_
     assert "outer tool" not in undiscovered.error
 
     search_res = await docs.search.invoke(
-        {"tool_names": ["report_execution_result"]},
-        context=ToolInvocationContext(parent_tool_call_id="search-rer"),
+        {"tool_names": ["mcp_config"]},
+        context=ToolInvocationContext(parent_tool_call_id="search-mcp-config"),
     )
     assert search_res.success, search_res.error
-    docs.manager.record_search_result("search-rer", search_res.content)
+    docs.manager.record_search_result("search-mcp-config", search_res.content)
     docs.manager.acknowledge_search_results([Message(
-        role="tool", name="tool_search", tool_call_id="search-rer", content=search_res.content,
+        role="tool", name="tool_search", tool_call_id="search-mcp-config", content=search_res.content,
     )])
     routed = await run(
         tmp_path,
-        'await tools.call("report_execution_result", {outcome: "completed"});',
+        'await tools.call("mcp_config", {action: "list"});',
         **opts,
     )
     assert not routed.success and "CHILD_TOOL_UNAVAILABLE" in routed.error
-    assert "call report_execution_result via call_tool outside run_code." in routed.error
+    assert "call mcp_config via call_tool outside run_code." in routed.error
 
 
 @requires_quickjs
@@ -4065,7 +4064,8 @@ async def test_full_hiding_search_and_dispatch_agree_for_mixed_hits(tmp_path):
     local = _InventoryLookup()
     local.name = "extract_email_attachment"
     host = _InventoryLookup()
-    host.name = "report_execution_result"
+    host.name = "mcp_config"
+    host.allow_in_run_code = False
     docs.tools.update({t.name: t for t in (local, host)})
     engine = DefaultToolEngine(tools=docs.tools, tool_exposure=docs.manager)
     before = engine.prepare_tools()

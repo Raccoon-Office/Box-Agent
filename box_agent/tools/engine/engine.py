@@ -56,7 +56,7 @@ from ..todo_tool import TodoReview
 from ..execution_result_tool import EXECUTION_RESULT_TOOL_NAME, ExecutionReview, ReportExecutionResultTool
 from ..file_change_receipts import persist_file_change
 from ..delegated_budget import DelegatedBudget, bind_budgets, current_budgets
-from ..local_tool_exposure import PLANNING_TOOL_NAMES, WORKSPACE_MUTATING_TOOLS
+from ..local_tool_exposure import PLANNING_TOOL_NAMES
 from ..sub_agent_capabilities import DELEGATION_TOOLS, MAX_DELEGATION_DEPTH, active_delegation, delegation_depth
 from ..bash_tool import BashTool
 from ..jupyter_tool import JupyterSandboxTool
@@ -154,7 +154,7 @@ class DefaultToolEngine:
         """Prepare the model's definitions without copying tool instances."""
         if self._tool_exposure is not None and getattr(self._tool_exposure, "stable_prefix", False):
             self._tool_exposure._live_candidates = lambda tools=self._tools: tools
-        return prepare_tools(
+        prepared = prepare_tools(
             self._tools.values(), excluded=self._excluded_tools,
             tool_exposure=self._tool_exposure,
             is_tool_visible=(
@@ -167,6 +167,7 @@ class DefaultToolEngine:
             from ..run_code import describe_run_code
 
             prepared = describe_run_code(prepared)
+        return prepared
 
     async def aconfigure_run(self, context: ToolRunContext, options: ToolExecutionOptions) -> None:
         # A pause requested before startup must take effect before dispatching file work.
@@ -767,9 +768,11 @@ class DefaultToolEngine:
         call.parallel = self._concurrency_safe(call)
         start = self._start_call(call, prepared, control, summary, search)
         async with scope.schedule(call, start):
-            if (call.name in WORKSPACE_MUTATING_TOOLS and call.allowed and self._options.artifact_detection_enabled
-                    and self._context.workspace_dir):
-                call.before_files = _snapshot_workspace_signatures(self._context.workspace_dir)
+            if (call.allowed and self._options.artifact_detection_enabled
+                    and self._context.workspace_dir and _needs_workspace_diff(call)):
+                call.before_files = await _discover_files(
+                    _snapshot_workspace_signatures, self._context.workspace_dir,
+                )
             result = ToolResult(success=False, error="Child invocation interrupted")
             request = self._request(call, prepared)
             # Script calls belong to this agent. Keep inherited quotas, reserving
@@ -1110,7 +1113,8 @@ class DefaultToolEngine:
                 artifacts = list(call.child_artifacts.values())
             for artifact in artifacts:
                 yield artifact
-        elif call.executed and (call.name in WORKSPACE_MUTATING_TOOLS or result._artifact_evidence_files
+        elif call.executed and (_needs_workspace_diff(call) or call.name in _RECEIPT_TOOLS
+                                or result._artifact_evidence_files
                                 or (result.raw_output or {}).get("file_changes_version") == 2
                                 or (result.raw_output or {}).get("type") in {"artifact", "intermediate_asset"}):
             artifacts, after = await self._collect_artifacts(
