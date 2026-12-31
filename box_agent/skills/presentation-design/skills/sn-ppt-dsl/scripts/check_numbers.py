@@ -47,6 +47,13 @@ _PART_WHOLE = re.compile(
     rf"(?<![\d.,])({_NUMBER})[ \t]*([a-zA-Z]{{1,12}}|[\u4e00-\u9fff]{{1,5}})[ \t]*[,，]?[ \t]*"
     rf"占[ \t]*({_NUMBER})[ \t]*\2[ \t]*的[ \t]*{_PERCENT}"
 )
+# A trailing quantity can be just one component of a measurement or a group total.
+_SHARE_COMPONENT_PREFIX = re.compile(
+    r"(?:各(?:有|为)?|分别(?:有|为)?|每(?:组|批|人|项)|"
+    r"\d[ \t]*(?:[a-zA-Z]{1,12}|小时|分钟|天|时|分|公顷|[平立]方米|公里|千米|米|升|千克|公斤|吨|斤|元|万|亿)"
+    r"(?:[ \t]*[零又])?|"
+    r"\d[ \t]*[\u4e00-\u9fffA-Za-z]{1,12}[ \t]*(?:和|与|及|加上|、))$"
+)
 _DIVISION = re.compile(
     rf"(?<![\d.,])({_NUMBER})[ \t]*([\u4e00-\u9fff]{{0,3}})[ \t]*÷[ \t]*"
     rf"({_NUMBER})[ \t]*([\u4e00-\u9fff]{{0,3}})(?![\d.\u4e00-\u9fff])"
@@ -74,7 +81,8 @@ def _division_conflicts(text: str) -> Iterator[str]:
         for claim in _PART_WHOLE.finditer(text):
             before = text[max(0, claim.start() - 32):claim.start()].rstrip(" \t")
             after = text[claim.end():claim.end() + 32].lstrip(" \t")
-            if (before.endswith(_SHARE_QUALIFIERS + tuple("+＋−-×*/÷=<>≤≥≈～~") + ("至多",))
+            if (_SHARE_COMPONENT_PREFIX.search(before)
+                    or before.endswith(_SHARE_QUALIFIERS + tuple("+＋−-×*/÷=<>≤≥≈～~") + ("至多",))
                     or after.startswith(tuple("+＋−-×*/÷～~至到") + ("以上", "以下"))):
                 continue
             if issue := _rate_issue(claim[1], claim[3], claim[4]):

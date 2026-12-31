@@ -364,7 +364,30 @@ def test_explicit_share_uses_only_its_own_operands_and_saved_notes(tmp_path):
     assert path.read_bytes() == before
 
 
+def test_compound_shares_do_not_trigger_corrections_in_either_pptx_mode(tmp_path):
+    deck = Presentation()
+    slide = deck.slides.add_slide(deck.slide_layouts[6])
+    slide.shapes.add_textbox(0, 0, Inches(8), Inches(1)).text = (
+        "培训时长 1 小时 30 分钟，占 120 分钟的 75%。\n用地 1 公顷 500 平方米，占 15000 平方米的 70%。"
+    )
+    slide.notes_slide.notes_text_frame.text = "A、B 两组各 25 人，占 100 人的 50%。"
+    path = tmp_path / "compound.pptx"
+    deck.save(path)
+    assert "PASSED" in invoke(tmp_path, QUICK, path, "--readback")
+    assert json.loads(invoke(tmp_path, DSL / "dsl.py", "verify", path))["number_review"]["status"] == "no_conflicts"
+
+
 @pytest.mark.parametrize("text, expected", [
+    ("培训1小时30分钟，占120分钟的75%", None),
+    ("培训1小时零30分钟，占120分钟的75%", None),
+    ("培训1小时又30分钟，占120分钟的75%", None),
+    ("用地1公顷500平方米，占15000平方米的70%", None),
+    ("A、B两组各25人，占100人的50%", None),
+    ("两批分别为20人和30人，占100人的50%", None),
+    ("1 kg 500 g 占 2000 g 的 75%", None),
+    ("1升500毫升，占2000毫升的75%", None),
+    ("2025年完成27人，占36人的70%", "75%"),
+    ("1小时30分钟，占120分钟的75%。完成27人，占36人的70%", "75%"),
     ("气体 1 升，占 3 升的 33.3%。", None),
     ("气体 1 升，占 3 升的 44.4%。", "33.3%"),
     ("12千克，占0千克的60%", "分母为零"),
