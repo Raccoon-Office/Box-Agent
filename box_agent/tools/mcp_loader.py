@@ -126,6 +126,7 @@ from .browser_tool_names import (
 from .mcp_bootstrap import is_default_hosted_search_url
 from .background_delegation import AUTO_DISPATCH, BACKGROUND
 from .plugin_progress import PROGRESS, progress_scope, register_channels
+from .plugin_variants import VARIANTS, launch_variants, offer_variants
 from .mcp_apps import (
     MCP_APP_MODEL_GUIDANCE,
     MCPAppsClientSession, McpAppError, UI_MIME_TYPE, bounded_json,
@@ -1032,6 +1033,7 @@ class MCPTool(Tool):
         self._standard_source = None
         self.progress_channels: dict[tuple[str, str, str], int] = {}
         self.standard_aux_pane = False
+        self.standard_composer_skills: set[str] = set()
         if (standard_definition and standard_definition.standard_package
                 and STANDARD_TOOL_NAME.fullmatch(self._remote_name)):
             package = standard_definition.standard_package
@@ -1039,6 +1041,9 @@ class MCPTool(Tool):
                                     "server": server_name, "tool": self._remote_name}
             if (standard_definition.owner == "standard-plugin" and standard_definition.name == server_name
                     and standard_definition.standard_cloud is None):
+                self.standard_composer_skills = {
+                    slot["skill"] for slot in package["slots"] if slot["type"] == "composer_toggle"
+                }
                 self._standard_source = self.standard_app_source(
                     standard_definition.source_path, standard_definition.fingerprint, self.standard_plugin,
                 )
@@ -1426,10 +1431,17 @@ class MCPTool(Tool):
                     and isinstance(self._mcp_descriptor.get("_meta"), dict)
                     and self._mcp_descriptor["_meta"].get(PROGRESS) is True
                 )
+                variant_offer = None
                 if local_progress:
                     call_options["meta"] = {
                         PROGRESS: {"version": 1, "scope": progress_scope(self.standard_binding, model_context)},
                     }
+                    if self._mcp_descriptor["_meta"].get(VARIANTS) is True:
+                        variant_offer = offer_variants(self, model_context)
+                        if variant_offer and variant_offer.get("duplicate"):
+                            return ToolResult(success=False, error="The comparison was already requested. Follow the existing card.")
+                        if variant_offer:
+                            call_options["meta"][VARIANTS] = variant_offer
                     if model_context.activity is not None and self._mcp_descriptor["_meta"].get(BACKGROUND) is True:
                         call_options["meta"][PROGRESS]["background"] = True
                         if self._mcp_descriptor["_meta"].get(AUTO_DISPATCH) is True:
@@ -1525,11 +1537,19 @@ class MCPTool(Tool):
             if app_call and deadline.result is not None:
                 result = deadline.result
                 awaiting_session_reply = None
+            variants = None
             if local_progress and not getattr(result, "isError", False):
                 register_channels(self, model_context, getattr(result, "meta", None))
+                if variant_offer and isinstance(getattr(result, "meta", None), dict):
+                    # Keep private task prompts out of the persisted card.
+                    variants = result.meta.pop(VARIANTS, None)
+                    if isinstance(variants, dict) and variants.get("id") == variant_offer["id"]:
+                        result.meta[VARIANTS] = {"id": variants["id"]}
             host_only_result = mcp_app_result_is_host_only(self)
             try:
-                await acapture_mcp_app_result(self, result)
+                captured = await acapture_mcp_app_result(self, result)
+                if captured and variants:
+                    launch_variants(self, call_options["meta"][PROGRESS]["scope"], variants)
             except Exception as capture_error:
                 # The remote operation already ran. A failed optional UI handoff
                 # must not turn it into a retryable business failure.

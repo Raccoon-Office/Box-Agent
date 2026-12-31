@@ -28,6 +28,7 @@ from box_agent.kernel.hook_types import copy_data
 from box_agent.plugins.standard_package import STANDARD_TOOL_NAME
 from box_agent.session_log import run_session_write
 from box_agent.tools.base import ToolInvocationContext
+from box_agent.tools.plugin_variants import VARIANTS, saved_variants
 from box_agent.tools.model_tool_context import set_model_tool_context, reset_model_tool_context
 from box_agent.tools.mcp_app_followup import McpAppFollowupTool, McpAppObservations, model_observation
 
@@ -549,6 +550,9 @@ class McpAppsACP:
                           **_standard_app_fields(snapshot)}
                 if binding is None:
                     result["readOnly"] = True
+                    meta = snapshot["result"].get("_meta")
+                    if isinstance(meta, dict) and VARIANTS in meta:
+                        result["result"] = saved_variants(snapshot, state.agent.session_log._active_events())
                 elif params.get("retryConnection") is True and used_connection_retry:
                     result["retryConnectionUsed"] = True
                 return result
@@ -743,8 +747,18 @@ class McpAppsACP:
             # Register cancellation before waiting for a deferred server or a permission decision.
             operation = self._execute_header(session_id, state, params, interaction_id, interaction, name, arguments)
         else:
+            retry = None
+            meta = snapshot.get("result", {}).get("_meta")
+            if (isinstance(meta, dict) and VARIANTS in meta and arguments.get("action") == "retry"
+                    and params.get("variantRetryApproved") is not True):
+                return {"isError": True, "content": [{"type": "text", "text": "retry_declined"}]}
+            if params.get("variantRetryApproved") is True and arguments.get("action") == "retry":
+                turn = getattr(state, "variant_turn", None)
+                retry = turn.retry_index(snapshot, arguments) if turn is not None else None
+                if retry is None:
+                    return {"isError": True, "content": [{"type": "text", "text": "retry_expired"}]}
             operation = self._execute(session_id, state, snapshot, binding, interaction_id, interaction, name,
-                                      target.name, arguments, lambda: self._allowed_connectors(state, params))
+                                      target.name, arguments, lambda: self._allowed_connectors(state, params), retry=retry)
         interaction.task = asyncio.create_task(operation, name="mcp-app-interaction")
         self._interactions[key] = interaction
 
@@ -876,7 +890,7 @@ class McpAppsACP:
             raise _error("MCP_APP_OUTCOME_UNKNOWN") from exc
 
     async def _execute(self, session_id, state, snapshot, binding, interaction_id, interaction: _Interaction,
-                       name, tool_name, arguments, allowed_connectors):
+                       name, tool_name, arguments, allowed_connectors, *, retry=None):
         record = {"version": VERSION, "toolCallId": snapshot["toolCallId"],
                   "interactionId": interaction_id, "signature": interaction.signature, "name": name, "arguments": arguments}
         session_log = state.agent.session_log
@@ -915,6 +929,9 @@ class McpAppsACP:
                 raise _error("MCP_APP_SNAPSHOT_UNAVAILABLE")
             result = _bounded_copy(result, MAX_SNAPSHOT_BYTES)
             await run_session_write(session_log, checkpoint, "completed", result=result)
+            variants = getattr(state, "variant_turn", None)
+            if variants is not None and not result.get("isError"):
+                variants.control(snapshot, result, retry=retry)
             try:
                 self.observations.observe(session_id, snapshot["toolCallId"], name, arguments, result,
                                           started_at=observation_started_at)
