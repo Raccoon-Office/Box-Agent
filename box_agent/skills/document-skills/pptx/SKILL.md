@@ -694,6 +694,7 @@ stage and the next action. The program checks the entire deck on each export.
   cache is raw data, not a guarantee of display format. Compare units too.
   If `pages_in` is present, read the full pages there. Use the reported
   findings and `number_review`, including paired `fact_review` passages.
+  Nonblocking source findings are recorded as advisories.
 - Reconcile `numeric_gaps` with the requested page contents. Keep intentional
   summaries and equivalent units. Resolve contradictions across the source,
   slide, chart, notes and final reply. A clean structural result alone cannot
