@@ -453,7 +453,7 @@ agent = Agent(
 - **Office 核心**：`docx`、`pdf`、`xlsx`、`pptx`
 - **核心产物**：`data-dashboard`
 - **工作流契约**：`roadmap`、`research-synthesis`
-- **内部依赖**：`html-templates`
+- **网页设计与海报风格参考**：[`html-templates`](../box_agent/skills/html-templates/SKILL.md) 为自包含网页提供桌面和模拟触屏的手机预览。包含 `poster` 或 `posters` 的英文请求可在首轮推荐中看到此 Skill。
 
 `scripts/generate_skills_manifest.py` 中的 `BUILTIN_SKILL_NAMES` 是显式白名单。
 仓库中其他 skills 在市场迁移期仍可随 wheel/runtime 存在，但不会进入
