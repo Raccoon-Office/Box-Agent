@@ -12142,6 +12142,16 @@ def test_controlled_finalizer_delivers_degraded_html_for_outline_binding_drift(
                                     "kicker": "A",
                                     "title": "重新表述",
                                     "body": "没有逐字复用大纲消息",
+                                },
+                                {
+                                    "kicker": "B",
+                                    "title": "补充说明",
+                                    "body": "用另一种表述介绍背景",
+                                },
+                                {
+                                    "kicker": "C",
+                                    "title": "后续安排",
+                                    "body": "说明下一步计划",
                                 }
                             ],
                         }
