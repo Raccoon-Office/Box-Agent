@@ -1029,9 +1029,10 @@ async def _run_agent_loop_impl(
             DoneEvent(stop_reason=reason, final_content=text),
         )
 
-    async def commit_model_response(message: Message) -> None:
+    async def commit_model_response(message: Message, *, incomplete: bool = False) -> None:
         if not (message.content or message.thinking or message.tool_calls):
             return
+        message.response_incomplete = incomplete
         receipts = model_receipts if message is receipt_response else {}
         committed = False
 
@@ -2613,7 +2614,7 @@ async def _run_agent_loop_impl(
                     if partial_text or partial_thinking:
                         await commit_model_response(Message(
                             role="assistant", content=partial_text, thinking=partial_thinking or None,
-                        ))
+                        ), incomplete=True)
                     error_details["reactiveCompactionAttempts"] = reactive_compaction_attempts
                 elif isinstance(exc, StreamInterrupted):
                     partial_text = exc.partial_text or ""
@@ -2636,7 +2637,8 @@ async def _run_agent_loop_impl(
                                 content=partial_text,
                                 thinking=partial_thinking or None,
                                 tool_calls=None,
-                            )
+                            ),
+                            incomplete=True,
                         )
                     if cancelled():
                         if hook_mgr.hooks:
@@ -2883,7 +2885,7 @@ async def _run_agent_loop_impl(
             pending_transient_followup_tokens = 0
 
         if incomplete_handoff:
-            await commit_model_response(assistant_msg)
+            await commit_model_response(assistant_msg, incomplete=True)
             capped = response.finish_reason in {"length", "max_tokens"}
             reason = StopReason.MAX_TOKENS if capped else StopReason.INTERRUPTED
             if capped:
@@ -3202,7 +3204,7 @@ async def _run_agent_loop_impl(
 
             # Retries / continuations exhausted — persist plain text and
             # surface the error.
-            await commit_model_response(assistant_msg)
+            await commit_model_response(assistant_msg, incomplete=True)
             usage = response.usage
             diag_parts: list[str] = []
             if usage is not None:

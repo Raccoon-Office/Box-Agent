@@ -148,6 +148,8 @@ class Message(BaseModel):
     runtime_kind: Literal["skill_catalog", "tool_descriptions", "compaction_notice", "local_reply"] | None = None
     content: str | list[dict[str, Any]]  # Can be string or list of content blocks
     thinking: str | None = None  # Extended thinking content for assistant messages
+    # Session Log event metadata, separate from the original reply payload.
+    response_incomplete: bool = Field(default=False, exclude=True)
     tool_calls: list[ToolCall] | None = None
     tool_call_id: str | None = None
     name: str | None = None  # For tool role
@@ -200,6 +202,28 @@ class Message(BaseModel):
     def is_model_response(self) -> bool:
         """Only model responses establish an inference-round boundary."""
         return self.role == "assistant" and self.runtime_kind != "local_reply"
+
+    @property
+    def has_blank_content(self) -> bool:
+        """Unknown and non-text blocks may carry information and must survive."""
+        if isinstance(self.content, str):
+            return not self.content.strip()
+        return all(
+            block.get("type") == "text"
+            and isinstance(block.get("text"), str)
+            and not block["text"].strip()
+            for block in self.content
+        )
+
+    @property
+    def is_thinking_only(self) -> bool:
+        return (self.is_model_response and not self.tool_calls and self.has_blank_content
+                and bool((self.thinking or "").strip()))
+
+    @property
+    def is_incomplete_thinking(self) -> bool:
+        """A diagnostic fragment with no answer or tool action to replay."""
+        return self.response_incomplete and self.is_thinking_only
 
     @property
     def is_user_request(self) -> bool:

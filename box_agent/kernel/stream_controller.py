@@ -14,6 +14,17 @@ from ..schema import StreamEvent
 class StreamInterruptionRecovery:
     """Allow one continuation after a transport interruption per agent turn."""
 
+    # Also identifies recovery in logs predating explicit interruption metadata.
+    NOTICE = (
+        "[System recovery: The previous model response was interrupted by a "
+        "connection failure and is incomplete. Continue the unfinished work now. "
+        "The partial text has already been shown; do not repeat it. Preserve "
+        "completed tool results and do not repeat successful tool actions. "
+        "Tool calls from the interrupted response were not executed; regenerate "
+        "any needed tool call with complete arguments. Return a final answer "
+        "only after completing the requested work and verification.]"
+    )
+
     def __init__(self) -> None:
         self.attempts = 0
 
@@ -21,15 +32,7 @@ class StreamInterruptionRecovery:
         if self.attempts >= 1 or (max_steps is not None and step + 1 >= max_steps):
             return None
         self.attempts += 1
-        return (
-            "[System recovery: The previous model response was interrupted by a "
-            "connection failure and is incomplete. Continue the unfinished work now. "
-            "The partial text has already been shown; do not repeat it. Preserve "
-            "completed tool results and do not repeat successful tool actions. "
-            "Tool calls from the interrupted response were not executed; regenerate "
-            "any needed tool call with complete arguments. Return a final answer "
-            "only after completing the requested work and verification.]"
-        )
+        return self.NOTICE
 
 
 class RepetitiveStreamRecovery:

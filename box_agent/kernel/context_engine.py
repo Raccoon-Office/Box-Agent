@@ -237,6 +237,8 @@ def _summary_tool_preview(message: Message) -> Message:
 def _summary_message_text(msg: Message) -> str:
     """Serialize the model-visible message for token counting and usage fingerprints."""
 
+    if msg.is_incomplete_thinking:
+        return ""
     model_content = msg.model_content()
     content = model_content if isinstance(model_content, str) else _budget_content_json(model_content)
 
@@ -548,6 +550,8 @@ def _truncate_summary_source(
 def _message_chars(message: Message) -> int:
     """Return deterministic serialized size for char/4 pressure estimates."""
 
+    if message.is_incomplete_thinking:
+        return 0
     content = message.model_content()
     if isinstance(content, str):
         total = len(content)
@@ -737,7 +741,8 @@ def context_text_counter(llm: Any | None) -> Callable[[str], int]:
 
 
 def _local_message_tokens(message: Message, count_text: Callable[[str], int]) -> int:
-    return count_text(_summary_message_text(message)) + _budget_image_tokens(message.content)
+    text = _summary_message_text(message)
+    return count_text(text) + _budget_image_tokens(message.content) if text else 0
 
 
 def _fallback_context_estimate(
@@ -972,7 +977,8 @@ def _latest_usage_and_local_delta(
             usage_floor = head_index + 1 + tail_length
     for index in range(len(messages) - 1, usage_floor - 1, -1):
         usage = messages[index].usage
-        if messages[index].role != "assistant" or usage is None or usage.context_tokens <= 0:
+        if (messages[index].role != "assistant" or usage is None or usage.context_tokens <= 0
+                or messages[index].is_incomplete_thinking):
             continue
         snapshot = usage._request_snapshot
         input_only = not (usage.output_tokens or usage.completion_tokens) and usage.total_tokens <= usage.prompt_tokens
