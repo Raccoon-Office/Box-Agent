@@ -123,6 +123,48 @@ def test_both_modes_report_the_same_table_notes_and_explicit_quarter_series(tmp_
     assert json.loads(invoke(tmp_path, DSL / "dsl.py", "verify", *args))["number_review"]["status"] == "no_conflicts"
 
 
+def test_quick_review_preserves_order_table_notes_and_conflicting_evidence(tmp_path):
+    deck = Presentation()
+    table_page = deck.slides.add_slide(deck.slide_layouts[6])
+    table = table_page.shapes.add_table(1, 2, Inches(1), Inches(1), Inches(5), Inches(1)).table
+    table.cell(0, 0).text, table.cell(0, 1).text = "Volume", "8 ml"
+    table_page.notes_slide.notes_text_frame.text = "3 + 5 = 7"
+    title_page = deck.slides.add_slide(deck.slide_layouts[6])
+    title_page.shapes.add_textbox(0, 0, Inches(6), Inches(1)).text = "Overview"
+    order = deck.slides._sldIdLst
+    order.insert(0, order[-1])
+    path = tmp_path / "reordered.pptx"
+    deck.save(path)
+    report = json.loads(invoke(tmp_path, QUICK, path, "--json", rc=1))
+    assert report["package"] == "valid"
+    first, second = report["pages"]
+    assert first["text"] == ["Overview"] and not first["notes"]
+    assert second["text"] == ["Volume", "8 ml"] and second["tables"] == 1
+    assert "3 + 5 = 7" in second["notes"]
+    assert report["number_review"]["status"] == "review"
+    assert "第2页备注" in report["number_review"]["message"]
+
+
+def test_quick_review_reads_native_chart_points_without_assuming_business_roles(tmp_path):
+    from pptx.chart.data import CategoryChartData
+    from pptx.enum.chart import XL_CHART_TYPE
+
+    deck = Presentation()
+    slide = deck.slides.add_slide(deck.slide_layouts[6])
+    data = CategoryChartData()
+    data.categories = ["North", "West", "East"]
+    data.add_series("Change", [-3, None, 4])
+    slide.shapes.add_chart(XL_CHART_TYPE.COLUMN_CLUSTERED, 0, 0, Inches(5), Inches(4), data)
+    path = tmp_path / "chart.pptx"
+    deck.save(path)
+    report = json.loads(invoke(tmp_path, QUICK, path, "--json"))
+    series = report["pages"][0]["charts"][0][0]
+    assert series["cat"]["2"] == "East"
+    assert series["val"] == {"0": "-3", "2": "4"}
+    assert report["pages"][0]["text_shapes"] == 0
+    assert not report["findings"]
+
+
 def test_story_and_saved_deck_pair_dated_claims_with_sources_without_certifying_them(tmp_path):
     source = tmp_path / "terms.md"
     source.write_text("5月3日由委员会讨论是否续签。执行人为采购组。", encoding="utf-8")
@@ -421,45 +463,3 @@ def test_window_receipt_distinguishes_inclusion_from_last_observation_without_a_
     assert missing["last_eligible_group"] == {"group": "2026-02-02", "count": 1}
     empty = audit(source, [], zone="Europe/Berlin", cutoff="2026-02-01T00:00:00Z", hours=24)
     assert empty["ok"] and empty["last_eligible_group"] is None
-
-
-def test_quick_review_preserves_order_table_notes_and_conflicting_evidence(tmp_path):
-    deck = Presentation()
-    table_page = deck.slides.add_slide(deck.slide_layouts[6])
-    table = table_page.shapes.add_table(1, 2, Inches(1), Inches(1), Inches(5), Inches(1)).table
-    table.cell(0, 0).text, table.cell(0, 1).text = "Volume", "8 ml"
-    table_page.notes_slide.notes_text_frame.text = "3 + 5 = 7"
-    title_page = deck.slides.add_slide(deck.slide_layouts[6])
-    title_page.shapes.add_textbox(0, 0, Inches(6), Inches(1)).text = "Overview"
-    order = deck.slides._sldIdLst
-    order.insert(0, order[-1])
-    path = tmp_path / "reordered.pptx"
-    deck.save(path)
-    report = json.loads(invoke(tmp_path, QUICK, path, "--json", rc=1))
-    assert report["package"] == "valid"
-    first, second = report["pages"]
-    assert first["text"] == ["Overview"] and not first["notes"]
-    assert second["text"] == ["Volume", "8 ml"] and second["tables"] == 1
-    assert "3 + 5 = 7" in second["notes"]
-    assert report["number_review"]["status"] == "review"
-    assert "第2页备注" in report["number_review"]["message"]
-
-
-def test_quick_review_reads_native_chart_points_without_assuming_business_roles(tmp_path):
-    from pptx.chart.data import CategoryChartData
-    from pptx.enum.chart import XL_CHART_TYPE
-
-    deck = Presentation()
-    slide = deck.slides.add_slide(deck.slide_layouts[6])
-    data = CategoryChartData()
-    data.categories = ["North", "West", "East"]
-    data.add_series("Change", [-3, None, 4])
-    slide.shapes.add_chart(XL_CHART_TYPE.COLUMN_CLUSTERED, 0, 0, Inches(5), Inches(4), data)
-    path = tmp_path / "chart.pptx"
-    deck.save(path)
-    report = json.loads(invoke(tmp_path, QUICK, path, "--json"))
-    series = report["pages"][0]["charts"][0][0]
-    assert series["cat"]["2"] == "East"
-    assert series["val"] == {"0": "-3", "2": "4"}
-    assert report["pages"][0]["text_shapes"] == 0
-    assert not report["findings"]
