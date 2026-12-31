@@ -67,7 +67,8 @@ class LearningSource:
 
     @classmethod
     def from_job(cls, job: dict) -> LearningSource:
-        session_id = job.get("session_id")
+        # Older logs have only the storage ID. New turns can explicitly lack an upstream ID.
+        session_id = job.get("request_session_id", job.get("session_id"))
         return cls(session_id.strip() if isinstance(session_id, str) else "", job["qa_id"])
 
     def turn_id(self, call_kind: str, operation_id: str) -> str:

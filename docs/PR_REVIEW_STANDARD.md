@@ -146,6 +146,7 @@ runtime require the responsible human owner.
 | CLI-only | Focused CLI test/output and confirmation that ACP behavior was not duplicated |
 | ACP/runtime | ACP test or real probe and stdout/stderr boundary check |
 | Tool | Success, important failure, workspace, and permission-boundary tests |
+| LLM calls, session bindings or background queues | Verify the source of `session_id`, the reuse scope of `turn_id` and `call_kind`. Use mock HTTP to check attribution and header isolation across redirects. Cover cross-session recovery, concurrency, retries, model switches and missing IDs for background calls. |
 | Provider | Wire-format, error mapping, timeout/retry, and secret exposure tests |
 | MCP loading/config | Loader test or explicit connection/configuration probe |
 | Memory | Focused memory test and applicable configuration-gating check |

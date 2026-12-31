@@ -63,11 +63,13 @@ def runtime_at(root, user="user"):
                                             HostBindings()))
 
 
-def close_qa(log, turn, name, scope, *, backend="local-json", model=None, legacy=False):
+def close_qa(log, turn, name, scope, *, backend="local-json", model=None, legacy=False, request_session_id=None):
     route = None if legacy else learning_route(model or QueueModel())
     log.append("user/message", {"message": {"role": "user", "content": name or "greeting"}})
-    log.append("experience/subjects", {"scope": scope.__dict__, "turn": turn, "external_qa": True,
-                                      "backend": backend, "learning_route": route}, ignorable=True)
+    owner = {"scope": scope.__dict__, "turn": turn, "external_qa": True, "backend": backend, "learning_route": route}
+    if request_session_id is not None:
+        owner["request_session_id"] = request_session_id
+    log.append("experience/subjects", owner, ignorable=True)
     log.append("turn/start", {"turn": turn})
     if name:
         call = f"call-{turn}"

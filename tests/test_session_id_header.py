@@ -441,6 +441,43 @@ async def test_session_bound_llm_adds_client_headers_only_for_raccoon_backend():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("client_type", [OpenAIClient, AnthropicClient])
+async def test_redirect_rechecks_product_headers_at_each_destination(monkeypatch, client_type):
+    seen = []
+
+    async def respond(_transport, request):
+        seen.append(request.headers)
+        if len(seen) == 1:
+            return httpx.Response(307, headers={"location": "/same-service"})
+        if len(seen) == 2:
+            return httpx.Response(307, headers={"location": "https://external.invalid/other"})
+        if client_type is AnthropicClient:
+            return httpx.Response(200, json={
+                "id": "msg", "type": "message", "role": "assistant", "model": "m", "stop_reason": "end_turn",
+                "content": [{"type": "text", "text": "ok"}], "usage": {"input_tokens": 1, "output_tokens": 1},
+            })
+        return httpx.Response(200, json={
+            "id": "chat", "object": "chat.completion", "created": 0, "model": "m",
+            "choices": [{"index": 0, "message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop"}],
+        })
+
+    monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", respond)
+    client = client_type(api_key=_API_KEY, api_base="https://xiaohuanxiong.com/v1", model="m",
+                         retry_config=RetryConfig(enabled=False))
+    try:
+        await client.generate(messages=[Message(role="user", content="hi")], session_id="source",
+                              turn_id="turn", call_kind="experience_extract")
+    finally:
+        await client.client.close()
+    assert len(seen) == 3
+    for headers in seen[:2]:
+        assert headers[_HEADER] == "source" and headers[_TURN_HEADER] == "turn"
+        assert headers["x-client-name"] == "raccoon"
+    assert not any(key.startswith(("x-raccoon-", "x-client-")) for key in seen[2])
+    assert "x-api-key" not in seen[2] and "authorization" not in seen[2]
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("url,hosted", [
     ("https://xiaohuanxiong.com/v1", True),
     ("https://personal.example/v1", False),

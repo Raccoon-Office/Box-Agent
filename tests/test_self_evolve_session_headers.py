@@ -20,7 +20,8 @@ from tests.test_self_evolve_local_queue import close_qa, runtime_at
 
 
 @pytest.mark.parametrize("hosted", [True, False])
-async def test_recovered_learning_uses_source_session_on_wire(tmp_path, hosted):
+@pytest.mark.parametrize("request_session_id", [None, "sdk-upstream", ""])
+async def test_recovered_learning_uses_source_session_on_wire(tmp_path, hosted, request_session_id):
     url = "https://xiaohuanxiong.com/v1" if hosted else "https://external.invalid/v1"
     sent = []
 
@@ -51,7 +52,7 @@ async def test_recovered_learning_uses_source_session_on_wire(tmp_path, hosted):
         await original.drain()
         await original.aclose()
         await original.drain()
-        close_qa(log, 1, "missing-tool", original.scope, model=llm)
+        close_qa(log, 1, "missing-tool", original.scope, model=llm, request_session_id=request_session_id)
         log.close()
         llm.set_request_context(session_id="other", turn_id="other-turn")
         await resumed.start(llm)
@@ -64,7 +65,8 @@ async def test_recovered_learning_uses_source_session_on_wire(tmp_path, hosted):
             assert [h["X-RACCOON-Call-Kind"] for h in sent] == [
                 "experience_extract", "experience_consolidate", "experience_extract",
             ]
-            assert [h.get("X-RACCOON-Session-ID") for h in sent] == ["source"] * 3
+            expected = "source" if request_session_id is None else request_session_id or None
+            assert [h.get("X-RACCOON-Session-ID") for h in sent] == [expected] * 3
             turns = {UUID(h["X-RACCOON-Turn-ID"]) for h in sent}
             assert len(turns) == 3
             assert all(turn.version == 5 for turn in turns)
