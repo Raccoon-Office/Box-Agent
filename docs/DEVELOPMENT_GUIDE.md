@@ -388,7 +388,7 @@ The current manifest lists only 12 core built-in skills:
 - **Office core**: `docx`, `pdf`, `xlsx`, `pptx`
 - **Core artifacts**: `data-dashboard`
 - **Workflow contracts**: `roadmap`, `research-synthesis`
-- **Internal dependency**: `html-templates`
+- **Web design and poster style reference**: [`html-templates`](../box_agent/skills/html-templates/SKILL.md) provides desktop and touch-enabled phone previews for self-contained web pages. An English request containing `poster` or `posters` can surface it in the first-turn Skill recommendations.
 
 `BUILTIN_SKILL_NAMES` in `scripts/generate_skills_manifest.py` is the explicit
 allowlist. Other repository skills may remain physically present in the
