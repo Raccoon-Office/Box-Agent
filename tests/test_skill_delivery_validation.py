@@ -460,9 +460,19 @@ def test_next_inspection_uses_full_risk_images_and_never_reopens_reviewed_pages(
     assert select(pages[1:], batches)["image_paths"][0] == "/deck/2.jpg"
 
 
-def test_review_reopens_only_the_page_with_changed_speaker_notes(tmp_path):
+@pytest.mark.parametrize("preview_source", ["saved", "rendered"])
+def test_review_reopens_only_the_page_with_changed_speaker_notes(tmp_path, monkeypatch, preview_source):
+    monkeypatch.syspath_prepend(str(DSL))
+    from verify import executable, make_review_images, rendered_text_report
+
+    if preview_source == "rendered":
+        office = executable("soffice") or Path("/Applications/LibreOffice.app/Contents/MacOS/soffice").is_file()
+        if not office or not executable("pdftoppm"):
+            pytest.skip("live rendering requires LibreOffice and Poppler")
+
     deck = Presentation()
-    for title in ["Results", "Next steps"]:
+    titles = ["Results", "Next steps"]
+    for title in titles:
         slide = deck.slides.add_slide(deck.slide_layouts[6])
         slide.shapes.add_textbox(Inches(1), Inches(1), Inches(6), Inches(1)).text = title
         slide.notes_slide.notes_text_frame.text = "First draft"
@@ -472,14 +482,38 @@ def test_review_reopens_only_the_page_with_changed_speaker_notes(tmp_path):
     def run(*args):
         return json.loads(invoke(tmp_path, DSL / "dsl.py", args[0], path, *args[1:]))
 
-    first = run("preview")
+    def preview():
+        if preview_source == "saved":
+            # Hold pixels constant even on hosts without a native Office renderer.
+            import pymupdf
+            from PIL import Image
+            from dsl import active_preview
+
+            output = active_preview(path)
+            output.mkdir(parents=True)
+            pdf = output / "presentation.pdf"
+            sheet = Image.new("RGB", (720, 270))
+            with pymupdf.open() as doc:
+                for index, title in enumerate(titles, 1):
+                    page = doc.new_page(width=720, height=540)
+                    page.insert_text((72, 86), title)
+                    image = output / f"slide_{index:02}.png"
+                    page.get_pixmap().save(image)
+                    with Image.open(image) as thumb:
+                        sheet.paste(thumb.resize((360, 270)), ((index - 1) * 360, 0))
+                doc.save(pdf)
+            sheet.save(output / "contact-sheet.png")
+            make_review_images(path, output, rendered_text_report(path, pdf), [])
+        return run("preview")
+
+    first = preview()
     images = first["next_inspection"]["image_paths"]
     approved = run("review", "--pages", "1", "2", "--status", "pass", "--finding", "Both headings are legible.",
                    *(arg for image in images for arg in ("--evidence-image", image)))
     assert approved["visual_review"] == "passed"
     deck.slides[1].notes_slide.notes_text_frame.text = "Revised recommendation"
     deck.save(path)
-    current = run("preview")
+    current = preview()
     assert current["reviewed_final_pages"] == [1]
     assert current["pending_pages"] == current["next_inspection"]["pages"] == [2]
     assert "delivery_path" not in current

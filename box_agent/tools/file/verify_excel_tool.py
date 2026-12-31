@@ -67,6 +67,24 @@ def _describe(issue: dict) -> str:
     return summary
 
 
+def _stale_hint(scopes: set[str]) -> str:
+    """Describe only the checks whose inputs changed. Older records may lack a kind."""
+    checks = []
+    if scopes & {"rows", "comparison"}:
+        checks.append("逐行比对（source、sheet、key、rules）")
+    if scopes & {"summary", "sum"}:
+        checks.append("分组汇总（summary）")
+    if "chart" in scopes:
+        checks.append("图表引用（summary.chart）")
+    if "preserve" in scopes:
+        checks.append("原件保留（preserve）")
+    if "text" in scopes:
+        checks.append("说明页（text_sheet）")
+    if not checks:
+        return "请复核受影响的项目或说明限制。"
+    return "待复核：" + "、".join(checks) + "。只传 path 无法更新这些结果。无法核实时请说明限制。"
+
+
 class WorkbookChecks:
     """Per-turn evidence. Never infer delivery from a script or the presence of a file."""
 
@@ -87,6 +105,7 @@ class WorkbookChecks:
         def record(scope, issue=None, source=None):
             key = json.dumps([scope, str(files[source]) if source else ""], ensure_ascii=False)
             records[key] = {
+                "kind": scope if isinstance(scope, str) else scope[0],
                 "version": digests["path"], "issue": _describe(issue) if issue else "",
                 "inputs": {str(files[source]): digests[source]} if source else {},
             }
@@ -211,6 +230,8 @@ class WorkbookChecks:
             if not records:
                 continue
             version = current(name)
+            stale_scopes = set()
+            first_changed = None
             for scope, record in records.items():
                 # Older snapshots stored incomplete checks without a version.
                 if version != record.get("version", version):
@@ -218,11 +239,8 @@ class WorkbookChecks:
                 files = {name: record.get("version", version), **record.get("inputs", {})}
                 changed = next((path for path, digest in files.items() if current(path) != digest), None)
                 if changed:
-                    stale = stale or CompletionIssue(
-                        "WORKBOOK_CHECK_STALE",
-                        f"{ref}: {Path(changed).name} 已变更或无法确认版本，请复核受影响的项目或说明限制。",
-                        advisory=True,
-                    )
+                    first_changed = first_changed or changed
+                    stale_scopes.add(record.get("kind", scope))
                 elif reason := record.get("unverified"):
                     incomplete = incomplete or CompletionIssue("WORKBOOK_UNVERIFIED", f"{ref}: {reason}", advisory=True)
                 elif problem := record["issue"]:
@@ -230,6 +248,12 @@ class WorkbookChecks:
                         "WORKBOOK_CHECK_FAILED",
                         f"{ref}: {problem}。请核对文件或规则后复验，仍有缺口请报告 partial。", advisory=True,
                     )
+            if first_changed and not stale:
+                stale = CompletionIssue(
+                    "WORKBOOK_CHECK_STALE",
+                    f"{ref}: {Path(first_changed).name} 已变更或无法确认版本。{_stale_hint(stale_scopes)}",
+                    advisory=True,
+                )
         return incomplete or stale
 
 

@@ -10,7 +10,7 @@ Use `verify_excel` directly on the saved file. For CSV/TSV models, compare to th
 
 If a header was renamed, keep the original CSV, `key`, expressions and grouping fields. Map only renamed fields to their exact saved labels. For example, add `"header_map":{"id":"编号","due":"金额"}` to the request for the detail sheet and `"header_map":{"region":"区域","due":"合计金额"}` inside `summary` for the summary sheet. Each label must identify one distinct column. Unchanged headers need no mapping.
 
-The tool checks every original row by ID, every named formula, grouped sums and the requested chart links. It supports numeric expressions with + - * /, parentheses, ceil, floor, abs, round, min and max. With only `path` it checks workbook structure and formula errors, leaving business logic unchecked. Add `preserve` with the original .xlsx for append-only edits.
+The tool checks every original row by ID, every named formula, grouped sums and the requested chart links. It supports numeric expressions with + - * /, parentheses, ceil, floor, abs, round, min and max. Even with only `path`, it checks structure and attempts formula recalculation on a copy. Read `formula_check` for the result. Supply the rules you can express and independently check only the remaining requirements. Add `preserve` with the original .xlsx for append-only edits.
 
 Compare `acceptance.verified` with the user’s request. For an append-only edit inspect `added_formulas` for saved formulas, formats and results. For grouped models, use `group_totals` when present. Compare `text_review` to records in `text_key_facts`. Resolve `compare` hints against the cited row. A pass covers the listed checks only. For an incorrect optional example, remove it or regenerate it from that row. Do not rewrite correct formulas. Review omitted text only when necessary.
 
@@ -20,7 +20,7 @@ For a grouped sum mismatch, check `issues[].reference_hint` when present. It com
 
 For chart errors, compare the actual and expected references on the same series and repair only the incorrect range. An image cannot establish which cells the chart uses. For other discrepancies, correct the identified cell or rule and check the new version with the same scope. A path-only pass cannot resolve a failed row check. Use `refresh` for volatile formulas.
 
-Wait for the report before scheduling other checks. Use `acceptance.chart_series` for the saved native ranges and group count. Compare the returned notes with the rules. Once all requested items have evidence, deliver. For a separate visual requirement use the [whole-sheet preview](preview.md). A truncated print page does not establish a workbook error. Check print layout only for print or PDF deliverables.
+Wait for the report before scheduling other checks. Use `acceptance.chart_series` for the saved native ranges and group count. Compare the returned notes with the rules. When another check disagrees, verify its assumptions against the saved file first. Once all requested items have evidence, deliver. For a separate visual requirement use the [whole-sheet preview](preview.md). A truncated print page does not establish a workbook error. Check print layout only for print or PDF deliverables.
 
 ## Checks outside the tool's scope
 

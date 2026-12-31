@@ -12,7 +12,7 @@ from openpyxl import Workbook, load_workbook
 from openpyxl.chart import BarChart, Reference
 import pytest
 
-from box_agent.tools.file.verify_excel_tool import VerifyExcelTool
+from box_agent.tools.file.verify_excel_tool import VerifyExcelTool, fingerprint
 from box_agent.agent import Agent
 from box_agent.tools.engine.engine import DefaultToolEngine
 
@@ -756,7 +756,16 @@ async def test_version_and_permissions_are_checked_on_delivery_and_after_resume(
         assert (await gate.check()).code == "WORKBOOK_CHECK_STALE"
         if name == "path":
             assert (await tool.invoke({"path": example[name]}, context=ToolInvocationContext(completion_gate=gate))).success
-            assert (await gate.check()).code == "WORKBOOK_CHECK_STALE"  # Rows still refer to original bytes.
+            issue = await gate.check()
+            assert issue.code == "WORKBOOK_CHECK_STALE" and issue.advisory
+            assert "逐行比对" in issue.message and "rules" in issue.message
+            assert "summary" in issue.message and "图表引用" in issue.message
+            assert str(tmp_path) not in issue.message
+            rows_only = {k: v for k, v in example.items() if k != "summary"}
+            assert (await tool.invoke(rows_only, context=ToolInvocationContext(completion_gate=gate))).success
+            issue = await gate.check()
+            assert "逐行比对" not in issue.message
+            assert "分组汇总" in issue.message and "图表引用" in issue.message
         path.write_bytes(original)
         assert (await tool.invoke(example, context=ToolInvocationContext(completion_gate=gate))).success
         assert not await gate.check()
@@ -788,6 +797,40 @@ async def test_verified_copy_can_replace_output_only_for_the_checked_scope(tmp_p
     assert not await gate.check()
     (tmp_path / example["source"]).write_text("another version")
     assert (await gate.check()).code == "WORKBOOK_CHECK_STALE"
+
+
+@pytest.mark.asyncio
+async def test_stale_scope_lists_remaining_evidence_without_invalidating_current_results(tmp_path, example):
+    from box_agent.tools.completion_checks import CompletionContext
+
+    tool = _tool(tmp_path)
+    ctx = CompletionContext((), lambda: False)
+    gate = await tool.create_completion_gate(ctx)
+    path = tmp_path / example["path"]
+    preserve = tmp_path / "original.xlsx"
+    shutil.copyfile(path, preserve)
+    files = {"path": path, "preserve": preserve}
+
+    digests = {key: fingerprint(file)[0] for key, file in files.items()}
+    passed = {"status": "valid"}
+    gate.observe(files, digests, {"text_sheet": "Overview"}, passed)
+    gate = await tool.restore_completion_gate(ctx, json.loads(json.dumps(gate.snapshot())))
+    path.write_bytes(path.read_bytes() + b"changed")
+    issue = await gate.check_delivery({path.name})
+    assert issue.code == "WORKBOOK_CHECK_STALE" and issue.advisory
+    assert "text_sheet" in issue.message and "preserve" in issue.message
+    assert "rules" not in issue.message and "summary" not in issue.message
+    legacy = gate.snapshot()
+    for row in legacy["records"][str(path)].values():
+        row.pop("kind", None)
+    restored = await tool.restore_completion_gate(ctx, legacy)
+    assert (await restored.check()).code == "WORKBOOK_CHECK_STALE"
+    digests["path"] = fingerprint(path)[0]
+    gate.observe({"path": path}, digests, {"text_sheet": "Overview"}, passed)
+    issue = await gate.check()
+    assert "preserve" in issue.message and "text_sheet" not in issue.message
+    gate.observe(files, digests, {}, passed)
+    assert not await gate.check()
 
 
 def _receipt(path="sales.xlsx"):
@@ -882,7 +925,9 @@ async def test_unknown_calculation_or_incomplete_comparison_is_not_a_confirmed_d
     source = tmp_path / example["source"]
     original = source.read_bytes()
     source.write_bytes(original + b"\n")
-    assert (await gate.check()).code == "WORKBOOK_CHECK_STALE"
+    issue = await gate.check()
+    assert issue.code == "WORKBOOK_CHECK_STALE" and issue.advisory
+    assert "summary" in issue.message and "只传 path" in issue.message
     source.write_bytes(original)
     legacy = gate.snapshot()
     records = legacy["records"][str(tmp_path / example["path"])]
