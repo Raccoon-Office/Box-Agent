@@ -772,7 +772,9 @@ class DefaultToolEngine:
                 call.before_files = _snapshot_workspace_signatures(self._context.workspace_dir)
             result = ToolResult(success=False, error="Child invocation interrupted")
             request = self._request(call, prepared)
-            with bind_budgets(self._child_budgets):
+            # Script calls belong to this agent. Keep inherited quotas, reserving
+            # this agent's delegation budget for the sub-agents it starts.
+            with bind_budgets(self._ancestor_budgets):
                 async with aclosing(self._scheduler.invoke_serial(request)) as records:
                     async for record in records:
                         if isinstance(record, ToolInvocationCompleted):

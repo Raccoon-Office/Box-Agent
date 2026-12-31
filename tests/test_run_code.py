@@ -25,6 +25,7 @@ from box_agent.tool_result_storage import ToolResultStorage
 from box_agent.tools import run_code
 from box_agent.tools.base import Tool, ToolInvocationContext, ToolResult
 from box_agent.tools.bash_tool import BashTool
+from box_agent.tools.delegated_budget import DelegatedBudget, bind_budgets
 from box_agent.tools.jobs import BackgroundJobRegistry
 from box_agent.tools.jobs.tools import JobKillTool, JobListTool, JobOutputTool
 from box_agent.tools.engine import results as result_pipeline
@@ -232,7 +233,39 @@ async def test_glob_returns_paths_until_a_hook_replaces_the_result(tmp_path):
 
 
 @requires_quickjs
-async def test_glob_partial_paths_and_filtered_metadata(tmp_path):
+@pytest.mark.parametrize("flag", [True, False])
+@pytest.mark.parametrize("name,key", [("read_file", "path"), ("glob", "pattern")])
+async def test_read_and_glob_reject_unknown_options_like_direct_calls(tmp_path, name, key, flag):
+    (tmp_path / "x").write_text("ok")
+    tools = {"run_code": RunCodeTool(), "read_file": ReadTool(str(tmp_path), False),
+             "glob": GlobTool(workspace_dir=str(tmp_path), executable="rg", allow_full_access=False)}
+    arguments = {key: "x", "with_meta": flag}
+    direct = await run(tmp_path, "", tools=tools, direct=FunctionCall(name=name, arguments=arguments))
+    code = f"await tools.{name}({json.dumps(arguments)})"
+    nested = await run(tmp_path, code, tools=tools)
+    assert not direct.success and not nested.success
+    expected = "unexpected keyword argument 'with_meta'" if name == "read_file" else "INVALID_TOOL_ARGUMENTS"
+    assert expected in direct.error and expected in nested.error
+    assert "with_meta" in direct.error and "with_meta" in nested.error
+
+
+@requires_quickjs
+async def test_search_continuation_uses_native_offset_without_returning_ui_data(tmp_path):
+    (tmp_path / "sample.txt").write_text("hit first\nhit second\n")
+    search = SearchFilesTool(str(tmp_path), False)
+    direct = await search.invoke({"pattern": "hit", "limit": 1})
+    assert direct.success and direct.raw_output["truncated"]
+    replies = []
+    code = 'console.log(await tools.search_files({pattern: "hit", limit: 1}))'
+    result = await run(tmp_path, code, tools={"run_code": RunCodeTool(), search.name: search},
+                       model_replies=replies)
+    assert result.success, result.error
+    assert result.content.strip() == (direct.model_context or direct.content).strip()
+    assert f"next_offset={direct.raw_output['next_offset']}" in replies[0].splitlines()[0]
+
+
+@requires_quickjs
+async def test_glob_incomplete_results_preserve_native_warning_and_hook_redaction(tmp_path):
     rg = shutil.which("rg")
     if not rg:
         pytest.skip("ripgrep unavailable")
@@ -240,25 +273,24 @@ async def test_glob_partial_paths_and_filtered_metadata(tmp_path):
         (tmp_path / name).write_text("ok")
     glob = GlobTool(workspace_dir=str(tmp_path), executable=rg, allow_full_access=False)
     tools = {"run_code": RunCodeTool(), "glob": glob}
-    result = await run(tmp_path, """
-const paths = await tools.glob({pattern: "*.txt", limit: 1});
-const page = await tools.glob({pattern: "*.txt", limit: 1, with_meta: true});
-console.log(paths.length, paths[0].endsWith(".txt"), page.paths.length, page.truncated);
-""", tools=tools)
+    direct = await glob.invoke({"pattern": "*.txt", "limit": 1})
+    assert direct.success and direct.program_data is None
+    assert "Incomplete glob results" in direct.model_context
+    code = 'console.log(await tools.glob({pattern: "*.txt", limit: 1}))'
+    result = await run(tmp_path, code, tools=tools)
     assert result.success, result.error
-    assert result.content.strip() == "1 true 1 true"
-    assert all(call["truncated"] for call in result.raw_output["calls"])
+    assert result.content.strip() == direct.model_context.strip()
+    assert result.raw_output["calls"][0]["truncated"]
 
     async def filter_paths(ctx):
         if ctx.payload["tool_name"] == "glob":
             return ResultTextDecision.replace("filtered")
         return ResultTextDecision.keep()
 
-    filtered = await run(tmp_path, """
-const page = await tools.glob({pattern: "*.txt", limit: 1, with_meta: true});
-console.log(page.paths, page.truncated, page.text);
-""", tools=tools, specs=(HookSpec("filter", ("tool.after_execution",), "result_text", filter_paths),))
-    assert filtered.success and filtered.content == "null null filtered\n"
+    filtered = await run(tmp_path, code, tools=tools,
+                         specs=(HookSpec("filter", ("tool.after_execution",), "result_text", filter_paths),))
+    assert filtered.success and filtered.content == "filtered\n"
+    assert "truncated" not in filtered.raw_output["calls"][0]
 
 
 @requires_quickjs
@@ -1280,13 +1312,58 @@ console.log("continued");
 
 
 @requires_quickjs
-@pytest.mark.parametrize("limits", [{"max_tool_calls": 2}, {"max_delegated_tool_calls": 1}])
-async def test_child_reads_charge_existing_budgets(tmp_path, limits):
+@pytest.mark.parametrize("delegated", [False, True])
+async def test_script_reads_cannot_bypass_direct_or_inherited_limits(tmp_path, delegated):
     (tmp_path / "file").write_text("hello")
-    result = await run(tmp_path, """
+    quota = DelegatedBudget(2)
+    with bind_budgets((quota,) if delegated else ()):
+        result = await run(tmp_path, """
 try { for (let i = 0; i < 2; i++) await tools.read_file({path: "file"}); } catch {}
-""", **limits)
+""", max_tool_calls=None if delegated else 2)
     assert not result.success and "Child 2" in result.error
+    if delegated:
+        assert quota.used == 2
+        assert "DELEGATED_BUDGET_EXHAUSTED" in result.error
+    else:
+        assert "Total tool call budget reached" in result.error
+
+
+@requires_quickjs
+@pytest.mark.parametrize("limit", [None, 3, 4])
+async def test_root_direct_and_script_reads_share_only_the_direct_budget(tmp_path, limit):
+    (tmp_path / "file").write_text("hello")
+    calls = iter([
+        FunctionCall(name="read_file", arguments={"path": "file"}),
+        FunctionCall(name="run_code", arguments={
+            "description": "Read twice", "code": 'await tools.read_file({path: "file"})\nawait tools.read_file({path: "file"})',
+        }),
+    ])
+
+    class Model:
+        async def generate_stream(self, **kwargs):
+            call = next(calls, None)
+            if call is None:
+                yield StreamEvent(type="text", delta="done")
+                yield StreamEvent(type="finish", finish_reason="stop")
+                return
+            yield StreamEvent(type="finish", finish_reason="tool_use", tool_calls=[
+                ToolCall(id=call.name, type="function", function=call),
+            ])
+
+    tools = {"run_code": RunCodeTool(), "read_file": ReadTool(str(tmp_path), False)}
+    direct, script = [event async for event in run_agent_loop(
+        llm=Model(), messages=[Message(role="user", content="Read the file")],
+        tools=tools, workspace_dir=str(tmp_path), max_steps=4,
+        max_tool_calls=limit, max_delegated_tool_calls=1,
+    ) if isinstance(event, ToolCallResult)]
+    assert direct.success
+    if limit == 3:
+        assert not script.success and "Child 2" in script.error
+        assert "Total tool call budget reached" in script.error
+        assert script.raw_output["successful_child_calls"] == 1
+    else:
+        assert script.success, script.error
+        assert script.raw_output["successful_child_calls"] == 2
 
 
 @requires_quickjs
@@ -1345,7 +1422,7 @@ async def test_large_child_arguments_and_business_errors_reach_their_destination
 @requires_quickjs
 @pytest.mark.parametrize("invalid", [
     'await tools.read_file({path: "x", offset: 0})', 'await tools.read_file("x", 1)',
-    'await tools.read_file({path: "x", with_meta: 1})', 'await tools.web_search({query: "x".repeat(101)})',
+    'await tools.read_file({path: "x", byte_offset: -1})', 'await tools.web_search({query: "x".repeat(101)})',
 ])
 async def test_per_item_argument_errors_can_be_skipped(tmp_path, invalid):
     tools = web_tools()
@@ -1667,68 +1744,44 @@ async def test_script_reads_plain_pages_with_real_pagination_not_body_hints(tmp_
     direct = await reader.execute(path="rows")
     assert direct.content.startswith("     1|   1|keep")
     result = await run(tmp_path, """
-const page = await tools.read_file({path: "rows", limit: 2, with_meta: true});
-console.log(page);
-console.log(await tools.read_file({path: "rows", offset: page.next_offset, with_meta: true}));
+console.log(JSON.stringify(await tools.read_file({path: "rows", limit: 2})));
+console.log(JSON.stringify(await tools.read_file({path: "rows", offset: 3})));
 console.log(JSON.stringify(await tools.read_file({path: "rows"})));
 """)
     assert result.success, result.error
     first, second, text = map(json.loads, result.content.splitlines())
-    assert first["has_more"] and first["next_offset"] == 3 and first["text"] == "   1|keep | this\n\n"
-    assert second["has_more"] is False and second["next_offset"] is None
-    assert first["text"] + second["text"] == text == body
+    assert first == "   1|keep | this\n\n"
+    assert first + second == text == body
+    assert [bool(c.get("truncated")) for c in result.raw_output["calls"]] == [True, False, False]
 
 
 @requires_quickjs
-async def test_program_default_read_is_one_256_kib_window_and_direct_pages_are_unchanged(tmp_path):
-    reader = ReadTool(str(tmp_path), False)
-    tools = {"run_code": RunCodeTool(), "read_file": reader}
-    (tmp_path / "large").write_text("abc|xyz\n" * 501)
-    result = await run(tmp_path, 'console.log((await tools.read_file({path: "large"})).split("abc|xyz").length - 1)', tools=tools)
-    assert result.success and result.content == "501\n"
-    assert result.raw_output["calls"] == [{"name": "read_file", "status": "ok"}]
-    direct = await reader.invoke({"path": "large"})
-    assert direct.program_data["next_offset"] == 501 and "     1|abc|xyz" in direct.content
-
-    # A single JSON line larger than MAX_READ_CHARS previously returned a 16 KiB fragment.
-    payload_size = 256 * 1024 - len(json.dumps({"data": ""}))
-    body = json.dumps({"data": "x" * payload_size})
-    (tmp_path / "data.json").write_bytes(body.encode())
-    result = await run(tmp_path, """
-const page = await tools.read_file({path: "data.json", with_meta: true});
-console.log(page.text.length, page.has_more, page.next_byte_offset);
-console.log(JSON.parse(page.text).data.at(-1));
-""", tools=tools, max_tool_calls=2)
+@pytest.mark.parametrize("body,options", [
+    pytest.param("abc|xyz\n" * 501, {}, id="line-default"),
+    pytest.param("abc|xyz\n" * 501, {"offset": 1, "limit": 501}, id="explicit-limit"),
+    pytest.param("x" * 262144, {}, id="byte-default"),
+    pytest.param("文" * 100001, {}, id="utf8-boundary"),
+    pytest.param("文" * 100001, {"byte_offset": 16383}, id="utf8-next-page"),
+])
+async def test_script_reads_exact_native_page_and_reports_continuation(tmp_path, body, options):
+    (tmp_path / "data").write_text(body)
+    args = {"path": "data", **options}
+    direct = await ReadTool(str(tmp_path), False).invoke(args)
+    assert direct.success, direct.error
+    page = direct.program_data
+    replies = []
+    code = f"console.log(JSON.stringify(await tools.read_file({json.dumps(args)})))"
+    result = await run(tmp_path, code, model_replies=replies)
     assert result.success, result.error
-    assert result.content == "262144 false null\nx\n"
-    assert result.raw_output["child_calls"] == 1
-    direct = await reader.invoke({"path": "data.json"})
-    assert direct.program_data["next_byte_offset"] == 16 * 1024
-
-    explicit = await run(tmp_path, """
-const line = await tools.read_file({path: "large", offset: 1, with_meta: true});
-const fragment = await tools.read_file({path: "data.json", byte_offset: 0, with_meta: true});
-console.log(line.next_offset, fragment.next_byte_offset);
-""", tools=tools)
-    assert explicit.success and explicit.content == "501 16384\n"
+    assert json.loads(result.content) == page["text"]
+    assert bool(result.raw_output["calls"][0].get("truncated")) == page["has_more"]
+    for key in ("next_offset", "next_byte_offset"):
+        if page[key] is not None:
+            assert f"{key}={page[key]}" in replies[0]
 
 
 @requires_quickjs
-async def test_program_default_read_preserves_utf8_fragments_and_explicit_pagination(tmp_path):
-    (tmp_path / "large").write_text("文" * 100001)
-    result = await run(tmp_path, """
-const page = await tools.read_file({path: "large", with_meta: true});
-console.log(page.has_more, page.next_offset, page.next_byte_offset, page.text.length);
-const next = await tools.read_file({path: "large", byte_offset: page.next_byte_offset, with_meta: true});
-console.log(next.text.slice(0, 2), next.next_byte_offset);
-""")
-    assert result.success, result.error
-    assert result.content.splitlines() == ["true null 262143 87381", "文文 278526"]
-    assert result.raw_output["calls"][0]["truncated"] is True
-
-
-@requires_quickjs
-async def test_program_read_window_honors_hooks_and_does_not_affect_direct_reads(tmp_path):
+async def test_read_hook_receives_only_the_native_page_and_redacts_script_output(tmp_path):
     (tmp_path / "data").write_text("x" * 120000 + "sensitive")
     reader = ReadTool(str(tmp_path), False)
     seen = []
@@ -1741,12 +1794,11 @@ async def test_program_read_window_honors_hooks_and_does_not_affect_direct_reads
         return ResultTextDecision.replace("filtered")
 
     result = await run(tmp_path, """
-const page = await tools.read_file({path: "data", with_meta: true});
-console.log(page.text, page.has_more, page.next_byte_offset);
+console.log(await tools.read_file({path: "data"}));
 """, tools={"run_code": RunCodeTool(), "read_file": reader},
                        specs=(HookSpec("filter", ("tool.after_execution",), "result_text", filter_page),))
-    assert result.success and result.content == "filtered null null\n"
-    assert seen == [(16384, True)]
+    assert result.success and result.content == "filtered\n"
+    assert seen == [(16384, False)]
 
 
 @requires_quickjs
@@ -1801,12 +1853,10 @@ async def test_hook_invalidates_read_file_text_and_offsets_even_for_same_text(tm
         return ResultTextDecision.replace(ctx.payload["content"] if action == "identical" else "filtered")
 
     result = await run(tmp_path, """
-const page = await tools.read_file({path: "data", limit: 1, with_meta: true});
-console.log(page.has_more, page.next_offset, page.next_byte_offset);
-console.log(page.text);
+console.log(await tools.read_file({path: "data", limit: 1}));
 """, specs=(HookSpec("filter", ("tool.after_execution",), "result_text", filter_page),))
     assert result.success, result.error
-    assert result.content.startswith("null null null\n")
+    assert "truncated" not in result.raw_output["calls"][0]
     if action == "identical":
         assert "1|private" in result.content
     else:
@@ -2979,7 +3029,10 @@ async def test_generated_body_uses_native_write_limit_without_logging_body(tmp_p
     text = "abcd" * 65536
     (tmp_path / "source.txt").write_text(text)
     result = await run(tmp_path, """
-const text = await tools.read_file({path: "source.txt"});
+let text = "";
+for (let byte_offset = 0; byte_offset < 262144; byte_offset += 16384) {
+  text += await tools.read_file({path: "source.txt", byte_offset});
+}
 await tools.write_file({path: "copy.txt", content: text});
 console.log(text.length);
 """, tools=write_tools)
@@ -3263,11 +3316,11 @@ def test_hidden_tool_help_includes_bounds_defaults_and_action_rules_without_chan
     code = script_help(tools)
     signatures = {line.split("(", 1)[0]: line for line in code.splitlines() if line.startswith("tools.")}
     read = signatures["tools.read_file"]
-    assert "offset?: number /* integer, >=1 */" in read and "limit?: number /* integer, 1..2000 */" in read
-    assert "default 500" not in read and "default 1" not in read
+    assert "offset?: number /* integer, >=1, default 1 */" in read and "limit?: number /* integer, 1..2000, default 500 */" in read
+    assert "with_meta" not in code and "256 KiB" not in code
     assert tools["read_file"].parameters["properties"]["limit"]["default"] == 500
-    assert "256 KiB" in code and "1-based" in code and "byte_offset (even 0)" in code
-    assert "next_byte_offset:number|null" in read
+    assert "Starting line number" in code and "byte_offset (even 0)" in code
+    assert read.endswith("Promise<string>")
     assert "1..100 chars" in signatures["tools.web_search"]
     assert "timeout?:" not in signatures["tools.bash"] and "exit_code:number|null" in signatures["tools.bash"]
     assert "Foreground commands share the script deadline" in code and "job_id?:string" in code
@@ -3287,7 +3340,7 @@ def test_hidden_tool_help_includes_bounds_defaults_and_action_rules_without_chan
     assert "next chunk_index in the text receipt" in code and "next_chunk_index" not in code
     assert "Discard an uncommitted transaction" in code and "up to 16 KiB" in code
     assert "Call directly for clear commands" not in code
-    assert "LINE_NUMBER|" not in code and "default: 500" not in code
+    assert "LINE_NUMBER|" not in code and "default: 500" in code
 
 
 @pytest.mark.parametrize("mode", ["coexist", "hide_readonly", "hide_all_eligible"])

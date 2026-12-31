@@ -107,11 +107,18 @@ for (const path of ["a.md", "b.md", "c.md"]) {
 工具结构化结果中超出 JavaScript 安全整数范围的整数会转为 `BigInt`。
 写脚本时用 `9007199254740993n` 或 `BigInt("9007199254740993")` 保留精度。
 工具参数、日志和返回值会将 `BigInt` 保留为 JSON 整数，遇到超出安全范围的整数 `Number` 会报错。
-需要分页信息时传入 `with_meta: true`。先在脚本外用 `tool_search` 发现 MCP 工具，按返回的方式调用。
+脚本中的 `read_file` 和直调按相同规则分页，脚本拿到不带行号的正文。删除旧脚本里的 `with_meta`。
+看到截断提示时，用 `offset` 或 `byte_offset` 从提示的位置续读。`glob` 匹配完整时返回路径列表，
+结果不完整时返回原生警告文本。
+
+先在脚本外用 `tool_search` 发现 MCP 工具，按返回的方式调用。
 对标明使用 `tools.call` 的工具，V3 用返回的完整名称调用 `await tools.call(name, args)`，
 V2 用返回的 `tool_ref` 调用 `await tools.call(ref, args)`。两者的 `args` 都是符合
 `input_schema` 的 JavaScript 对象。子调用沿用主循环的权限、
 审批、Hook 和预算。批准后继续执行等待中的调用，拒绝后脚本停止。
+
+设置 `max_tool_calls` 后，调用一次 `run_code` 和脚本内每次调用工具各计一次，与直调共用总额度。
+主模型运行脚本不消耗子 Agent 的委托额度。子 Agent 直调或运行脚本仍受上级委托额度限制。
 
 当本轮提供 `write_file`、`edit_file`、`append_file`、`apply_patch` 和 Bash 工具时，
 脚本会串行执行这些调用。后续失败不会回滚已完成的写入，重试前先看回执。

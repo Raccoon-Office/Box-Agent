@@ -20,7 +20,7 @@ from ..jobs.tools import JobKillTool, JobListTool, JobOutputTool
 from ..file.apply_patch_tool import ApplyPatchTool
 from ..file.email_tool import ReadEmailTool
 from ..file.jsonl_tool import JsonlQueryTool
-from ..file.read_tool import MissingFileResult, ReadTool, _program_read_window
+from ..file.read_tool import MissingFileResult, ReadTool
 from ..file.validate_table_tool import ValidateTableTool
 from ..file_tools import AppendTool, EditTool, SearchFilesTool, WriteTool
 from ..image_inspection_tool import ImageInspectionTool
@@ -63,7 +63,6 @@ class Shortcut(NamedTuple):
     first: str | None
     targets: tuple[type[Tool], ...]
     result: str = "text"
-    with_meta: bool = False
 
 
 # Special calling conventions belong to these exact implementations. New tools
@@ -71,13 +70,13 @@ class Shortcut(NamedTuple):
 DEFAULT_SHORTCUT = Shortcut(None, ())
 
 SHORTCUTS = {
-    "read_file": Shortcut("path", (ReadTool,), with_meta=True),
+    "read_file": Shortcut("path", (ReadTool,), "page"),
     "write_file": Shortcut("path", (WriteTool,)),
     "edit_file": Shortcut("path", (EditTool,)),
     "append_file": Shortcut("path", (AppendTool,)),
     "apply_patch": Shortcut("patch", (ApplyPatchTool,)),
     "query_jsonl": Shortcut("path", (JsonlQueryTool,), "json"),
-    "glob": Shortcut("pattern", (GlobTool,), "paths", with_meta=True),
+    "glob": Shortcut("pattern", (GlobTool,)),
     "grep": Shortcut("pattern", (GrepTool,)),
     "search_files": Shortcut("pattern", (SearchFilesTool,)),
     "read_email": Shortcut("path", (ReadEmailTool,), "json"),
@@ -288,13 +287,7 @@ class ChildToolScope:
             self._readers.remove(task)
 
     async def __call__(self, name: str, arguments: dict[str, Any]) -> ToolResult:
-        if name != "read_file":
-            return await self.dispatch(self, name, arguments)
-        token = _program_read_window.set(None)
-        try:
-            return await self.dispatch(self, name, arguments)
-        finally:
-            _program_read_window.reset(token)
+        return await self.dispatch(self, name, arguments)
 
     def prepare(self, name: str, arguments: dict[str, Any]) -> ToolCallRecord:
         request = ToolCall(
@@ -317,8 +310,6 @@ class ChildToolScope:
             raise ToolInvocationRejected(
                 "CHILD_TOOL_UNAVAILABLE", error or f"{actual} is not available to run_code",
             )
-        if name == "read_file" and actual == "read_file":
-            _program_read_window.set((call.call_id, 256 * 1024))
         return call
 
 
@@ -328,18 +319,6 @@ class ChildReply(ToolResult):
     result_kind: str
     write_completed: bool = False
     write_paths: list[str] | None = None
-    page: dict[str, Any] | None = None
-
-
-def _read_page(result: ToolResult, content: str) -> ChildReply:
-    """Pass the reader's bounded page, never parse presentation text."""
-    data = result.program_data
-    if data is None:
-        return ChildReply(success=True, content=content, result_kind="text")
-    page = {key: data[key] for key in ("has_more", "next_offset", "next_byte_offset")}
-    if "warning" in data:
-        page["warning"] = data["warning"]
-    return ChildReply(success=True, content=data["text"], result_kind="text", page=page)
 
 
 def child_reply(
@@ -400,19 +379,11 @@ def child_reply(
         return ToolResult(success=False, error=f"{call.name} completed with a transient followup. Do not replay it.")
     if not unchanged:
         return ChildReply(success=True, content=prepared.content, result_kind="text")
-    if call.name == "glob" and call.requested_name == "glob":
-        raw = result.raw_output or {}
-        # Incomplete glob pages keep the returned paths only in raw_output.
-        # Read them only after the result-text hook checks above.
-        return ChildReply(success=True, content=content, result_kind="paths",
-                          program_data=raw.get("files", result.program_data),
-                          page={"truncated": bool(raw.get("truncated"))})
-    if call.name == "read_file" and call.requested_name == "read_file":
-        return _read_page(result, content)
     spec = SHORTCUTS.get(call.name)
     kind = spec.result if spec else "mcp" if call.tool_id else "text"
     if call.requested_name == "call_tool" and spec:
         kind = "text"
     # Keep host-facing text separate from the tool's model-only projection.
     return ChildReply(success=True, content=prepared.content, result_kind=kind,
-                      program_data=result.program_data, model_context=prepared.model_content)
+                      program_data=result.program_data, model_context=prepared.model_content,
+                      raw_output=result.raw_output)

@@ -135,13 +135,22 @@ Logs and the final JSON-serializable return value are delivered together through
 Integers outside JavaScript's safe range in structured tool results arrive as `BigInt`.
 Use literals like `9007199254740993n` or `BigInt("9007199254740993")` for exact integers.
 Tool arguments, logs and returns preserve them as JSON integers and reject unsafe integer `Number` values.
-Use `with_meta: true` for pagination. Discover MCP tools with `tool_search`
+Scripted `read_file` uses the same pages as direct calls and returns plain text without line numbers.
+Remove `with_meta` from older scripts. When a page is truncated, resume with `offset` or
+`byte_offset` at the position in the host notice. `glob` returns a list of paths for complete
+results and the native warning text for incomplete results.
+
+Discover MCP tools with `tool_search`
 outside the script and follow the returned invocation. For tools routed through
 `tools.call`, pass the exact discovered name in V3 (`await tools.call(name, args)`)
 or the returned `tool_ref` in V2 (`await tools.call(ref, args)`). In both cases,
 `args` is a JavaScript object matching `input_schema`. Child calls use the
 main loop's permissions, approvals, hooks and budgets. Approval resumes the
 pending call. A denial stops the script.
+
+When `max_tool_calls` is set, each `run_code` invocation and each tool it calls
+count toward the same limit as direct calls. Only sub-agents spend the parent's
+delegated budget, including when they use scripts.
 
 The `run_code` schema includes the initial tool signatures and examples.
 Later discoveries give the calling convention in `tool_search`'s `invocation`

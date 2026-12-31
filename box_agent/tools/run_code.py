@@ -148,9 +148,8 @@ def _object_type(
 # Return values after script projection and host filtering.
 _SCRIPT_RETURNS = {
     "inspect_images": "{images:object[]} | string",
-    "read_file": ("string | {text:string, has_more:boolean|null, next_offset:number|null, "
-                  "next_byte_offset:number|null, warning?:string}"),
-    "glob": "string[] | string | {paths:string[]|null, truncated:boolean|null, text?:string}",
+    "read_file": "string",
+    "glob": "string[] | string",
     "search_files": "string /* relative paths, matches, no-match text, hints or warnings */",
     "web_search": ("{Result:{WebResults:Array<{Url:string, Title:string, Snippet:string, "
                    "reference_tag?:string}>}} | string"),
@@ -191,20 +190,9 @@ def script_return_help(name: str) -> str:
     return f" Returns {result}." + (f" {_WEB_SEARCH_HELP}" if name == "web_search" else "")
 
 
-def _script_fields(name: str, schema: dict[str, Any], description: str) -> tuple[dict[str, Any], str]:
+def _script_fields(schema: dict[str, Any], description: str) -> tuple[dict[str, Any], str]:
     """Project only differences from direct invocation onto a request-local copy."""
     props = dict(schema.get("properties", {}))
-    spec = SHORTCUTS.get(name, DEFAULT_SHORTCUT)
-    if spec.with_meta and spec.result == "text":
-        for key, hint in (("offset", "Starting line, 1-based."), ("limit", "Maximum line count."),
-                          ("refresh", "Controls direct model context, not the returned page.")):
-            if key in props:
-                props[key] = {**props[key], "description": hint}
-                if key != "refresh":
-                    props[key].pop("default", None)
-    if spec.with_meta:
-        props["with_meta"] = {"type": "boolean", "default": False, "description": "true returns a metadata object."}
-
     # Render native key=value examples as JavaScript object fields only for declared keys.
     if props:
         keys = "|".join(map(re.escape, props))
@@ -246,21 +234,19 @@ def _signature(
     name: str, schema: dict[str, Any], *, expanded: bool = False, description: str = "",
 ) -> str:
     spec = SHORTCUTS.get(name, DEFAULT_SHORTCUT)
-    props, description = _script_fields(name, schema, description)
+    props, description = _script_fields(schema, description)
     required = schema.get("required", [])
     keys = list(dict.fromkeys(([spec.first] if spec.first in props else []) + list(required)))
     optional = [key for key in props if key not in keys]
     if not expanded:
         if name == "read_file":
-            optional = [key for key in ("offset", "limit") if key in props]
+            optional = [key for key in ("offset", "limit", "byte_offset") if key in props]
         elif name == "query_jsonl":
             optional = [key for key in ("fields", "where", "limit", "cursor") if key in props]
         elif name == "validate_table":
             optional = [key for key in ("fields", "dry_run", "profile") if key in props]
         elif name not in {"write_file", "bash"}:
             optional = optional[:3]
-        if spec.with_meta and "with_meta" not in optional:
-            optional.append("with_meta")
     fields = {key: props.get(key, {}) for key in keys + optional}
     result = _SCRIPT_RETURNS.get(name, "unknown" if spec is DEFAULT_SHORTCUT else "string")
     signature = f"tools.{name}(args: {_object_type(fields, required, expanded=expanded)}): Promise<{result}>"
@@ -423,13 +409,13 @@ def describe_run_code(prepared: PreparedTools) -> PreparedTools:
                 f"{name}: {view.script_description or public['description']}", schema.get("properties", {}),
             ))
     if "read_file" in names:
-        window = "" if "read_file" in routes else "read_file: 256 KiB plain text by default. "
-        lines.append(window + "Set with_meta:true and follow next_offset or "
-                     "next_byte_offset as offset or byte_offset before parsing. Filtered: has_more:null.\n"
-                     'Single page: return JSON.parse(await tools.read_file({path: "items.json"})).items.length;')
-    if "glob" in names and "glob" not in routes:
-        lines.append("glob: with_meta:true for paths and truncated.")
+        lines.append("read_file returns plain text without line numbers. Single page: "
+                     'return JSON.parse(await tools.read_file({path: "items.json"})).items.length;')
     if FILE_BODY_FIELDS.keys() & set(names):
+        lines.append(
+            "When modifying existing files, reuse their content instead of embedding it again. "
+            "Prefer targeted edits or read, transform, and write back."
+        )
         lines.append(r"File writes run serially. In template literals escape backticks and ${ as \` and \${.")
     if "edit_file" in names and "edit_file" not in routes:
         lines.append("Read first. Match old_str exactly including whitespace, unique unless replace_all:true.")
@@ -504,22 +490,14 @@ class _ChildProgress:
         return ToolResult(success=False, error=error, raw_output=receipt)
 
 
-def _child_value(result: ToolResult, with_meta: bool, name: str) -> Any:
+def _child_value(result: ToolResult) -> Any:
     value = result.content
     if not isinstance(result, ChildReply):
         return value
-    if with_meta:
-        if name == "glob":
-            if result.page is None:
-                return {"paths": None, "truncated": None, "text": value}
-            return {"paths": result.program_data, **result.page}
-        return {"text": value, **(result.page or {"has_more": None, "next_offset": None, "next_byte_offset": None})}
     if result.program_data is not None:
-        return result.program_data
+        return result.program_data["text"] if result.result_kind == "page" else result.program_data
     if result.model_context is not None:
         value = result.model_context
-    if result.result_kind == "paths":
-        return [] if value == "No files found." else value.splitlines()
     if result.result_kind == "json" or (
         result.result_kind in {"search", "mcp"} and value.lstrip().startswith(("{", "["))
     ):
@@ -550,7 +528,7 @@ def quickjs_available() -> bool:
     return _WORKER.is_file() and hasattr(quickjs_rs, "Runtime")
 
 
-def _request(name: str, payload: str, prepared: PreparedTools | None) -> tuple[str, dict[str, Any], bool, str]:
+def _request(name: str, payload: str, prepared: PreparedTools | None) -> tuple[str, dict[str, Any], str]:
     argv = json.loads(payload)
     routed = name == "call"
     by_name = prepared is not None and prepared.routes_by_name
@@ -574,12 +552,9 @@ def _request(name: str, payload: str, prepared: PreparedTools | None) -> tuple[s
             label = prepared.route_refs.get(argv[0], name)
     if routed:
         if by_name:
-            return "call_tool", {"name": argv[0], "arguments": args}, False, label
-        return "call_tool", {"tool_ref": argv[0], "arguments_json": json.dumps(args)}, False, label
-    with_meta = SHORTCUTS.get(name, DEFAULT_SHORTCUT).with_meta and args.pop("with_meta", False)
-    if not isinstance(with_meta, bool):
-        raise ValueError(f"{name} with_meta must be a boolean")
-    return name, args, with_meta, label
+            return "call_tool", {"name": argv[0], "arguments": args}, label
+        return "call_tool", {"tool_ref": argv[0], "arguments_json": json.dumps(args)}, label
+    return name, args, label
 
 
 class _ChildStopped(Exception):
@@ -619,7 +594,7 @@ def _outer_call_hint(prepared: PreparedTools, args: dict[str, Any]) -> str | Non
 
 
 async def _dispatch_child(
-    dispatch: _Dispatch, tool: str, args: dict[str, Any], with_meta: bool,
+    dispatch: _Dispatch, tool: str, args: dict[str, Any],
     record: dict[str, Any], index: int, notes: dict[int, str],
 ) -> tuple[str | None, Any]:
     try:
@@ -660,12 +635,15 @@ async def _dispatch_child(
                 message += " Changing arguments cannot enable this tool. Use an available alternative."
         raise _ChildStopped(message, result.permission_request)
     record["status"] = "ok"
-    if isinstance(result, ChildReply) and result.page:
-        if result.page.get("has_more") or result.page.get("truncated"):
-            record["truncated"] = True
-            offsets = ", ".join(f"{k}={v}" for k, v in result.page.items() if k.startswith("next_") and v is not None)
-            notes[index] = f"{label} output was truncated." + (f" Continue with {offsets}." if offsets else "")
-    return None, _child_value(result, with_meta, tool)
+    # Host-only pagination notices. Never pass the UI payload to the script.
+    raw = result.raw_output if isinstance(result, ChildReply) and result.raw_output else {}
+    if raw.get("has_more") is True or raw.get("truncated") is True:
+        record["truncated"] = True
+        offsets = ", ".join(
+            f"{key}={raw[key]}" for key in ("next_offset", "next_byte_offset") if type(raw.get(key)) is int
+        )
+        notes[index] = f"{label} output was truncated." + (f" Continue with {offsets}." if offsets else "")
+    return None, _child_value(result)
 
 
 @asynccontextmanager
@@ -869,14 +847,14 @@ class RunCodeTool(EventEmittingTool):
         async def respond(key: int, name: str, payload: str, record: dict[str, Any], index: int) -> None:
             assert dispatch is not None
             try:
-                tool, args, meta, label = _request(name, payload, prepared)
+                tool, args, label = _request(name, payload, prepared)
             except (ValueError, RecursionError) as exc:
                 record["status"] = "failed"
                 error, value = "TypeError", f"INVALID_TOOL_ARGUMENTS: {exc}"
                 notes[index] = f"{name} failed: INVALID_TOOL_ARGUMENTS"
             else:
                 record["name"] = label
-                error, value = await _dispatch_child(dispatch, tool, args, meta, record, index, notes)
+                error, value = await _dispatch_child(dispatch, tool, args, record, index, notes)
                 if not error:
                     value = _encode_result(value)
             # The worker can finish while a sibling reply is in transit. Its
