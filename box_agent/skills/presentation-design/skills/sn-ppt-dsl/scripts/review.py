@@ -7,6 +7,8 @@ import math
 from pathlib import Path
 import re
 from tempfile import NamedTemporaryFile
+import xml.etree.ElementTree as ET
+from zipfile import ZipFile
 
 
 def file_hash(path: Path) -> str:
@@ -44,11 +46,38 @@ def preview_reference(pptx: Path, preview: Path) -> str:
         return str(path)
 
 
+def _page_contents(pptx: Path) -> list[str]:
+    """Visible pixels alone miss edits to notes and chart data."""
+    from chart_verification import NS, _relationships
+
+    contents = []
+    with ZipFile(pptx) as archive:
+        presentation = "ppt/presentation.xml"
+        slides = _relationships(archive, presentation)
+        order = ET.fromstring(archive.read(presentation)).findall("{*}sldIdLst/{*}sldId")
+        for item in order:
+            slide = slides[item.attrib[f"{{{NS['r']}}}id"]]
+            root = ET.fromstring(archive.read(slide))
+            parts = [t.text for t in root.iterfind(".//{*}t")]
+            for target in _relationships(archive, slide).values():
+                if target.startswith(("ppt/notesSlides/", "ppt/charts/")) and target.endswith(".xml"):
+                    parts.append(hashlib.sha256(archive.read(target)).hexdigest())
+            contents.append(hashlib.sha256(json.dumps(parts).encode()).hexdigest())
+    return contents
+
+
 def make_review_images(pptx: Path, output: Path, text_report: dict, charts: list[dict], batch_size=4) -> dict:
     from PIL import Image, ImageDraw
     from review_image import write_copy
     images = sorted(output.glob("slide_*.png"), key=lambda path: int(path.stem.split("_")[-1]))
     pages = []
+    try:
+        contents = _page_contents(pptx)
+    except (KeyError, ET.ParseError):
+        # Incomplete optional parts prevent reuse across versions, not a fresh inspection.
+        contents = []
+    if len(contents) != len(images):
+        contents = [None] * len(images)
     chart_pages = {chart["page"] for chart in charts}
     for index, path in enumerate(images, 1):
         risk = []
@@ -61,6 +90,7 @@ def make_review_images(pptx: Path, output: Path, text_report: dict, charts: list
             view = path.with_suffix(".jpg")
             view_hash = write_copy(image, view)
         pages.append({"page": index, "file": path.name, "sha256": file_hash(path),
+                      "content_sha256": contents[index - 1],
                       "dimensions": dimensions, "risks": risk, "view_file": view.name, "view_sha256": view_hash})
     count = math.ceil(len(pages) / batch_size)
     sizes = [len(pages) // count + (index < len(pages) % count) for index in range(count)]
@@ -148,7 +178,7 @@ def manifest_for_digest(preview: Path, source_sha256: str, *, require_text_verif
     return data
 
 
-def _page_evidence(manifest: dict, page: int, filenames: list[str]) -> list[dict]:
+def _page_evidence(manifest: dict, page: int, filenames: list[str], *, preview: Path = Path()) -> list[dict]:
     """Accept only current per-page or small-batch preview images for this page."""
     if not filenames:
         raise ValueError("review 须提供已查看的 --evidence-image；总览图不能作为逐页证据")
@@ -170,7 +200,9 @@ def _page_evidence(manifest: dict, page: int, filenames: list[str]) -> list[dict
     if not evidence:
         raise ValueError(f"第 {page} 页没有对应的审阅图证据")
     if page in manifest["risk_pages"] and not any(item["scale"] == "full" for item in evidence):
-        raise ValueError(f"第 {page} 页是风险页，须查看 slide_NN.png 原尺寸单页图")
+        item = manifest["pages"][page - 1]
+        image = preview / item.get("view_file", item["file"])
+        raise ValueError(f"第 {page} 页是风险页，须查看原尺寸单页图 {image}，用实际看过的本稿单页图完整路径补充 --evidence-image。")
     return evidence
 
 
@@ -217,7 +249,7 @@ def _write_review(pptx: Path, preview: Path, manifest: dict, results: dict) -> d
     passed = sorted(page for page, record in results.items() if record["status"] == "pass")
     fixes = sorted(page for page, record in results.items() if record["status"] == "fix")
     pending = sorted(set(range(1, manifest["slide_count"] + 1)) - set(passed) - set(fixes))
-    repair_status = unresolved_status(pptx)
+    repair_status = unresolved_status(pptx, visual_review=True)
     status = "partial" if repair_status == "partial" else "needs_fix" if fixes or repair_status else "partial" if pending else "passed"
     text_failures = [page["page"] for page in manifest["text_verification"].get("pages", []) if not page["ok"]]
     if not manifest["text_verification"].get("ok"):
@@ -248,7 +280,7 @@ def reconcile_review(pptx: Path, preview: Path, *, allow_diagnostic: bool = Fals
     report_path = pptx.parent / "qa" / "visual_review.json"
     old = json.loads(report_path.read_text(encoding="utf-8")) if report_path.exists() else {}
     hashes = {page["page"]: page["sha256"] for page in manifest["pages"]}
-    # 仅复用相同页码且像素未变的审阅；旧版无哈希的“通过”记录不能复用。
+    # Cross-version reuse also requires evidence for content that may not affect the pixels.
     from repair import unresolved_issues
     issues = {row["page"]: row["status"] for row in unresolved_issues(pptx)}
     previous = {key: old.get(key) for key in ("preview_directory", "manifest_sha256", "source_sha256")}
@@ -262,6 +294,12 @@ def reconcile_review(pptx: Path, preview: Path, *, allow_diagnostic: bool = Fals
             continue
         if status not in {"pass", "fix"} or item.get("image_sha256") != hashes.get(page):
             continue
+        if status == "pass" and old.get("source_sha256") != manifest["source_sha256"]:
+            current = manifest["pages"][page - 1]
+            if not item.get("content_sha256") or item["content_sha256"] != current.get("content_sha256"):
+                continue
+            if item.get("risks") != current["risks"]:
+                continue
         if page in issues and (status == "pass" or issues[page] == "awaiting_review"):
             continue
         origin = item.get("review_origin")
@@ -318,7 +356,7 @@ def record_review(pptx: Path, preview: Path, pages: list[int], status: str, find
                 if folder.resolve() != preview and other.is_file() and file_hash(other) != current_hash:
                     raise ValueError(f"{value} 在前后两稿中对应不同画面。请直接看 {current}，把这个完整路径传给 --evidence-image。")
         names.append(value)
-    evidence_by_page = {page: _page_evidence(manifest, page, names) for page in set(pages)}
+    evidence_by_page = {page: _page_evidence(manifest, page, names, preview=preview) for page in set(pages)}
     for page in pages:
         if status == "pass":
             validate_pass(pptx, page)
@@ -333,6 +371,8 @@ def record_review(pptx: Path, preview: Path, pages: list[int], status: str, find
         else:
             close_issue(pptx, page)
         results[page] = {"page": page, "status": status, "image_sha256": manifest["pages"][page - 1]["sha256"],
+                         "content_sha256": manifest["pages"][page - 1].get("content_sha256"),
+                         "risks": manifest["pages"][page - 1]["risks"],
                          "evidence_images": evidence, "finding": finding.strip(), "reviewed_at": _now()}
     return _write_review(pptx, preview, manifest, results)
 
@@ -367,7 +407,7 @@ def current_review_status(pptx: Path) -> str:
     from verify import text_verification_current
     if not text_verification_current(manifest["text_verification"]):
         return "stale"
-    return unresolved_status(pptx) or report.get("status", "partial")
+    return unresolved_status(pptx, visual_review=True) or report.get("status", "partial")
 
 
 def managed_preview_name(name: str) -> bool:

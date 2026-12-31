@@ -61,8 +61,10 @@ def test_last_review_publishes_and_remaining_pages_have_direct_paths(tmp_path):
                      f"第{page}页标题、正文和图形清楚，页面完整。", "--evidence-image", image)
         if page < manifest["slide_count"]:
             assert result["next_action"] == "inspect_pending_pages"
+            assert "delivery_note" not in result
             assert {p["page"] for p in result["pages_to_inspect"]} == set(range(page + 1, manifest["slide_count"] + 1))
     assert result["next_action"] == "publish"
+    assert "delivery_path" in result["delivery_note"] and "逐页" in result["delivery_note"]
     assert result["pending_pages"] == result["fix_pages"] == []
     assert file_hash(Path(result["delivery_path"])) == digest
     repreview = cli("preview", pptx)

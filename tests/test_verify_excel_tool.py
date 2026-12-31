@@ -12,7 +12,7 @@ from openpyxl import Workbook, load_workbook
 from openpyxl.chart import BarChart, Reference
 import pytest
 
-from box_agent.tools.file.verify_excel_tool import VerifyExcelTool
+from box_agent.tools.file.verify_excel_tool import VerifyExcelTool, fingerprint
 from box_agent.agent import Agent
 from box_agent.tools.engine.engine import DefaultToolEngine
 
@@ -756,7 +756,16 @@ async def test_version_and_permissions_are_checked_on_delivery_and_after_resume(
         assert (await gate.check()).code == "WORKBOOK_CHECK_STALE"
         if name == "path":
             assert (await tool.invoke({"path": example[name]}, context=ToolInvocationContext(completion_gate=gate))).success
-            assert (await gate.check()).code == "WORKBOOK_CHECK_STALE"  # Rows still refer to original bytes.
+            issue = await gate.check()
+            assert issue.code == "WORKBOOK_CHECK_STALE" and issue.advisory
+            assert "逐行比对" in issue.message and "rules" in issue.message
+            assert "summary" in issue.message and "图表引用" in issue.message
+            assert str(tmp_path) not in issue.message
+            rows_only = {k: v for k, v in example.items() if k != "summary"}
+            assert (await tool.invoke(rows_only, context=ToolInvocationContext(completion_gate=gate))).success
+            issue = await gate.check()
+            assert "逐行比对" not in issue.message
+            assert "分组汇总" in issue.message and "图表引用" in issue.message
         path.write_bytes(original)
         assert (await tool.invoke(example, context=ToolInvocationContext(completion_gate=gate))).success
         assert not await gate.check()
@@ -788,6 +797,40 @@ async def test_verified_copy_can_replace_output_only_for_the_checked_scope(tmp_p
     assert not await gate.check()
     (tmp_path / example["source"]).write_text("another version")
     assert (await gate.check()).code == "WORKBOOK_CHECK_STALE"
+
+
+@pytest.mark.asyncio
+async def test_stale_scope_lists_remaining_evidence_without_invalidating_current_results(tmp_path, example):
+    from box_agent.tools.completion_checks import CompletionContext
+
+    tool = _tool(tmp_path)
+    ctx = CompletionContext((), lambda: False)
+    gate = await tool.create_completion_gate(ctx)
+    path = tmp_path / example["path"]
+    preserve = tmp_path / "original.xlsx"
+    shutil.copyfile(path, preserve)
+    files = {"path": path, "preserve": preserve}
+
+    digests = {key: fingerprint(file)[0] for key, file in files.items()}
+    passed = {"status": "valid"}
+    gate.observe(files, digests, {"text_sheet": "Overview"}, passed)
+    gate = await tool.restore_completion_gate(ctx, json.loads(json.dumps(gate.snapshot())))
+    path.write_bytes(path.read_bytes() + b"changed")
+    issue = await gate.check_delivery({path.name})
+    assert issue.code == "WORKBOOK_CHECK_STALE" and issue.advisory
+    assert "text_sheet" in issue.message and "preserve" in issue.message
+    assert "rules" not in issue.message and "summary" not in issue.message
+    legacy = gate.snapshot()
+    for row in legacy["records"][str(path)].values():
+        row.pop("kind", None)
+    restored = await tool.restore_completion_gate(ctx, legacy)
+    assert (await restored.check()).code == "WORKBOOK_CHECK_STALE"
+    digests["path"] = fingerprint(path)[0]
+    gate.observe({"path": path}, digests, {"text_sheet": "Overview"}, passed)
+    issue = await gate.check()
+    assert "preserve" in issue.message and "text_sheet" not in issue.message
+    gate.observe(files, digests, {}, passed)
+    assert not await gate.check()
 
 
 def _receipt(path="sales.xlsx"):
@@ -882,7 +925,9 @@ async def test_unknown_calculation_or_incomplete_comparison_is_not_a_confirmed_d
     source = tmp_path / example["source"]
     original = source.read_bytes()
     source.write_bytes(original + b"\n")
-    assert (await gate.check()).code == "WORKBOOK_CHECK_STALE"
+    issue = await gate.check()
+    assert issue.code == "WORKBOOK_CHECK_STALE" and issue.advisory
+    assert "summary" in issue.message and "只传 path" in issue.message
     source.write_bytes(original)
     legacy = gate.snapshot()
     records = legacy["records"][str(tmp_path / example["path"])]
@@ -990,12 +1035,13 @@ def test_chart_feedback_pairs_the_actual_series_with_real_group_rows(measured, v
 def test_chart_diagnosis_uses_one_series_and_does_not_guess_disjoint_ranges(verifier):
     chart = {"sheet": "Q'1", "chart": 1, "cat": "'Q''1'!A4:A6", "val": "'Q''1'!B4:B6"}
     cols = {"team": 1, "amount": 2}
-    issue = verifier._chart_problem([chart], "Q'1", cols, {"a": 4, "b": 6}, "team", "amount")
+    series, issue = verifier._compare_chart([chart], "Q'1", cols, {"a": 4, "b": 6}, "team", "amount")
+    assert series is None
     assert issue["expected"] == {"count": 2} and issue["actual"]["val_count"] == 3
-    assert verifier._chart_problem([chart], "Q'1", cols, {"a": 4, "b": 5, "c": 6}, "team", "amount") is None
-    assert verifier._chart_problem([], "Q'1", cols, {"a": 4}, "team", "amount")["actual"] is None
+    assert verifier._compare_chart([chart], "Q'1", cols, {"a": 4, "b": 5, "c": 6}, "team", "amount") == (chart, None)
+    assert verifier._compare_chart([], "Q'1", cols, {"a": 4}, "team", "amount")[1]["actual"] is None
     single = dict(chart, cat="'Q''1'!A4", val="'Q''1'!B4")
-    assert verifier._chart_problem([single], "Q'1", cols, {"a": 4}, "team", "amount") is None
+    assert verifier._compare_chart([single], "Q'1", cols, {"a": 4}, "team", "amount") == (single, None)
     named = dict(chart, cat="NamedLabels")
     assert not list(verifier._chart_lengths([named]))
 
@@ -1054,6 +1100,40 @@ async def test_append_evidence_includes_styled_empty_cells_and_scoped_review(tmp
     evidence = result.raw_output["acceptance"]
     assert "original_cells" in evidence["verified"] and "source" not in str(evidence["review"])
     assert "用户" in evidence["scope"] and "缓存" not in str(evidence["review"])
+
+
+def test_chart_evidence_is_from_the_matched_saved_series_only(measured, verifier):
+    from box_agent.tools.file.verify_excel_tool import _acceptance
+
+    path, options, _ = measured
+    book = load_workbook(path)
+    summary = book["By team"]
+    # The matching series is beyond the report's first eight chart samples.
+    for _ in range(8):
+        other = BarChart()
+        other.add_data(Reference(summary, min_col=2, min_row=3, max_row=3))
+        other.set_categories(Reference(summary, min_col=1, min_row=3, max_row=3))
+        summary._charts.insert(0, other)
+    book.create_sheet("Notes")
+    book.save(path)
+    options["text_sheet"] = "Notes"
+    report = verifier.verify(options)
+    assert report["status"] == "valid" and len(report["charts"]) == 8
+    evidence = _acceptance(report, None, None, "")
+    assert evidence["chart_series"] == {
+        "sheet": "By team", "chart": 9, "groups": 2,
+        "cat": "'By team'!$A$3:$A$4", "val": "'By team'!$B$3:$B$4",
+    }
+    assert "preview_excel.py" in evidence["scope"] and "打印" in evidence["scope"]
+    assert "未读到" in str(evidence["review"])
+
+    summary._charts[-1].series[0].val.numRef.f = "'By team'!$B$3:$B$3"
+    book.save(path)
+    broken = verifier.verify(options)
+    assert broken["issues"][0]["code"] == "chart_mismatch"
+    failed = _acceptance(broken, None, None, "")
+    assert "chart_series" not in failed and "chart_links" not in failed["verified"]
+    assert "scope" not in failed
 
 
 def test_verified_scope_keeps_real_gaps_distinct_from_normal_empty_caches(measured, verifier):

@@ -59,6 +59,17 @@ function shortlistCatalog(input, recommendation) {
   return layouts.length ? { themes, layouts, requestedTheme } : null;
 }
 
+function outlinePage(input, page) {
+  const slide = input.outline.slides[page - 1];
+  return {
+    page, title: slide.title, message: slide.message, bullets: slide.bullets,
+    layout_hint: slide.layout,
+    visual_hint: slide.visual,
+    hard_requirements: slide.hard_requirements,
+    quantitative_evidence_count: outlineQuantitativeEvidenceCount(slide, input.outline.source_mode),
+  };
+}
+
 function writeInput(file, input, root) {
   const requestDir = path.join(root, "qa", "design", input.input_hash);
   const detailDir = path.join(requestDir, "catalog");
@@ -102,13 +113,7 @@ function writeInput(file, input, root) {
       return { path: packet, sha256: require("crypto").createHash("sha256").update(body).digest("hex") };
     });
   };
-  const contentFiles = packets("pages", input.outline.slides.map((slide, index) => ({
-    page: index + 1, title: slide.title, message: slide.message, bullets: slide.bullets,
-    layout_hint: slide.layout,
-    visual_hint: slide.visual,
-    hard_requirements: slide.hard_requirements,
-    quantitative_evidence_count: outlineQuantitativeEvidenceCount(slide, input.outline.source_mode),
-  })));
+  const contentFiles = packets("pages", input.outline.slides.map((_, index) => outlinePage(input, index + 1)));
   const themeIndexEntry = theme => ({
     id: theme.id,
     description: theme.description,
@@ -310,14 +315,24 @@ function main() {
       || pages.some(page => !Number.isInteger(page) || page < 1 || page > input.outline.slides.length)
       || (fields.includes("slides") && !pages.length)) throw new Error("Correction requires --pages 1,2 or explicit --fields; slides require page scope");
     const correctionFile = path.join(path.dirname(input.request_file), "correction.json");
+    const pageOnly = fields.length === 1 && fields[0] === "slides";
     writeCorrection(correctionFile, { brief_file: input.request_file, base_session_id: response.session_id,
       base_response_hash: response.response_hash, requires_full_read: false,
       original_decision: original, page_count: input.outline.slides.length,
       editable_fields: fields, scope: { pages },
+      ...(pageOnly ? { outline_pages: pages.map(page => outlinePage(input, page)) } : {}),
       issues: fields.map(field => `design_plan.${field}: ${opts.issue || "Revise only the requested scope"}`),
       layout_options: plans.catalog().layouts.map(layout => ({ id: layout.id, visual_options: layout.visual_options })),
-      instruction: "Read this entire correction file, following has_more/next_offset until complete, including the original decision. Return only editable_fields. For slides, return the complete slide list, changing only scope.pages. Preserve all other pages, palette and subject identity." });
-    console.log(JSON.stringify({ ok: true, correction_file: correctionFile, editable_fields: fields, pages }));
+      instruction: pageOnly
+        ? "Read this entire file (has_more/next_offset). Use only this packet for the design decision. Return just editable_fields. For slides, use outline_pages, issues and layout_options to revise the affected layouts or visual options. Copy the complete original_decision.slides array and change only scope.pages. Preserve all other pages, palette and subject identity unless explicitly requested."
+        : "Read this entire correction file, following has_more/next_offset until complete, including the original decision. Return only editable_fields. For slides, return the complete slide list, changing only scope.pages. Preserve all other pages, palette and subject identity." });
+    const task = [
+      `You are the layout designer. Your only input is this self-contained correction. Use read_file on: ${correctionFile}`,
+      "If has_more=true, continue reading it at next_offset. When complete, return the requested JSON patch directly.",
+      "Use only this file. Do not search, inspect HTML or other files, run code or edit the deck. The main agent migrates content, renders and checks the result.",
+    ].join("\n");
+    console.log(JSON.stringify({ ok: true, correction_file: correctionFile, editable_fields: fields, pages,
+      ...(pageOnly ? { designer_task: { task }, next: "Pass designer_task unchanged to sub_agent, then accept and apply the correction." } : {}) }));
     return;
   }
   if (action === "prepare") {
