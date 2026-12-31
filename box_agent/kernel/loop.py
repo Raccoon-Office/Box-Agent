@@ -2700,7 +2700,7 @@ async def _run_agent_loop_impl(
                     yield DoneEvent(stop_reason=StopReason.INTERRUPTED, final_content=partial_text)
                     return
                 msg = str(error_details["message"])
-                if error_details["category"] == "content_filter":
+                if error_details["category"] == "content_filter" and not error_details.get("displayOriginal"):
                     # Model refusal (e.g. content moderation): present as a normal
                     # assistant reply — the turn ended cleanly, it's not a crash.
                     # No "Error:" prefix, no red banner; persisted to history.

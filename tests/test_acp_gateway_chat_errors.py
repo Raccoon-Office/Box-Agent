@@ -80,6 +80,40 @@ async def test_gateway_error_reaches_chat_chunk_and_prompt_result(tmp_path, monk
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("marked", [True, False])
+async def test_gateway_content_filter_preserves_public_error_only_when_marked(tmp_path, monkeypatch, marked):
+    message = "当前请求触发内容安全限制，请调整内容后新开会话重试 [100041]"
+
+    async def respond(_transport, request):
+        headers = {"X-Raccoon-Error-Display": "true"} if marked else {}
+        return httpx.Response(400, headers=headers, json={
+            "error": {"code": "100041", "type": "content_filter", "message": message},
+        })
+
+    monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", respond)
+    llm = LLMClient(provider=LLMProvider.OPENAI, api_key="test-key", api_base=API_BASE, model="test-model")
+    try:
+        async with protocol(tmp_path, llm) as (request, _):
+            await request({}, method="initialize")
+            session = await request({"sessionMode": "general"})
+            reply = await request({}, method="session/prompt", session_id=session["result"]["sessionId"])
+    finally:
+        await llm.aclose()
+
+    result = reply["result"]
+    meta = result["_meta"]
+    if not marked:
+        assert result["stopReason"] == "end_turn" and meta["ok"] is True
+        assert "errorDetails" not in meta
+        return
+    assert meta["ok"] is False and meta["runStatus"] == "error"
+    assert result["stopReason"] == "refusal"
+    assert meta["errorCode"] == meta["errorDetails"]["code"] == 100041
+    assert meta["error"] == meta["errorDetails"]["message"] == message
+    assert meta["errorDetails"]["displayOriginal"] is True
+
+
+@pytest.mark.asyncio
 async def test_second_acp_session_can_stream_after_chat_ban(tmp_path, monkeypatch):
     message = "账号已临时限制使用 [200109]"
     streaming_sessions = []
