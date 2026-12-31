@@ -53,17 +53,21 @@ def normalize_file_inputs(
                 if (os.name != "nt" or host in {".", ".."} or re.search(r"[:@/\\?#\x00\s]", host)
                         or not re.match(r"^/(?!\.{1,2}/)[^/]+/.+", decoded)):
                     raise ValueError("unsupported_uri")
-                if any(label.startswith("xn--") for label in host.lower().split(".")):
-                    host = host.encode("ascii").decode("idna")
-                decoded = f"//{host}{decoded}"
-            elif os.name == "nt" and re.match(r"^/[a-zA-Z]:/", decoded):
-                decoded = decoded[1:]
-            path = Path(decoded)
+                path = Path(f"//{host}{decoded}")
+            else:
+                if os.name == "nt" and re.match(r"^/[a-zA-Z]:/", decoded):
+                    decoded = decoded[1:]
+                path = Path(decoded)
             if not path.is_absolute() or ".." in path.parts or (unc and not path.name):
                 raise ValueError("invalid_path")
             if unc:
                 # Do not contact an arbitrary host just to decide whether it is allowed.
                 registered = attachment_grants.match_unc_attachment(path) if attachment_grants else None
+                # The host can register either the literal ASCII server or its Unicode name.
+                if registered is None and any(label.startswith("xn--") for label in host.lower().split(".")):
+                    server = host.lower().encode("ascii").decode("idna")
+                    path = Path(f"//{server}{decoded}")
+                    registered = attachment_grants.match_unc_attachment(path) if attachment_grants else None
                 if registered is not None:
                     path = registered
                 elif not allow_full_access and not path.is_relative_to(workspace_dir):
@@ -149,14 +153,16 @@ def normalize_file_inputs(
 
 def verify_input_versions(files: list[dict[str, Any]], workspace_dir: str | Path, permission_engine=None,
                           *, allow_full_access: bool = False, attachment_grants=None,
-                          unavailable: list[str] | None = None) -> list[str]:
+                          unavailable: list[str] | None = None, stopped: Event | None = None) -> list[str]:
     """Recheck accepted files independently. Callers collecting unavailable paths can continue."""
     changed = []
     for item in files:
+        if stopped is not None and stopped.is_set():
+            break
         try:
             current, = normalize_file_inputs(
                 [{"type": "resource_link", **item}], workspace_dir, permission_engine,
-                allow_full_access=allow_full_access, attachment_grants=attachment_grants,
+                allow_full_access=allow_full_access, attachment_grants=attachment_grants, stopped=stopped,
             )
         except (OSError, ValueError) as exc:
             if unavailable is None:

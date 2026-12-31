@@ -29,7 +29,7 @@ from ..session_log import SessionLog, run_session_write
 from ..tools.base import Tool, ToolResult
 from ..tools.engine.contracts import ToolDefinitionView
 from .context_types import (
-    CompactedHistoryProjector, CompactionInput, CompactionOutcome, CompactionPlan, RequestInputMeasurement,
+    CompactedHistoryProjector, CompactionInput, CompactionOutcome, CompactionPlan, RequestInputMeasurement, SummaryProjector,
 )
 from .tool_messages import InvalidToolHistory, tool_message_groups
 
@@ -377,7 +377,7 @@ async def _create_summary(
     session_id: str = "",
     turn_id: str = "",
     title: str = "",
-    summary_projector: Callable[[list[Message], Any], list[Message]] | None = None,
+    summary_projector: SummaryProjector | None = None,
     input_token_limit: int | None = None,
     session_log=None,
     strict_format: bool = False,
@@ -434,9 +434,12 @@ async def _create_summary(
         if instruction_index is None:
             summary_messages = [*messages, instruction]
             if summary_projector is not None:
-                summary_messages = list(await run_session_write(
-                    session_log, summary_projector, summary_messages, summary_llm,
-                ))
+                if inspect.iscoroutinefunction(summary_projector):
+                    summary_messages = list(await summary_projector(summary_messages, summary_llm))
+                else:
+                    summary_messages = list(await run_session_write(
+                        session_log, summary_projector, summary_messages, summary_llm,
+                    ))
             limited = limit_projected_image_count(summary_messages, max_image_count)
             images_trimmed = limited is not summary_messages
             if images_trimmed:
@@ -1611,7 +1614,7 @@ async def _maybe_summarize(
     estimate_tools: dict[str, Any] | None = None,
     summary_input_token_limit: int | None = None,
     before_summary: Callable[[int], None] | None = None,
-    summary_projector: Callable[[list[Message], Any], list[Message]] | None = None,
+    summary_projector: SummaryProjector | None = None,
     request_headroom_tokens: int | None = None,
     compacted_history_projector: CompactedHistoryProjector | None = None,
     compaction_source_projector: Callable[[list[Message]], list[Message]] | None = None,

@@ -170,7 +170,7 @@ def link(path):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("action", ["prompt", "supplement", "withdraw", "finish"])
+@pytest.mark.parametrize("action", ["prompt", "supplement", "withdraw", "finish", "edit", "waiting"])
 async def test_slow_attachment_does_not_block_peer_or_cancel(tmp_path, monkeypatch, injection_connection, action):
     import asyncio
     from pathlib import Path
@@ -188,7 +188,9 @@ async def test_slow_attachment_does_not_block_peer_or_cancel(tmp_path, monkeypat
     text = [{"type": "text", "text": "continue"}]
     supplement = action != "prompt"
     if supplement:
-        running = asyncio.create_task(client.send_request("session/prompt", {"sessionId": sid, "prompt": text}))
+        running = asyncio.create_task(client.send_request("session/prompt", {
+            "sessionId": sid, "prompt": text, "_meta": {"turnId": "t1"},
+        }))
         await asyncio.wait_for(llm.started.wait(), 5)
     else:
         llm.release.set()
@@ -206,6 +208,9 @@ async def test_slow_attachment_does_not_block_peer_or_cancel(tmp_path, monkeypat
 
     monkeypatch.setattr(Path, "open", slow_open)
     payload = {"sessionId": sid, "prompt": [link(source)], "_meta": {"attachment_file_grants": [str(source)]}}
+    if action == "edit":
+        payload["_meta"].update(turnId="t2", historyEdit={"targetTurnId": "t1", "expectedRevisionId": "initial"})
+        supplement = False
     if supplement:
         payload["injectionId"] = "slow"
     request = asyncio.create_task(client.send_request("_inject" if supplement else "session/prompt", payload))
@@ -214,7 +219,44 @@ async def test_slow_attachment_does_not_block_peer_or_cancel(tmp_path, monkeypat
         result = await asyncio.wait_for(client.send_request("session/prompt", {"sessionId": peer, "prompt": text}), 4)
         assert result["stopReason"] == "end_turn"
         assert not returned.is_set()
-        if action == "withdraw":
+        if action == "edit":
+            async def stop(turn):
+                await client.send_notification("session/cancel", {
+                    "sessionId": sid, "_meta": {"turnId": turn, "cancelReason": "user"},
+                })
+
+            await stop("t1")
+            assert (await asyncio.wait_for(running, 3))["stopReason"] == "cancelled"
+            assert not request.done()
+            await stop("t2")
+            assert (await asyncio.wait_for(request, 3))["stopReason"] == "cancelled"
+        elif action == "waiting":
+            queued = asyncio.Event()
+            acquire = state._inject_lock.acquire
+
+            async def waiting():
+                queued.set()
+                return await acquire()
+
+            monkeypatch.setattr(state._inject_lock, "acquire", waiting)
+            other = tmp_path / "withdrawn.txt"
+            other.write_bytes(b"never grant")
+            followup = {"sessionId": sid, "injectionId": "b", "text": "withdrawn-followup",
+                        "_meta": {"attachment_file_grants": [str(other)]}}
+            waiting_request = asyncio.create_task(client.send_request("_inject", followup))
+            await asyncio.wait_for(queued.wait(), 3)
+            assert (await client.send_request("_cancel_inject", {"sessionId": sid, "injectionId": "b"}))["ok"]
+            release.set()
+            assert (await asyncio.wait_for(request, 3))["status"] == "pending"
+            assert (await asyncio.wait_for(waiting_request, 3))["status"] == "cancelled"
+            retry = await client.send_request("_inject", followup)
+            assert retry["status"] == "cancelled" and retry["deduplicated"]
+            assert not state.grant_store.has_attachment_file_grant(other)
+            llm.release.set()
+            assert (await asyncio.wait_for(running, 5))["stopReason"] == "end_turn"
+            assert "withdrawn-followup" not in str(llm.requests)
+            return
+        elif action == "withdraw":
             assert (await client.send_request("_cancel_inject", {"sessionId": sid, "injectionId": "slow"}))["ok"]
             assert (await asyncio.wait_for(request, 3))["status"] == "cancelled"
             assert (await client.send_request("_inject", payload))["deduplicated"]
@@ -240,6 +282,66 @@ async def test_slow_attachment_does_not_block_peer_or_cancel(tmp_path, monkeypat
     assert state.inject_queue.empty()
     assert (await client.send_request("session/prompt", {"sessionId": sid, "prompt": text}))["stopReason"] == "end_turn"
     assert source.name not in str(llm.requests)
+
+
+@pytest.mark.parametrize("phase", ["queued_image", "projection", "dispatch"])
+async def test_version_recheck_leaves_session_io_available(tmp_path, monkeypatch, injection_connection, phase):
+    import asyncio
+    import base64
+    from concurrent.futures import ThreadPoolExecutor
+    from pathlib import Path
+    from threading import Event
+    from box_agent import session_log
+
+    host, llm, client, _ = injection_connection
+    await client.send_request("initialize", {"protocolVersion": 1, "clientCapabilities": {}})
+    async def session(name):
+        result = await client.send_request("session/new", {"cwd": str(tmp_path / name), "mcpServers": []})
+        return result["sessionId"]
+
+    sid, peer = await session("first"), await session("peer")
+    text = [{"type": "text", "text": "continue"}]
+    image = phase == "queued_image"
+    source = tmp_path / ("slow.png" if image else "slow.txt")
+    source.write_bytes(base64.b64decode(image_block("red")["data"]) if image else b"original")
+    resource = link(source)
+    if image:
+        llm.capabilities = {"image_input": True}
+        resource["mimeType"] = "image/png"
+    original = Path.open
+    entered, release = Event(), Event()
+    reads = 0
+
+    def slow_open(path, *args, **kwargs):
+        nonlocal reads
+        if path == source:
+            reads += 1
+            if reads == (3 if phase == "dispatch" else 2):
+                entered.set()
+                release.wait(12)
+        return original(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", slow_open)
+    with ThreadPoolExecutor(max_workers=1, thread_name_prefix="session-io") as pool, monkeypatch.context() as patch:
+        patch.setattr(session_log, "_session_io_pool", pool)
+        running = asyncio.create_task(client.send_request("session/prompt", {"sessionId": sid, "prompt": text}))
+        try:
+            await asyncio.wait_for(llm.started.wait(), 5)
+            receipt = await client.send_request("_inject", {
+                "sessionId": sid, "injectionId": "slow", "prompt": [resource],
+                "_meta": {"attachment_file_grants": [str(source)]},
+            })
+            assert receipt["status"] == "pending"
+            llm.release.set()
+            assert await asyncio.to_thread(entered.wait, 5)
+            other = asyncio.create_task(client.send_request("session/prompt", {"sessionId": peer, "prompt": text}))
+            done, _ = await asyncio.wait([other], timeout=3)
+            assert other in done and other.result()["stopReason"] == "end_turn"
+            assert not running.done()
+        finally:
+            release.set()
+            llm.release.set()
+            await asyncio.wait_for(running, 8)
 
 
 @pytest.mark.asyncio

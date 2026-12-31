@@ -22,16 +22,27 @@ _READ_SLOTS = BoundedSemaphore(8)
 _READ_TIMEOUT = 60.0
 
 
+class _ReadUnavailable(ValueError):
+    """The attachment worker could not start or finish within its budget."""
+
+
 async def prepare_file_input(
     value: UserInput, workspace_dir: str | Path, permission_engine, *, cancelled: asyncio.Event,
     attachment_grants, allow_full_access: bool,
 ) -> tuple[dict[str, Any], list[dict[str, Any]]] | None:
     """Only compute input facts here. The session owner publishes them after admission."""
+    return await _read_attachments(
+        prepare_user_input, value, workspace_dir, permission_engine, cancelled=cancelled,
+        attachment_grants=attachment_grants, allow_full_access=allow_full_access,
+    )
+
+
+async def _read_attachments(operation, *args, cancelled=None, **kwargs):
     # A blocked OS read can outlive cancellation. Keep it off the session log
     # and protocol executors, and hold its slot until the worker actually exits.
     slots = _READ_SLOTS
     if not slots.acquire(blocking=False):
-        raise ValueError("INVALID_INPUT_RESOURCE:busy")
+        raise _ReadUnavailable("INVALID_INPUT_RESOURCE:busy")
     pending = Future()
     stopped = Event()
     context = copy_context()
@@ -39,11 +50,7 @@ async def prepare_file_input(
     def read():
         try:
             if pending.set_running_or_notify_cancel():
-                pending.set_result(context.run(
-                    prepare_user_input, value, workspace_dir, permission_engine,
-                    attachment_grants=attachment_grants, allow_full_access=allow_full_access,
-                    stopped=stopped,
-                ))
+                pending.set_result(context.run(operation, *args, stopped=stopped, **kwargs))
         except BaseException as exc:
             pending.set_exception(exc)
         finally:
@@ -55,21 +62,50 @@ async def prepare_file_input(
         slots.release()
         raise
     worker = asyncio.wrap_future(pending)
-    stop = asyncio.create_task(cancelled.wait())
+    stop = asyncio.create_task(cancelled.wait()) if cancelled is not None else None
     try:
-        await asyncio.wait((worker, stop), timeout=_READ_TIMEOUT, return_when=asyncio.FIRST_COMPLETED)
-        if cancelled.is_set():
+        await asyncio.wait((worker, stop) if stop else (worker,), timeout=_READ_TIMEOUT,
+                           return_when=asyncio.FIRST_COMPLETED)
+        if cancelled is not None and cancelled.is_set():
             return None
         if not worker.done():
-            raise ValueError("INVALID_INPUT_RESOURCE:timeout")
+            raise _ReadUnavailable("INVALID_INPUT_RESOURCE:timeout")
         return worker.result()
     finally:
         stopped.set()
-        stop.cancel()
+        if stop is not None:
+            stop.cancel()
         if not worker.done():
             worker.cancel()
         elif not worker.cancelled():
             worker.exception()  # Cancellation may race a failed read.
+
+
+def file_changes(batches, permission_engine, *, attachment_grants, allow_full_access, stopped=None):
+    from .input_resources import verify_input_versions
+
+    changed, unavailable = [], []
+    for files, workspace in batches:
+        if stopped is not None and stopped.is_set():
+            break
+        changed.extend(verify_input_versions(
+            files, workspace, permission_engine, allow_full_access=allow_full_access,
+            attachment_grants=attachment_grants, unavailable=unavailable, stopped=stopped,
+        ))
+    return changed, unavailable
+
+
+async def recheck_files(batches, permission_engine, *, attachment_grants, allow_full_access):
+    """A late or unavailable check must not authorize sending previously captured images."""
+    if not batches:
+        return [], []
+    try:
+        return await _read_attachments(
+            file_changes, batches, permission_engine,
+            attachment_grants=attachment_grants, allow_full_access=allow_full_access,
+        )
+    except _ReadUnavailable:
+        return [], [item["path"] for files, _ in batches for item in files]
 
 
 def prepare_user_input(

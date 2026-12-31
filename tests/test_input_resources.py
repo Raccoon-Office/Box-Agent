@@ -70,7 +70,7 @@ def test_unc_host_rejects_encoded_whitespace_before_io(tmp_path, monkeypatch, sp
 
 @pytest.mark.skipif(os.name != "nt", reason="Windows UNC paths")
 @pytest.mark.parametrize("full_access", [False, True])
-@pytest.mark.parametrize("host", ["NAS", "法务部.local", "NAS.法务部.local"])
+@pytest.mark.parametrize("host", ["NAS", "法务部.local", "NAS.法务部.local", "xn--zfrr32dvqz.local"])
 def test_unc_original_round_trip_and_session_scope(tmp_path, monkeypatch, full_access, host):
     from box_agent.api.input import UserInput
     from box_agent.input_preparation import prepare_user_input
@@ -83,7 +83,7 @@ def test_unc_original_round_trip_and_session_scope(tmp_path, monkeypatch, full_a
     sample.write_bytes(b"original")
     grants = GrantStore()
     engine = None if full_access else PermissionEngine(CapabilityPolicy(), tmp_path, grant_store=grants)
-    if not full_access:
+    if not full_access or host.startswith("xn--"):
         grants.replace_attachment_files([str(source)])
     options = dict(attachment_grants=grants, allow_full_access=full_access)
     # Exercise the native path and grant logic, substituting only SMB filesystem I/O.
@@ -107,6 +107,16 @@ def test_unc_original_round_trip_and_session_scope(tmp_path, monkeypatch, full_a
     with pytest.raises(ValueError, match="invalid_path"):
         normalize_file_inputs([link(source, uri="file:////nas/share/a.docx")], tmp_path, engine, **options)
     if not full_access:
+        versions = grants.attachment_versions
+        original_open = os.open
+        monkeypatch.setattr(os, "open", lambda path, *a, **kw: original_open(
+            local(path) if isinstance(path, Path) else path, *a, **kw,
+        ))
+        versions.observe(source)
+        assert versions.check_write(source) is None
+        sample.write_bytes(b"externally edited")
+        assert "ATTACHMENT_EXTERNAL_CHANGED" in versions.check_write(source)
+        assert verify_input_versions(files, tmp_path, engine, **options) == [str(source)]
         assert engine.check("filesystem.read", {"path": alias}, tool_name="read_file").allowed
         assert not grants.has_attachment_file_grant(Path(alias.replace("docx", "DOCX")))
         if alias != str(source):
@@ -120,6 +130,25 @@ def test_unc_original_round_trip_and_session_scope(tmp_path, monkeypatch, full_a
         grants.replace_attachment_files([])
         with pytest.raises(ValueError, match="permission_denied"):
             normalize_file_inputs([block], tmp_path, engine, **options)
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows UNC paths")
+@pytest.mark.parametrize("full_access", [False, True])
+def test_unregistered_unc_is_only_probed_in_explicit_full_access(tmp_path, monkeypatch, full_access):
+    path = Path(r"\\nas\share\file.txt")
+    calls = []
+    original = Path.resolve
+
+    def offline(target, **kwargs):
+        if target.drive.startswith("\\\\"):
+            calls.append(str(target))
+            raise OSError("offline")
+        return original(target, **kwargs)
+
+    monkeypatch.setattr(Path, "resolve", offline)
+    with pytest.raises(ValueError, match="offline" if full_access else "permission_denied"):
+        normalize_file_inputs([link(path)], tmp_path, allow_full_access=full_access, attachment_grants=GrantStore())
+    assert calls == ([str(path)] if full_access else [])
 
 
 def test_other_session_symlink_hardlink_and_directory_are_rejected(tmp_path):
@@ -225,6 +254,55 @@ async def test_external_original_reaches_model_only_in_authorized_session(tmp_pa
         assert "still usable" in str(llm.requests[-1])
     finally:
         await host.aclose()
+
+
+@pytest.mark.asyncio
+async def test_recheck_timeout_withholds_image_without_blocking_summary_or_text(tmp_path, monkeypatch):
+    import asyncio
+    from threading import BoundedSemaphore, Event
+    from box_agent import input_preparation
+    from box_agent.api.input import UserInput
+    from box_agent.context_input import DefaultContextEngine
+    from box_agent.schema import Message
+    from box_agent.tools.engine.preparation import prepare_tools
+    from tests.test_image_context import RecordingLLM, image_block, image_blocks
+
+    source = tmp_path / "picture.png"
+    source.write_bytes(b"source")
+    value = UserInput(({"type": "text", "text": "keep this"}, link(source, mimeType="image/png")))
+    facts, _ = input_preparation.prepare_user_input(value, tmp_path)
+    context = DefaultContextEngine(llm=RecordingLLM())
+    context.configure_run()
+    message = Message(role="user", content=value.user_text, input_facts=facts)
+    facts["images"] = context.image_context.register(message, [image_block("red")], source="user_upload")
+    message.input_facts = facts
+    request = await context.aprepare_request([message], prepared_tools=prepare_tools([]), token_limit=20000)
+    assert image_blocks(request.messages)
+    entered, release = Event(), Event()
+    original = Path.open
+
+    def stalled(path, *args, **kwargs):
+        if path == source:
+            entered.set()
+            release.wait(5)
+        return original(path, *args, **kwargs)
+
+    slots = BoundedSemaphore(1)
+    monkeypatch.setattr(input_preparation, "_READ_SLOTS", slots)
+    monkeypatch.setattr(input_preparation, "_READ_TIMEOUT", 0.2)
+    monkeypatch.setattr(Path, "open", stalled)
+    try:
+        await request.recheck_inputs()
+        assert entered.is_set() and not slots.acquire(blocking=False)
+        request.on_committed()
+        assert not image_blocks(request.messages) and "keep this" in str(request.messages)
+        summary = await context.aprepare_summary([message], RecordingLLM(), preview=True)
+        assert not image_blocks(summary) and "keep this" in str(summary)
+    finally:
+        release.set()
+    assert await asyncio.to_thread(slots.acquire, timeout=2)
+    slots.release()
+    assert not image_blocks(request.messages)
 
 
 @pytest.mark.parametrize("late", [False, True], ids=["projection", "dispatch"])

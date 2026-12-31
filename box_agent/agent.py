@@ -49,7 +49,7 @@ from .kernel.ports import KernelServices
 from .injections import InjectionManager
 from .runtime import run_agent_loop
 from .schema import Message
-from .session_log import SessionLog, SessionLogReplayError, run_session_io, run_session_write
+from .session_log import SessionLog, SessionLogReplayError, run_session_write
 from .session_projection import SessionProjection
 from .tool_interface import DEFAULT_TOOL_INTERFACE, SUPPORTED_TOOL_INTERFACES, discovery_guidance, is_tool_catalog
 from .tools.base import Tool, ToolResult, build_tool_name_index
@@ -1080,22 +1080,18 @@ class Agent:
             )
 
     async def _prepare_input_attachments(self, record, images):
-        from .input_preparation import combine_attachment_images, resource_image_paths
+        from .input_preparation import combine_attachment_images, recheck_files, resource_image_paths
         from .input_images import prepare_image_attachments
-        from .input_resources import verify_input_versions
         paths = resource_image_paths(record)
         if not paths or "image_result" in record:
             return images, True
         # Text references are rechecked at projection and dispatch. Only images
         # need file access here, before invoking the image tool on a queued input.
-        unavailable: list[str] = []
-        await run_session_io(
-            verify_input_versions,
-            [item for item in record["context"]["files"] if item["path"] in paths],
-            self.workspace_dir, getattr(self, "_input_permission_engine", None),
+        files = [item for item in record["context"]["files"] if item["path"] in paths]
+        _, unavailable = await recheck_files(
+            [(files, self.workspace_dir)], getattr(self, "_input_permission_engine", None),
             attachment_grants=getattr(self, "_input_attachment_grants", None),
             allow_full_access=getattr(self, "_input_allow_full_access", False),
-            unavailable=unavailable,
         )
         if unavailable:
             paths = [path for path in paths if path not in unavailable]
