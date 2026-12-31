@@ -1,12 +1,12 @@
 ---
 name: html-templates
-description: Use when choosing or applying a visual style to HTML pages, posters, reports, or a slide deck whose authoring workflow is already established. A visual reference library for color, typography and decoration; PPT/PPTX and HTML slide-deck creation starts with the pptx Skill.
-keywords: [html, template, visual, mood, style, identity, 模板, 网页风格, 视觉风格, 网页设计]
+description: 设计、生成或美化 HTML 网页，包括活动邀请、菜单、产品页、文章和图文报告，处理响应式布局与视觉验收。也为海报和已确定制作模式的演示提供风格参考。HTML slide decks start with pptx.
+keywords: [html, website, landing page, template, visual, style, 网页, 网页设计, 网页美化, 落地页, 去 AI 味, 视觉风格, 模板]
 ---
 
-# HTML Templates — Visual DNA Library
+# HTML 网页设计与风格参考
 
-A style-constraint library. Match the user's request to one of 32 pre-analyzed design profiles, then apply its color, typography, and decoration rules inside the caller's HTML structure.
+## 先区分交付物
 
 For a request to create a PPT/PPTX or HTML slide deck, first use
 `get_skill(skill_name="pptx")` unless its production mode has already been confirmed by the
@@ -14,103 +14,30 @@ user's explicit fast/design mode request, an explicit dynamic presentation reque
 fast/design mode-card response. A detailed outline or visual brief
 does not confirm a production mode. Complete the entry's mode-selection step before composing slides. Choosing a visual profile does not
 choose a production mode. An established presentation workflow may use this reference without
-repeating mode selection. Ordinary webpages, posters, and reports can use it directly.
+repeating mode selection. Choose a visual profile without asking the user. This applies only to visual-profile selection.
 
-## Asset
+- 海报、已选定制作流程的幻灯片读取 `references/slides-and-posters.md`，保留原有 32 套模板和匹配规则。以下网页规则不用于这两类产物。
+- 以比较指标、筛选、图表或数据分析为主的看板和报告，使用 `get_skill(skill_name="data-dashboard")` 负责数据、交互与验收。若已在该流程中，沿用现有方案，只补所需网页建议，跳过模板匹配。
+- 普通网页直接按下文制作。自主设计先复用 `visual-design`，尚未读取时用 `get_skill(skill_name="visual-design")`。已有品牌、样式或原稿优先。建议不可用时继续按需求制作。
 
-`references/visual_dna.json` — the only file you read. Each of the 32 entries contains:
+## 从内容排版
 
-- `profile` — `industry_fit`, `mood_tone`, `visual_density`
-- `color_palette` — `bg_main`, `text_main`, `accent`, `muted` (named hex)
-- `style_rules_text` — 150-250 字中文铁律，描述性而非像素级（保留 hex、em、%、fr、unitless 数值与 CSS 关键字；不含 px / vw / vh / clamp 等画布相关数值）
-- `typography` — font families, weights, role-based size labels, letter-spacing, line-height
-- `decoration_tokens` — 3-6 named classes, each described by its visual role + CSS keywords (no pixel values)
+1. 首屏给出读者最关心的内容。列表用共同的列、基线和间距，文章用连续正文。只给有独立操作或需要明确边界的对象加容器。标题已说清判断时不再做结论卡。
+2. 用字体、比例和留白表现风格。普通内容块、提示和摘要不用粗色边（包括 border-left、伪元素竖条和内阴影）。需要强调时用行内字重或对齐。去掉装饰短横线、浅底圆角框、标签堆叠和无操作的按钮。保留焦点、选中状态和数据标记。不要补造期号、日期、活动规则或数字来填版面。
+3. 宽屏按内容安排列宽，窄屏按阅读顺序重排，核对中文标题断行。复杂布局、已有页面改版或修复模板感时按需读 `references/web-design.md`。
 
-## Workflow
+### 可选风格参考
 
-Every visual-style request maps to exactly one template. Pick the top-1 without asking the user
-to compare templates. This no-question rule applies only to visual-profile selection;
-the caller's workflow and required choices still apply.
+已有明确方向可直接实现。需要灵感时运行 `"$BOX_AGENT_PYTHON" "<Skill Root Directory>/scripts/web_styles.py"` 浏览风格名和气质，在命令末尾追加一个风格名可查配色与字体。只取适用部分，按语言、内容密度和对比度调整。网页无需读取幻灯片素材或套用固定组件。
 
-### 1. Extract
+## 在已有预览中验收
 
-Before reading the JSON, distill the user's brief into a structured signal block. Infer aggressively when the user didn't say something explicitly — a "周报模板" implies medium-high density and quiet formality even if the user never used those words.
-
-```
-intent:          deck | poster | report | landing | dashboard | one-pager
-subject:         <one phrase: what is the artifact about>
-audience:        投资人 | 客户 | 同事 | 社区 | 公众 | 学术 | 自己
-mood_signals:    [<adjectives, extracted or inferred: 克制/活泼/复古/学术/...>]
-industry_signals:[<科技/金融/艺术/教育/时尚/游戏/出版/...>]
-density_hint:    Low | Medium-Low | Medium | Medium-High | High
-scheme_hint:     dark | light | warm | cool | <none>
-color_hint:      [<specific colors the user named, if any>]
-formality:       low | medium | high
-```
-
-Keep this extraction internal — do not surface it to the user.
-
-For business, product, launch, scenario-demo, consulting, board, investor,
-training, enterprise enablement, or implementation decks, infer
-`density_hint: Medium-High` by default. Use `Low` or `Medium-Low` only when the
-user explicitly asks for sparse, cinematic, manifesto, quote-led, gallery-like,
-or atmospheric slides. A dark/tech/launch mood is not by itself a reason to
-choose a low-density template; the deck still needs enough visible structure to
-carry the message.
-
-### 2. Match
-
-Read `references/visual_dna.json` and score every one of the 32 entries against the signal block. Weights:
-
-- mood_tone fit (semantic similarity to `mood_signals`) — **×3**
-- industry_fit overlap with `industry_signals` — **×2**
-- visual_density alignment with `density_hint` — **×2**
-- color_palette alignment with `scheme_hint` / `color_hint` — **×1**
-- formality fit (inferred from mood_tone + industry_fit) — **×1**
-
-Pick the highest-scoring entry. Ties broken by mood_tone, then by industry_fit, then alphabetically. State the chosen `template_id` and one sentence on why it won — then proceed without asking.
-
-### 3. Inject
-
-Treat the chosen entry's fields as **hard constraints**:
-
-- `color_palette` — these are the only colors allowed. No drift.
-- `style_rules_text` — every qualitative rule (粗/细、紧凑/宽松、对称/错位、圆角形态、网格比例) must be honored. The DNA is canvas-agnostic; you choose the absolute pixel/rem values that fit the user's canvas while preserving the described proportions and contrasts.
-- `typography` — font families, weights, role-based sizing intent, letter-spacing, line-height are non-negotiable. Translate role labels (display 巨大 / 正文级 / 标签级 etc.) into concrete sizes consistent with the canvas.
-- `decoration_tokens` — class names + described CSS are the vocabulary for cards, labels, dividers, etc. Reuse the token names verbatim so the visual identity stays coherent.
-
-Do not soften these into suggestions. The output should be visually indistinguishable from a slide in the source template, even though no template code was copied.
-
-### 4. Compose
-
-Write the HTML using **the user's structural conventions** (their canvas size, wrapper classes, build pipeline, semantic patterns). Apply the visual DNA *inside* that structure.
-
-**Conflict resolution:**
-
-- User's structural conventions > visual DNA visual rules — always.
-- If the user specifies a layout primitive that contradicts the template's decoration vocabulary, keep the user's primitive but restyle it with the template's CSS values.
-- If the user has not specified something (e.g. how cards should look), the visual DNA fills the gap.
-
-### 5. Verify
-
-Before reporting done:
-
-- Every color in the output appears in `color_palette` (or is a documented variant like opacity adjustment).
-- Type families, weights, and size ranges match `typography`.
-- At least 2-3 `decoration_tokens` are actually used; otherwise the output looks generic.
-
-## When to Extend vs. Restart
-
-- New section in the same artifact → reuse the same profile. Never switch templates mid-artifact.
-- Separate artifact → re-run Match from scratch.
-- Missing component (timeline, comparison table, etc.) → design a new one using the same color, type, spacing, and border vocabulary so it looks like it belongs in the same family.
-
-## Anti-patterns
-
-- Mixing two profiles in one artifact. Pick one.
-- Treating `style_rules_text` as inspiration. It is a spec.
-- Inventing class names. Use the names in `decoration_tokens` so the user can recognize the vocabulary across artifacts.
+- 自包含网页优先运行 `"$BOX_AGENT_NODE" "<Skill Root Directory>/scripts/preview.cjs" <HTML文件>`，复用宿主浏览器，返回桌面和手机首屏截图路径、横向溢出和可疑侧边框（`sideAccents`）。已有项目预览时沿用现有流程。环境不可用时核查 CSS 并说明未实测项，不全盘搜索或安装浏览器。
+- 查看截图和 `sideAccents` 对应元素，包括首屏以外的内容。删掉仅为强调而画的色条，保留用户指定的样式、交互状态和数据标记。核对主要操作、断行、对比度和裁切，只复查有问题的部分，避免反复换风格。
 
 ## Attribution
+
+Web guidance independently summarized from [Google Gemini Frontend Design](https://github.com/google-gemini/demolab/tree/main/skills/gemini-frontend-design) (Apache-2.0).
+
 
 Visual DNA was distilled from [`zarazhangrui/beautiful-html-templates`](https://github.com/zarazhangrui/beautiful-html-templates) (MIT, © 2026 Zara Zhang). The original license is preserved at `references/UPSTREAM_LICENSE`.
