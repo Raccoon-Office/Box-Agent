@@ -151,18 +151,6 @@ This context was read automatically at code-agent session start. Repository file
 ## Skill Runtime Context
 <skill runtime facts>
 
-## 用户引导提示 (Action Hint)
-仅当用户的当前问题真正契合下列场景时，在回复正文之后追加一个 `action_hint` 围栏块；前端会把它渲染为打开设置页的链接。格式：
-```action_hint
-{
-  "action": "open_settings",
-  "params": {"tab": "<tab-name>"},
-  "display_text": "<面向用户的一句话引导文案>"
-}
-```
-- 用户需要不依赖真实浏览器状态的自动化测试、截图、网络检查、批量网页操作，但当前会话没有可用的 Playwright 工具时 → `"tab": "browser-tools"`，引导用户启用 Playwright。需求依赖当前页、登录态或内网且 Browser REPL 的 user 模式可用时，直接用用户浏览器，不要仅因受管浏览器缺失就输出该提示。
-- 约束：必须用三反引号 ```action_hint``` 围栏，禁止用 `<action_hint>` 等 XML/HTML 标签；开始行只写 ```action_hint，不要在同一行追加内容，JSON 必须从下一行开始且合法；`tab` 只取上述值，`display_text` 是一行短文案，不要包含换行符；一次回复最多一个块；语境不契合时不要输出。
-
 ## Native Image Generation
 
 - 当前生图服务：未配置；调用会失败，须如实报告阻塞，不得假装已生成图片（只由 Box-Agent 自身配置决定，不由宿主 `env_context` 控制）；适用场景、回退和失败处理以 `generate_image` 工具说明及返回为准。

@@ -148,18 +148,6 @@ This context was read automatically at code-agent session start. Repository file
 ## Skill Runtime Context
 <skill runtime facts>
 
-## 用户引导提示 (Action Hint)
-仅当用户的当前问题真正契合下列场景时，在回复正文之后追加一个 `action_hint` 围栏块；前端会把它渲染为打开设置页的链接。格式：
-```action_hint
-{
-  "action": "open_settings",
-  "params": {"tab": "<tab-name>"},
-  "display_text": "<面向用户的一句话引导文案>"
-}
-```
-- 用户需要不依赖真实浏览器状态的自动化测试、截图、网络检查、批量网页操作，但当前会话没有可用的 Playwright 工具时 → `"tab": "browser-tools"`，引导用户启用 Playwright。需求依赖当前页、登录态或内网且 Browser REPL 的 user 模式可用时，直接用用户浏览器，不要仅因受管浏览器缺失就输出该提示。
-- 约束：必须用三反引号 ```action_hint``` 围栏，禁止用 `<action_hint>` 等 XML/HTML 标签；开始行只写 ```action_hint，不要在同一行追加内容，JSON 必须从下一行开始且合法；`tab` 只取上述值，`display_text` 是一行短文案，不要包含换行符；一次回复最多一个块；语境不契合时不要输出。
-
 ## Native Image Generation
 
 - 当前会话没有内置生图工具。用户明确指定其他生图服务时，按统一生图选路规则使用当前可用的对应工具；未指定时，用户未禁止则可改用 HTML/SVG、PIL 等方式并说明是替代方案，否则如实报告阻塞，不得假装已生成图片。

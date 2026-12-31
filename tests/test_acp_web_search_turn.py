@@ -125,9 +125,11 @@ async def test_web_search_is_scoped_to_one_acp_prompt(tmp_path, monkeypatch):
         assert ["web_search" in names for names in offered] == [False, True, False, True, False, False, True, False]
         assert all("web_extract" in names for names in offered)
         for index, (request, names) in enumerate(zip(llm.requests, offered, strict=True)):
+            assert all("action_hint" not in str(m.content) and "open_settings" not in str(m.content) for m in request)
             instruction, = [m.content for m in request if m.name == "turn_instruction"]
             assert ("本轮已开启联网搜索" in instruction) == ("web_search" in names)
             assert ("本轮未开启联网搜索" in instruction) == ("web_search" not in names)
+            assert ("仅用自然语言建议用户开启联网搜索后重新提问" in instruction) == ("web_search" not in names)
             assert ("你正在执行一个已经创建并触发的定时任务" in instruction) == (index in (3, 4, 5))
         assert "本轮已开启联网搜索" not in str(updates) and "本轮未开启联网搜索" not in str(updates)
         for sid in (first, peer):

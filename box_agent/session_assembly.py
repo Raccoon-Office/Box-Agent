@@ -499,7 +499,7 @@ async def prepare_prompt(resources: SessionResources) -> None:
         expert_context=resources.state.get("expert_context"),
         workspace_layout=options.workspace_layout,
         follow_up_suggestions_enabled=options.follow_up_suggestions_enabled,
-        host_ui_hints=options.profile == "acp",
+        host_ui_hints=False,  # SH Web has no memory or browser settings shortcuts.
         memory=resources.memory_manager,
         memory_block=memory_block,
         prompt_suffix=host.prompt_suffix,
@@ -979,7 +979,7 @@ def build_acp_session_prompt(
         workspace_layout=workspace_layout,
         enable_general_directory_policy=enable_general_directory_policy,
         follow_up_suggestions_enabled=follow_up_suggestions_enabled,
-        host_ui_hints=True,
+        host_ui_hints=False,  # Match the SH ACP session assembly above.
         available_tools=available_tools,
         agent_identity=agent_identity,
     )

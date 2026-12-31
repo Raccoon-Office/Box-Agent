@@ -378,7 +378,7 @@ async def test_sub_agent_drops_parent_only_blocks_and_keeps_constraints(name, tm
 
     parent_markers = (
         "<workflow>\n", "# Role\n",
-        "## 用户引导提示 (Action Hint)\n", "## 后续建议（仅供本地 Agent 输入框使用）\n",
+        "## 后续建议（仅供本地 Agent 输入框使用）\n",
         "## Native Image Generation\n", "## Available Skills\n",
     )
 
@@ -398,7 +398,9 @@ async def test_sub_agent_drops_parent_only_blocks_and_keeps_constraints(name, tm
         assert marker not in child
     # (The Attention rule's conditional "若 `request_user_input` 可用" stays; a
     # child never has that tool, so the condition is simply false.)
-    parent_only_text = ["request_user_decision", "action_hint", "你是申小助，定位为",
+    for marker in ("action_hint", "open_settings"):
+        assert marker not in parent and marker not in child
+    parent_only_text = ["request_user_decision", "你是申小助，定位为",
                         "parent-only catalog"]
     if name == "acp_general_follow_up":
         parent_only_text.append("follow_up_suggestions")

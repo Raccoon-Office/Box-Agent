@@ -106,7 +106,7 @@ def test_acp_session_prompt_builder_preserves_overlay_order(monkeypatch, tmp_pat
         f"{build_project_workspace_mode_prompt(None)}\n\n"
         "web-routing\n\n"
         "image-routing\n\n"
-        "filesystem\n\nlayout\n\nstartup\n\nenv\n\nskills\n\nhints\n\nfollow-up"
+        "filesystem\n\nlayout\n\nstartup\n\nenv\n\nskills\n\nfollow-up"
     )
     assert actual == expected
 
