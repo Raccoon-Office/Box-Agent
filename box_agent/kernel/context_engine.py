@@ -1049,6 +1049,14 @@ def _estimate_context_from_latest_response(
     return _calibrated_context_estimate(messages, tools, llm=llm, calibration=calibration), "fallback"
 
 
+def _retained_messages(messages: list[Message]) -> list[Message]:
+    """Budget and replay the same tail without changing the summary input."""
+    return [
+        msg.model_copy(update={"thinking": None}) if msg.is_model_response and msg.thinking is not None else msg
+        for msg in messages
+    ]
+
+
 def _select_recent_messages(
     messages: list[Message],
     start: int = 1,
@@ -1072,14 +1080,14 @@ def _select_recent_messages(
         is_round = messages[group.start].is_model_response
         if is_round and rounds >= _RECENT_GROUP_LIMIT:
             break
-        group_tokens = _fallback_context_estimate(messages[group.start:group.stop], None, llm=llm)
+        group_tokens = _fallback_context_estimate(_retained_messages(messages[group.start:group.stop]), None, llm=llm)
         if group.start < protected_start and selected_tokens + group_tokens > token_limit:
             break
         cut = group.start
         rounds += is_round
         selected_tokens += group_tokens
 
-    return messages[cut:], set(range(cut, len(messages)))
+    return _retained_messages(messages[cut:]), set(range(cut, len(messages)))
 
 
 def _original_user_text(message: Message, session_log: SessionLog | None = None) -> str:
@@ -1292,7 +1300,7 @@ async def _fit_compacted_history(
 
     async def rebuild() -> tuple[list[Message], int]:
         record = _summary_with_users(summary, earlier_users, earlier_entries, protected, log_hint)
-        history = [original[0], record, *original[cut:]]
+        history = [original[0], record, *_retained_messages(original[cut:])]
         state = _runtime_state_message(runtime_sections)
         if state is not None:
             history.append(state)
@@ -1429,7 +1437,7 @@ async def _fit_fallback(
     for group in reversed(candidates):
         if group.start <= boundary:
             break
-        cost += _fallback_context_estimate(original[group.start:end], None, llm=llm)
+        cost += _fallback_context_estimate(_retained_messages(original[group.start:end]), None, llm=llm)
         if cost > _FALLBACK_GROUP_TOKEN_LIMIT:
             break
         chosen.append(group)
@@ -1469,7 +1477,7 @@ async def _fit_fallback(
             else:
                 ranges.append((lo, hi))
         head = _fallback_head(embedded, ranges, llm=llm, session_log=session_log, log_hint=log_hint)
-        history = [original[0], head, *original[cut:]]
+        history = [original[0], head, *_retained_messages(original[cut:])]
         if had_notice or omitted or ranges:
             history.append(_omission_notice(ranges, path if isinstance(path, PurePath) else None))
         tokens = _calibrated_context_estimate(history, budget_tools, llm=llm, calibration=calibration)

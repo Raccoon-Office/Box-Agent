@@ -7101,17 +7101,16 @@ async def test_maybe_summarize_drops_oversized_newest_round_when_it_exceeds_targ
     from box_agent.core import _maybe_summarize
 
     latest_user = Message(role="user", content="keep this request")
-    oversized_reasoning = Message(
+    oversized_response = Message(
         role="assistant",
-        content="",
-        thinking="large hidden reasoning " * 8_000,
+        content="large visible response " * 8_000,
     )
     msgs = [
         Message(role="system", content="sys"),
         Message(role="user", content="old request"),
         Message(role="assistant", content="old execution"),
         latest_user,
-        oversized_reasoning,
+        oversized_response,
     ]
 
     llm = _FakeSummaryLLM("complete execution summary")

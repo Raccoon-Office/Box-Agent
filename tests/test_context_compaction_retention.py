@@ -93,6 +93,37 @@ class _SummaryProvider:
         yield StreamEvent(type="finish", finish_reason="stop")
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["summary", "fallback"])
+async def test_retained_rounds_drop_thinking_before_budgeting_and_on_replay(tmp_path, mode):
+    from tests.test_context_compaction_recovery import _Summary
+
+    provider = _Summary([("invalid", "stop")] * 10 if mode == "fallback" else [])
+    provider.context_window = 64_000
+    history = [Message(role="system", content="system"), Message(role="user", content="task"),
+               Message(role="assistant", content="progress", thinking="first"), *_tool_round(1)]
+    history[3].thinking = "汉" * 16_000
+    expected = [history[2].model_copy(update={"thinking": None}),
+                history[3].model_copy(update={"thinking": None}), history[4]]
+    log = SessionLog.create(tmp_path, session_id="thinking", cwd=tmp_path)
+    try:
+        log.append_unlogged_messages(history[1:], turn=1, step=1)
+        outcome = await context_engine._maybe_summarize(
+            provider, history, 50_000, 0, False, force=True, durable_history=tuple(history),
+        )
+        assert outcome.mode == mode
+        assert outcome.messages[2:5] == expected
+        assert outcome.estimated_after < 5_000
+        assert history[2].thinking == "first" and history[3].thinking == "汉" * 16_000
+        assert [m.thinking for m in provider.requests[0] if m.is_model_response] == ["first", history[3].thinking]
+        assert set(outcome.plan.rewrites) == {history[2]._surface_seq, history[3]._surface_seq}
+        log.append("compaction/start", {"format": 2})
+        log.commit_compaction(outcome.plan, turn=1, step=2)
+        assert log.replay().messages[1:4] == expected
+    finally:
+        log.close()
+
+
 def _delegated_task(tmp_path, text, operation):
     from box_agent.input_preparation import prepare_user_input
 
