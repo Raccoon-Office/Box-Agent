@@ -505,3 +505,42 @@ def test_standard_uses_chinese_aliases_in_css_and_role_config(font_module, remot
     assert roles["--font-title"] == "Bebas Neue"
     tokens = font_module["_active_tokens"](':root {--font-title: "测试标题";}', ["<h1>Title</h1>"])
     assert tokens["--font-title"] == "Bebas Neue"
+
+
+def test_preview_fonts_are_private_and_leave_export_and_existing_embeddings_alone(tmp_path, monkeypatch):
+    from pptx import Presentation
+    from pptx.util import Inches
+
+    DSL = REPO / "box_agent/skills/presentation-design/skills/sn-ppt-dsl/scripts"
+
+    pytest.importorskip("fontTools")
+    monkeypatch.syspath_prepend(str(DSL))
+    scratch = runpy.run_path(str(DSL / "render_scratch.py"))
+    original = tmp_path / "input.pptx"
+    deck = Presentation()
+    page = deck.slides.add_slide(deck.slide_layouts[6])
+    page.shapes.add_textbox(0, 0, Inches(4), Inches(1)).text = "Monthly briefing"
+    deck.save(original)
+    data = original.read_bytes()
+    font = FONTS / "BebasNeue-Regular.ttf"
+    office = tmp_path / "office"
+    office.mkdir()
+    # The DSL serializes its next source page without a prefix in this same process.
+    monkeypatch.setattr(ET, "_namespace_map", ET._namespace_map.copy())
+    ET.register_namespace("", "urn:page-source")
+    source_page = ET.Element("{urn:page-source}slide")
+    expected = ET.tostring(source_page)
+    copy = scratch["preview_with_fonts"](original, office, {font})
+    assert ET.tostring(source_page) == expected
+    assert copy == office / original.name and original.read_bytes() == data
+    with zipfile.ZipFile(original) as source, zipfile.ZipFile(copy) as rendered:
+        assert source.read("ppt/slides/slide1.xml") == rendered.read("ppt/slides/slide1.xml")
+        listing = ET.fromstring(rendered.read("ppt/presentation.xml"))
+        assert listing.find(".//{*}embeddedFont/{*}font").get("typeface") == "Bebas Neue"
+        assert rendered.read("ppt/fonts/font1.fntdata").endswith(font.read_bytes())
+    other = tmp_path / "other"
+    other.mkdir()
+    assert scratch["preview_with_fonts"](copy, other, {font}) == copy
+    assert not (other / original.name).exists()
+    assert scratch["preview_with_fonts"](original, other, {tmp_path / "missing.ttf"}) == original
+    assert original.read_bytes() == data
