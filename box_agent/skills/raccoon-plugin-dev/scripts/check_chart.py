@@ -9,8 +9,14 @@ def check(root, sample):
     def read(path):
         return json.loads((root / path).read_text(encoding="utf-8"))
 
-    slots = read("plugin.json")["extensions"]["com.raccoon"]["slots"]
-    [name] = [slot["tool"] for slot in slots if slot["type"] == "aux_pane"]
+    product = read("plugin.json")["extensions"]["com.raccoon"]
+    if "ui" in product:
+        ui = product["ui"]
+        if type(ui.get("version")) is not int or ui["version"] != 1:
+            raise ValueError("需要 ui.version 为 1。")
+        [name] = [row["tool"] for row in ui["entries"] if row["placement"] == "panel"]
+    else:
+        [name] = [slot["tool"] for slot in product["slots"] if slot["type"] == "aux_pane"]
     [server] = read("mcp.json")["mcpServers"].values()
     if server["command"] not in ("python", "python3") or server["args"] != ["-I", "-S", "${PLUGIN_ROOT}/server.py"]:
         raise ValueError("仅支持本教程的 Python 图表示例，请按实际服务配置单独验证。")

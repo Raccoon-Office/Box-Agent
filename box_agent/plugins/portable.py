@@ -7,7 +7,7 @@ import shutil
 import tempfile
 
 from .standard_formats import (
-    CLAUDE, CODEX, IMPORT_EXTENSION, MCP_SCHEMA, PLUGIN_SCHEMA, _METADATA,
+    CLAUDE, CODEX, IMPORT_EXTENSION, MCP_SCHEMA, NATIVE, PLUGIN_SCHEMA, PackageFormat, _METADATA,
     matches_identity, portable_id, select_manifest,
 )
 from .standard_package import (
@@ -52,7 +52,7 @@ def needs_normalization(root: Path, plan: dict | None = None) -> bool:
     return servers.keys() != checked["mcpServers"].keys()
 
 
-def _manifest(raw: dict, plan: dict, *, hidden: bool) -> dict:
+def _manifest(raw: dict, plan: dict, dialect: PackageFormat) -> dict:
     original = plan["id"]
     name = portable_id(original)
     result = {"$schema": PLUGIN_SCHEMA, "name": name, "version": raw.get("version", plan["version"])}
@@ -71,8 +71,11 @@ def _manifest(raw: dict, plan: dict, *, hidden: bool) -> dict:
     extras = {k: v for k, v in extensions.items() if isinstance(v, dict)} if isinstance(extensions, dict) else {}
     if name != original:
         extras[IMPORT_EXTENSION] = {**extras.get(IMPORT_EXTENSION, {}), "originalName": original}
-    product = dict(extras.get("com.raccoon", {}))
-    if hidden:
+    product = dict(extras.pop("com.raccoon", {}))
+    if dialect is not NATIVE:
+        # Normalization must not activate UI contributions skipped during inspection.
+        product.pop("ui", None)
+    if dialect in (CLAUDE, CODEX):
         # A foreign manifest never authorized a native conversation header.
         product.pop("conversationHeader", None)
     interface = raw.get("interface")
@@ -141,7 +144,7 @@ def _convert(root: Path, plan: dict) -> dict:
     entries = _package_entries(root)
     reader = _MetadataReader(None)
     raw, dialect = select_manifest(entries.keys(), lambda key: reader.read_json(entries[key]))
-    manifest = _manifest(raw, plan, hidden=dialect in (CLAUDE, CODEX))
+    manifest = _manifest(raw, plan, dialect)
     for key in _OLD_ENTRIES:
         if key in entries:
             entries[key].unlink()

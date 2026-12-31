@@ -18,6 +18,13 @@ Seko，或继续该指定任务的图片修改时使用 Seko；无关新任务�
 原 descriptor、参数 schema、UI 元数据、可见性和调用路径保持不变；此规则不增加执行层限制，
 也不修改 Seko 服务端。更新 runtime 并重启后需在新任务中验证真实模型选路效果。
 
+## 本机标准插件的统一入口
+
+本机原生包采用 `extensions["com.raccoon"].ui`。版本 1 的 `entries` 最多有 32 条。技能可选择 `menu`、`toolbar` 或二者同时显示。标题栏用 `header`，工具返回的交互视图用 `panel`。同一技能在两个位置共用一组设置，标题栏说明和已就绪的工具结果可以分别打开。
+详见[配置示例与迁移](../../box_agent/skills/raccoon-plugin-dev/references/plugin-format.md)和[四入口清单](../../box_agent/skills/raccoon-plugin-dev/assets/sample-bar-chart/plugin.json)。
+
+Agent 只把已发现的技能和服务映射到原有 `composer_toggle` 和 `aux_pane`。标题栏随已安装列表返回。Lab 读取安装副本，按授权范围校验排序、文案和表单。展现配置不进入模型工具权限，也不自动调用工具。旧清单的 `slots`、`composer`、`conversationHeader` 继续兼容。新旧声明共存时，本机以受支持的整份 `ui` 为准。外部格式转换及云端投影不增加入口授权。
+
 ## 本机标准插件的会话标题栏
 
 插件通过根目录 `plugin.json` 声明入口。服务按 MCP Apps 协议在工具的
@@ -26,17 +33,24 @@ Seko，或继续该指定任务的图片修改时使用 Seko；无关新任务�
 
 ```json
 {
+  "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
   "name": "calendar",
   "version": "1.0.0",
   "extensions": {
     "com.raccoon": {
-      "conversationHeader": {
-        "title": "日历",
-        "content": "查看当天安排",
-        "server": "calendar-local",
-        "resourceUri": "ui://calendar/panel",
-        "tool": "calendar_refresh",
-        "badgeTool": "calendar_badge"
+      "ui": {
+        "version": 1,
+        "entries": [
+          {
+            "placement": "header",
+            "title": "日历",
+            "content": "查看当天安排",
+            "server": "calendar-local",
+            "resourceUri": "ui://calendar/panel",
+            "tool": "calendar_refresh",
+            "badgeTool": "calendar_badge"
+          }
+        ]
       }
     }
   }

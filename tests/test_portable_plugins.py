@@ -193,3 +193,82 @@ def test_top_level_skill_directory_retains_script_paths(tmp_path: Path, with_ser
     assert (tmp_path / "skills/report/scripts/task.py").is_file()
     assert not (tmp_path / "skills/SKILL.md").exists()
     assert (tmp_path / "skills/scripts/task.py").is_file() is with_server
+
+
+def test_native_ui_projects_one_grant_per_skill_and_preserves_header(tmp_path: Path) -> None:
+    root = tmp_path / "root"
+    skill(root / "skills/outline", "outline")
+    product = {"ui": {"version": 1, "entries": [
+        {"placement": ["toolbar", "menu"], "skill": "outline",
+         "title": {"zh": "提纲", "en": "Outline"}, "order": -5, "dialog": {"type": "form"}},
+        {"placement": "header", "title": {"zh": "概览", "en": "Overview"},
+         "content": "{{model}}", "order": -3, "icon": "Info"},
+        {"placement": "panel", "title": "Results", "tool": "show_view"},
+    ]}}
+    manifest = {"$schema": PLUGIN_SCHEMA, "name": "notes", "extensions": {"com.raccoon": product}}
+    write(root / "plugin.json", manifest)
+    write(root / "mcp.json", {"$schema": MCP_SCHEMA, "mcpServers": {
+        "notes": {"type": "stdio", "command": "python", "args": ["-V"]},
+    }})
+    plan = inspect_standard_plugin(root)
+    assert "warnings" not in plan
+    assert plan["slots"] == [
+        {"type": "composer_toggle", "skill": "outline", "title": "提纲"},
+        {"type": "aux_pane", "tool": "show_view", "title": "Results"},
+    ]
+    assert presentation(root, plan)["header"] == conversation_header(root, "notes") == {
+        "title": "概览", "content": "{{model}}", "order": -3, "icon": "Info",
+        "locales": {"en": {"title": "Overview", "content": "{{model}}"}},
+    }
+    assert "slots" not in inspect_standard_plugin(root, for_cloud=True)
+    assert normalize_package(root, plan) == plan
+
+
+def test_unified_ui_rejects_ambiguous_or_unowned_entries_independently(tmp_path: Path) -> None:
+    root = tmp_path / "root"
+    skill(root / "skills/live", "live")
+    skill(root / "skills/other", "other")
+    live = {"placement": "menu", "skill": "live", "title": "Live"}
+    other = {"placement": "toolbar", "skill": "other", "title": "Other"}
+    header = {"placement": "header", "title": "Header", "content": "Info"}
+    fallback = {"type": "composer_toggle", "skill": "other", "title": "Legacy"}
+    ui = {"version": 1, "entries": [
+        live, other, other, header, header, {**live, "skill": "not-owned"},
+        {"placement": "panel", "title": "No service", "tool": "unknown"},
+        {"placement": "panel", "title": "Bad name", "tool": "mcp__other__tool"},
+        {"placement": ["menu", "panel"], "skill": "live", "title": "Mixed"},
+        {"placement": "future"}, None, {"placement": {}, "title": "Broken"},
+    ]}
+    product = {"slots": [fallback], "conversationHeader": {"title": "Old", "content": "Old"}, "ui": ui}
+    manifest = {"$schema": PLUGIN_SCHEMA, "name": "notes", "extensions": {"com.raccoon": product}}
+    write(root / "plugin.json", manifest)
+    plan = inspect_standard_plugin(root)
+    assert plan["slots"] == [{"type": "composer_toggle", "skill": "live", "title": "Live"}]
+    assert plan["warnings"] == ["UNSUPPORTED_COMPONENTS"]
+    assert "header" not in presentation(root, plan)
+    with pytest.raises(ValueError, match="Missing conversation header"):
+        conversation_header(root, "notes")
+    for change in ({"version": 2}, {"version": True}, {"version": 1, "entries": [live] * 33}):
+        ui.update(change)
+        write(root / "plugin.json", manifest)
+        plan = inspect_standard_plugin(root)
+        assert plan["slots"] == [fallback]
+        assert presentation(root, plan)["header"] == product["conversationHeader"]
+        assert "UNSUPPORTED_COMPONENTS" in plan["warnings"]
+
+
+def test_imported_manifest_cannot_gain_native_entries_on_conversion(tmp_path: Path) -> None:
+    root = tmp_path / "root"
+    skill(root / "skills/notes", "notes")
+    ui = {"version": 1, "entries": [
+        {"placement": "header", "title": "Not allowed", "content": "Info"},
+        {"placement": "toolbar", "skill": "notes", "title": "Not allowed"},
+    ]}
+    write(root / ".claude-plugin/plugin.json", {"name": "notes", "version": "1.0.0",
+          "extensions": {"com.raccoon": {"ui": ui}}})
+    plan = inspect_standard_plugin(root)
+    assert "slots" not in plan
+    normalize_package(root, plan)
+    installed_plan = inspect_standard_plugin(root)
+    assert "slots" not in installed_plan
+    assert "header" not in presentation(root, installed_plan)

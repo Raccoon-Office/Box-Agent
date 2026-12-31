@@ -1,4 +1,5 @@
 """Exercise the marketplace tutorial without touching installed skills or plugins."""
+from itertools import combinations
 import json
 import os
 from pathlib import Path
@@ -42,6 +43,12 @@ def test_generated_zip_installs_with_expected_entries(tmp_path, example):
     assert plan["id"] == project.name
     assert [skill["name"] for skill in plan["skills"]] == [project.name]
     assert plan["slots"][0]["skill"] == project.name
+    product = json.loads((target / "plugin.json").read_text(encoding="utf-8"))["extensions"]["com.raccoon"]
+    assert set(product) == {"displayName", "ui"}
+    expected = {"actions": ["menu"], "stats": ["toolbar", "header"],
+                "chart": [["menu", "toolbar"], "header", "panel"]}
+    assert [r["placement"] for r in product["ui"]["entries"]] == expected[example]
+    run_script("check_entries.py", target)
     assert list(plan["mcpServers"]) == ([project.name] if example == "chart" else [])
     home = tmp_path / "profile"
     options = {"folder": str(target.resolve()), "source": "extension", "activate": True,
@@ -51,8 +58,9 @@ def test_generated_zip_installs_with_expected_entries(tmp_path, example):
     row = manage(home, {"action": "install", **options, "ticket": preview["ticket"],
                         "choice": "install", "confirmed": True})
     assert row["enabled"] and row["id"] == project.name
-    assert bool(row.get("header")) == (example == "stats")
-    if example == "stats":
+    assert bool(row.get("header")) == (example in ("stats", "chart"))
+    if example in ("stats", "chart"):
+        assert "en" in row["header"]["locales"]
         run_script("check_header.py", target)
     if example == "chart":
         run_script("check_chart.py", target)
@@ -61,7 +69,7 @@ def test_generated_zip_installs_with_expected_entries(tmp_path, example):
 def test_example_commands_resolve_from_selected_skill(tmp_path):
     loader = SkillLoader(sources=[(TUTORIAL, "user")], skill_settings_path=tmp_path / "settings.json")
     [skill] = loader.discover_skills()
-    for script in ("create_plugin.py", "check_chart.py", "check_header.py"):
+    for script in ("create_plugin.py", "check_chart.py", "check_header.py", "check_entries.py"):
         assert str(TUTORIAL / "scripts" / script) in skill.content
 
 
@@ -86,7 +94,9 @@ def test_header_checks_what_package_discovery_does_not(tmp_path, field, value):
     run_script("create_plugin.py", "stats", root)
     path = root / "plugin.json"
     manifest = json.loads(path.read_text(encoding="utf-8"))
-    manifest["extensions"]["com.raccoon"]["conversationHeader"][field] = value
+    rows = manifest["extensions"]["com.raccoon"]["ui"]["entries"]
+    header = next(row for row in rows if row["placement"] == "header")
+    header[field] = value
     path.write_text(json.dumps(manifest), encoding="utf-8")
     assert "warnings" not in inspect_standard_plugin(root)
     assert run_script("check_header.py", root, check=False).returncode
@@ -136,3 +146,70 @@ def test_repack_uses_final_files_only_and_chart_accepts_custom_input(tmp_path):
     run_script("check_chart.py", root, "--input", sample)
     sample.write_text(json.dumps({"title": "到访对比", "items": []}))
     assert run_script("check_chart.py", root, "--input", sample, check=False).returncode
+
+
+POSITIONS = ("menu", "toolbar", "header", "panel")
+
+
+@pytest.mark.parametrize("places", [c for n in range(1, 5) for c in combinations(POSITIONS, n)])
+def test_all_nonempty_combinations_produce_only_selected_bindings(tmp_path, places):
+    root = tmp_path / "four"
+    run_script("create_plugin.py", "chart", root, "--placements", *places, "--zip")
+    with ZipFile(root.with_suffix(".zip")) as archive:
+        archive.extractall(tmp_path / "unpacked")
+    installed = tmp_path / "unpacked" / "four"
+    run_script("check_entries.py", installed)
+    product = json.loads((installed / "plugin.json").read_text(encoding="utf-8"))["extensions"]["com.raccoon"]
+    rows = product["ui"]["entries"]
+    actual = [where for row in rows for where in (
+        row["placement"] if isinstance(row["placement"], list) else [row["placement"]])]
+    assert tuple(actual) == places
+    plan = inspect_standard_plugin(installed)
+    assert "warnings" not in plan
+    assert [s["type"] for s in plan.get("slots", [])] == (
+        (["composer_toggle"] if set(places) & {"menu", "toolbar"} else [])
+        + (["aux_pane"] if "panel" in places else []))
+    if "header" in places:
+        run_script("check_header.py", installed)
+    if "panel" in places:
+        run_script("check_chart.py", installed)
+
+
+@pytest.mark.parametrize("places", [("menu", "menu"), ("header", "header"), ("panel",), ("above",)])
+def test_creator_rejects_incompatible_placements_before_writing(tmp_path, places):
+    root = tmp_path / "work"
+    result = run_script("create_plugin.py", "actions", root, "--placements", *places, "--zip", check=False)
+    assert result.returncode and not root.exists() and not root.with_suffix(".zip").exists()
+
+
+def test_entry_checker_rejects_broken_links_and_settings_before_running_the_server(tmp_path):
+    root = tmp_path / "sales"
+    run_script("create_plugin.py", "chart", root)
+    path = root / "plugin.json"
+    original = path.read_text(encoding="utf-8")
+    for patch in (
+        {"placement": ["toolbar", "toolbar"]}, {"order": 1001}, {"skill": "missing"},
+        {"placement": ["header", "menu"]}, {"dialog": {"type": "variants", "tool": "other"}},
+        {"dialog": {"type": "form", "fields": [{"key": "x", "type": "switch", "label": "X", "default": 0}]}},
+        {"dialog": {"type": "form", "fields": [{"key": "x", "type": "number", "label": "X",
+                                                "min": 1, "max": 5, "default": 6}]}},
+        {"run": "unknown"},
+    ):
+        manifest = json.loads(original)
+        manifest["extensions"]["com.raccoon"]["ui"]["entries"][0].update(patch)
+        path.write_text(json.dumps(manifest), encoding="utf-8")
+        assert run_script("check_entries.py", root, check=False).returncode
+
+
+def test_old_header_and_chart_examples_still_have_functional_checks(tmp_path):
+    root = tmp_path / "old-chart"
+    run_script("create_plugin.py", "chart", root)
+    path = root / "plugin.json"
+    manifest = json.loads(path.read_text(encoding="utf-8"))
+    manifest["extensions"]["com.raccoon"] = {
+        "conversationHeader": {"title": "Legacy", "content": "Old guide"},
+        "slots": [{"type": "aux_pane", "title": "Chart", "tool": "show_bar_chart"}],
+    }
+    path.write_text(json.dumps(manifest), encoding="utf-8")
+    run_script("check_header.py", root)
+    run_script("check_chart.py", root)
