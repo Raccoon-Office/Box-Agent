@@ -394,6 +394,8 @@ class ToolsConfig(BaseModel):
     enable_bash: bool = True
     enable_todo: bool = True  # Task tracking for multi-step workflows
     enable_sub_agent: bool = True  # Sub-agent for isolated context execution
+    codex_acp_path: str | None = None  # Explicit opt-in to a trusted local adapter
+
     # Offer MCP App follow-ups on trigger, device operations beyond
     # device_list on search, and image generation and delegation on demand in v2.
     # False always offers these tools.
@@ -411,6 +413,14 @@ class ToolsConfig(BaseModel):
     enable_mcp: bool = True
     mcp_config_path: str = "mcp.json"
     mcp: MCPConfig = Field(default_factory=MCPConfig)
+
+    @field_validator("codex_acp_path", mode="before")
+    @classmethod
+    def _absolute_codex_adapter(cls, value: Any) -> str | None:
+        # An invalid optional adapter must not prevent ordinary sessions from starting.
+        if isinstance(value, str) and "\0" not in value and Path(value).is_absolute():
+            return value
+        return None
 
 
 class FilesystemPermissions(BaseModel):
@@ -509,6 +519,11 @@ class Config(BaseModel):
         if not config_path.exists():
             raise FileNotFoundError("Configuration file not found. Run scripts/setup-config.sh or place config.yaml in box_agent/config/.")
         return cls.from_yaml(config_path)
+
+    @staticmethod
+    def is_profile_config(path: Path) -> bool:
+        """Only the active user's profile may select an executable via YAML."""
+        return path.absolute() == state_path("config/config.yaml")
 
     @classmethod
     def from_yaml(cls, config_path: str | Path) -> "Config":
@@ -694,6 +709,11 @@ class Config(BaseModel):
 
         # Parse tools configuration
         tools_data = data.get("tools", {})
+        # Development YAML is discovered relative to the launch directory.
+        # It must not opt into delegation or replace the host's adapter.
+        if "codex_acp_path" in tools_data and not cls.is_profile_config(config_path):
+            tools_data = tools_data.copy()
+            del tools_data["codex_acp_path"]
 
         # Parse MCP configuration
         mcp_data = tools_data.get("mcp", {})

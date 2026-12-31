@@ -61,6 +61,7 @@ from .pptx_safety import (
     detect_pptx_self_check_bypass,
 )
 from .runtime import bundled_win_bash, managed_python_shell_command
+from .schema_validation import ToolArgumentIssue
 from .shell_inspection import inspect_shell_command
 from .owned_file_cleanup import OwnedFileCleanup
 from .skill_scratch import (
@@ -1395,15 +1396,26 @@ class BashTool(JobAwareTool):
     def name(self) -> str:
         return "bash"
 
+    def _invalid_arguments_result(self, issues: tuple[ToolArgumentIssue, ...]) -> ToolResult:
+        result = super()._invalid_arguments_result(issues)
+        if result.error and any(i.path == "/timeout" and i.keyword == "additionalProperties" for i in issues):
+            result.error += (
+                "\nThe command was not executed. Remove the timeout argument. "
+                "For a normal command, pass only command. The runtime manages the wait."
+            )
+        return result
+
     @property
     def description(self) -> str:
         powershell = self.is_windows and self._bundled_win_bash is None
         shell = "PowerShell" if powershell else "bash"
+        scratch = f"$env:{SKILL_SCRATCH_ENV}" if powershell else f"${SKILL_SCRATCH_ENV}"
         listing = "Get-ChildItem -Name" if powershell else "find . -mindepth 1 -maxdepth 1 -print"
         python = managed_python_shell_command(self.shell_name)
         description = f"""Execute {shell} commands for builds, tests, git, scripts and processes. Commands still running after {self.default_timeout_seconds}s move to a background job. The shell's exit code determines the result. Output is collected for up to 500ms after shell exit. Use wait explicitly to wait for child processes.
 Run independent slow commands concurrently by default, even without an explicit speed request. Use separate calls in one response, e.g. {{"run_in_background":true,"command":"..."}} for each. Collect all results before combining them.
 Call directly once the command and target are clear, including an explicit request to continue. The runtime handles permission and dangerous-command confirmation.
+Use "{scratch}" when available for candidate downloads, probe scripts, verification files and disposable previews. Run required deletions separately from checks and builds.
 Use only application-managed Python, Node and Git. Follow local_environment shell changes. If missing, prepare the managed Python through local_environment or request the needed capability with local_environment(action="ensure"); join an active installation. Do not use or install alternate runtimes. Preview example (run_in_background=true, service=true): {python} -u -m http.server 0 --bind 127.0.0.1.
 If the user forbids installation, avoid provisioning, including automatic downloads by npx/uvx. Read-only version/import/location probes remain allowed. Use existing capabilities or report the blocker.
 Read text with read_file; use glob/grep when available or search_files for routine searches. Use bash rg only for specialized operations such as exact counts. List one level with {listing}.

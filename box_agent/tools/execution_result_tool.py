@@ -41,8 +41,12 @@ def build_execution_result_prompt(tools: Collection[str] | None = None) -> str:
         return ""
     return (
         "## Execution Result\n\n"
-        "If this turn creates or modifies files for the user, verify them and call "
-        f"`{EXECUTION_RESULT_TOOL_NAME}` once with your final reply. Omit unused fields. "
+        "If this turn creates or modifies files for the user, call "
+        f"`{EXECUTION_RESULT_TOOL_NAME}` once with your final reply. "
+        "Reuse existing evidence for the current files. "
+        "For completed, include changes, checks and criteria_evaluations "
+        "(each criterion needs criterion_index, status, summary and evidence). "
+        "Omit unused fields. "
         "Skip it if the turn only answers questions and changes no files."
     )
 

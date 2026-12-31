@@ -113,6 +113,36 @@ def _equal_values(expected, actual, numeric=False):
         return False
 
 
+def _line_axis_review(chart):
+    """Warn only if a simple line chart lies entirely on one side of a fixed axis."""
+    area = chart.find("c:chart/c:plotArea", NS)
+    if area is None:
+        return None
+    axes = area.findall("c:valAx", NS)
+    lines = area.findall("c:lineChart", NS)
+    if len(axes) != 1 or len(lines) != 1 or sum(node.tag.endswith("Chart") for node in area) != 1:
+        return None
+    grouping = lines[0].find("c:grouping", NS)
+    if grouping is not None and grouping.get("val") != "standard":
+        return None
+    lower = axes[0].find("c:scaling/c:min", NS)
+    upper = axes[0].find("c:scaling/c:max", NS)
+    if lower is None or upper is None:
+        return None
+    try:
+        low, high = float(lower.get("val")), float(upper.get("val"))
+        points = [float(v.text) for v in lines[0].findall("c:ser/c:val//c:pt/c:v", NS)]
+    except (TypeError, ValueError):
+        return None
+    if not points or not low < high or not all(map(math.isfinite, (low, high))) or not all(map(math.isfinite, points)):
+        return None
+    start, end = min(points), max(points)
+    if end < low or start > high:
+        return (f"折线数据 {start:g} 到 {end:g} 全部落在纵轴范围 {low:g} 到 {high:g} 之外。"
+                "请核对数据和纵轴的单位，尤其是百分比与小数。")
+    return None
+
+
 def verify_charts(archive, slide_names, expected_pages=None):
     checked = []
     for page, slide_name in enumerate(slide_names, 1):
@@ -151,4 +181,6 @@ def verify_charts(archive, slide_names, expected_pages=None):
                         raise ValueError(f"第 {page} 页第 {number + 1} 张图表系列 {index + 1} 的 {key} 与源数据或工作簿不符")
             checked.append({"page": page, "chart": number + 1, "series": len(series), "workbook": workbook,
                             "source_checked": wanted is not None})
+            if review := _line_axis_review(chart):
+                checked[-1]["review"] = review
     return checked

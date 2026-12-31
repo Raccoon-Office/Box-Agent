@@ -145,6 +145,41 @@ async def test_memory_review_command_asks_and_saves(cli_session, monkeypatch, ch
     assert _remaining(manager) == ({} if status is None else {"- prefers uv": status})
 
 
+async def test_stopping_memory_review_keeps_only_previous_answers(tmp_path, monkeypatch):
+    manager = MemoryManager(memory_dir=str(tmp_path))
+    entries = _seed(manager, "- pin me", "- cancelled", "- unasked")
+    pending = _answer(monkeypatch, "1", None)
+    await CLIMemoryProposalNegotiator(manager).negotiate(MemoryProposalEvent(candidates=tuple(
+        MemoryPromotionCandidate(entry.id, entry.content, entry.hits, entry.confidence) for entry in entries
+    )))
+    assert not pending
+    assert manager.read_core().strip() == "- pin me"
+    assert _remaining(manager) == {"- cancelled": "none", "- unasked": "none"}
+
+
+@pytest.mark.parametrize("command", ["/memory review", "Say done"])
+@pytest.mark.parametrize("interruption", [KeyboardInterrupt, EOFError])
+async def test_interrupted_memory_review_stops_at_the_current_candidate(
+    cli_session, monkeypatch, capsys, command, interruption,
+):
+    from box_agent import cli_input
+
+    manager, run = cli_session
+    _seed(manager, "- first", "- second")
+    prompts = []
+
+    async def interrupt(self, text):
+        prompts.append(text)
+        raise interruption()
+
+    monkeypatch.setattr(cli_input.PromptSession, "prompt_async", interrupt)
+    await run(command, "/exit")
+    assert len(prompts) == 1
+    assert "[2/2]" not in capsys.readouterr().out
+    assert not manager.read_core().strip()
+    assert _remaining(manager) == {"- first": "none", "- second": "none"}
+
+
 async def test_one_shot_task_leaves_the_proposal_for_the_next_interactive_session(cli_session, monkeypatch):
     manager, run = cli_session
     pending = _answer(monkeypatch, "1")

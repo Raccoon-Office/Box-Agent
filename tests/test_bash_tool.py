@@ -1306,8 +1306,15 @@ async def test_bash_rejects_invalid_options_before_launch(tmp_path, extra):
     assert set(tool.parameters["properties"]) == {"command", "run_in_background", "service", "lifetime"}
     result = await tool.invoke({"command": "echo bad > unexpected", **extra})
     assert result.raw_output["code"] == "INVALID_TOOL_ARGUMENTS"
+    if "timeout" in extra:
+        assert "Remove the timeout argument" in result.error
+        assert "not executed" in result.error
+        assert result.raw_output["issues"][0]["path"] == "/timeout"
+        assert "unexpected" not in result.error
+    else:
+        assert "Remove the timeout argument" not in result.error
     assert not (tmp_path / "unexpected").exists() and not (tmp_path / "qa.png").exists()
-    assert (await tool.execute("echo ok")).success
+    assert (await tool.invoke({"command": "echo ok"})).success
 
 
 def test_timeout_constructor_requires_positive_foreground_wait():
@@ -1468,6 +1475,18 @@ def test_posix_description_uses_injected_python(monkeypatch):
     assert "prepare the managed Python through local_environment" in description
     assert "otherwise check for an available Python executable" not in description
     assert '"${BOX_AGENT_PYTHON:-python3}" -u -m http.server' not in description
+
+
+@pytest.mark.parametrize("system", ["Linux", "Windows"])
+def test_shell_guides_temporary_downloads_and_separate_deletes(monkeypatch, system):
+    monkeypatch.setattr(bash_tool_module.platform, "system", lambda: system)
+    monkeypatch.setattr(bash_tool_module, "bundled_win_bash", lambda: None)
+    scratch = "$env:BOX_AGENT_SCRATCH_DIR" if system == "Windows" else "$BOX_AGENT_SCRATCH_DIR"
+    description = BashTool().description
+    assert f'Use "{scratch}" when available' in description
+    assert "probe scripts" in description and "verification files" in description
+    assert "candidate downloads" in description and "disposable previews" in description
+    assert "Run required deletions separately from checks and builds." in description
 
 
 @pytest.mark.parametrize("system", ["Darwin", "Linux", "Windows"])

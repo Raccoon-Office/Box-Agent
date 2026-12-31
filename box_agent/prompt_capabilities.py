@@ -15,8 +15,8 @@ PLANNING_TOOLS_PLACEHOLDER = "{PLANNING_TOOLS}"
 CODE_SEARCH_TOOLS_PLACEHOLDER = "{CODE_SEARCH_TOOLS}"
 
 _FILE_OPERATIONS_FULL = (
-    '- 新建交付物前，先用 `search_files` 查看 cwd，默认用 cwd。只有较多无关文件时才建语义化任务目录，'
-    '产物、素材、中间文件、QA 均放其中；cwd 空、文件少或均属本任务时直接使用 cwd。PPT 与深度研究共用该目录。'
+    '- 新建交付物前，先用 `search_files` 查看 cwd，默认用 cwd。只有较多无关文件时才建语义化任务目录。'
+    'cwd 空、文件少或均属本任务时直接使用 cwd。交付物、运行依赖和需保留的 QA 报告放在选定目录。PPT 与深度研究共用该目录。'
     '\n- 文本正文用 `read_file`；JSONL/NDJSON 使用 `query_jsonl` 做字段投影和游标分页；搜索用 `search_files`'
     '（会话专属提示可覆盖），不用 bash 拼接常规搜索，也不要因 JSONL 超长记录改用 `execute_code` 整体读取。'
 )

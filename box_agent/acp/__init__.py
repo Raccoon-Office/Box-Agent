@@ -123,6 +123,7 @@ from box_agent.tools.setup import (
     build_file_delivery_prompt,
     build_image_generation_prompt,
     build_sandbox_info_prompt,
+    code_assistant_configured,
     initialize_base_tools,
     render_system_prompt_template,
     normalize_agent_identity,
@@ -543,6 +544,19 @@ def _meta_string(meta: Any, *keys: str) -> str:
         if isinstance(value, str) and value.strip():
             return value.strip()
     return ""
+
+
+def _code_assistant_choice(meta: dict) -> str | dict[str, str]:
+    # A v1 string always means review. Only a foreground v2 selection opts into execution.
+    if "code_assistant" not in meta:
+        return ""
+    value = meta["code_assistant"]
+    if isinstance(value, str) and value.strip():
+        return value.strip()
+    if isinstance(value, dict) and value.get("mode") == "execute" and (name := _meta_string(value, "id")):
+        return {"id": name, "mode": "execute"}
+    # Treating a malformed selection as absent would let the parent act on the task.
+    raise RequestError(-32602, "INVALID_CODE_ASSISTANT")
 
 
 def _meta_string_list(meta: Any, *keys: str, limit: int | None = None) -> list[str]:
@@ -1077,6 +1091,13 @@ def _session_busy_error(session_id: str | None, *, rebinding: bool = False) -> R
     return RequestError(-32010, message, data)
 
 
+def _restore_prompt_busy_error(session_id: str) -> RequestError:
+    # Only this prompt was refused. Earlier turns may still own resources.
+    error = _session_busy_error(session_id, rebinding=True)
+    error.data["promptAccepted"] = False
+    return error
+
+
 def _validate_session_thinking_meta(meta: dict[str, Any]) -> None:
     try:
         if "reasoning_effort" in meta:
@@ -1203,7 +1224,7 @@ class SessionState(AgentSession):
 
     job_registry: BackgroundJobRegistry | None = field(default=None, init=False, repr=False)
     _prompt_in_progress: bool = field(default=False, init=False, repr=False)
-    _cloud_handoff_active: bool = field(default=False, init=False, repr=False)
+    _summary_only_active: bool = field(default=False, init=False, repr=False)
     _prompt_finished: asyncio.Future[None] | None = field(default=None, init=False, repr=False)
     _history_edit_in_progress: bool = field(default=False, init=False, repr=False)
     _history_cancel_requested: bool = field(default=False, init=False, repr=False)
@@ -1258,6 +1279,10 @@ class SessionState(AgentSession):
     follow_up_suggestions_enabled: bool = False
     follow_up_suggestions_task: asyncio.Task[None] | None = None
     mcp_runtime_updates_requested: bool = False
+
+    @property
+    def is_local_code_session(self) -> bool:
+        return self.session_mode == "code_agent" and not self.utility_session and self.device_expert_id is None
 
     @property
     def needs_retirement(self) -> bool:
@@ -3578,6 +3603,12 @@ class BoxACPAgent:
                 response_meta["capabilities"]["runtime_environment_versions"] = [1]
             if host_operation_cancellation:
                 response_meta["capabilities"]["host_operation_cancellation_versions"] = [1]
+            if state.is_local_code_session and code_assistant_configured(self._config):
+                from box_agent.tools.code_assistant_tool import CodeAssistantTool
+
+                legacy = state.agent.tools.get(CodeAssistantTool.name)
+                supports_legacy = isinstance(legacy, CodeAssistantTool) and state.grant_store is not None
+                response_meta["capabilities"]["code_assistant_versions"] = [1, 2] if supports_legacy else [2]
             if connector_discovery is not None:
                 response_meta["capabilities"]["connector_discovery_versions"] = [1]
             skills = (
@@ -3935,23 +3966,28 @@ class BoxACPAgent:
                             else:
                                 block = {"type": "text", "text": "[Image unavailable in saved history]"}
                         updates.append(UserMessageChunk(session_update="user_message_chunk", content=block))
-                    # Attachment preparation ran before user/message was committed.
-                    # Replay its saved result alongside that atomic input, never rerun it.
-                    image_tool = (record or {}).get("image_tool")
-                    if image_tool:
-                        updates.append(start_tool_call(image_tool["toolCallId"], image_tool["name"],
-                                                       raw_input=image_tool["arguments"]))
-                        updates.append(update_tool_call(image_tool["toolCallId"],
-                            status="completed" if image_tool["success"] else "failed",
-                            content=[tool_content(text_block(image_tool["content"]))]))
+                    # Replay saved preparation results, never repeat an external request.
+                    for key in ("image_tool", "code_assistant_tool"):
+                        saved = (record or {}).get(key)
+                        if saved:
+                            updates.append(start_tool_call(saved["toolCallId"], saved["name"],
+                                                           kind="execute" if key == "code_assistant_tool" else None,
+                                                           raw_input=saved["arguments"]))
+                            updates.append(update_tool_call(saved["toolCallId"],
+                                status="completed" if saved["success"] else "failed",
+                                raw_output=saved.get("rawOutput"),
+                                content=[tool_content(text_block(saved["content"]))]))
                 elif message.role == "assistant":
                     if message.content:
                         updates.append(update_agent_message(text_block(str(message.content))))
                     for call in message.tool_calls or []:
                         updates.append(start_tool_call(call.id, call.function.name, raw_input=call.function.arguments))
                 elif message.role == "tool":
-                    failed = bool(saved_data.get("error")) or saved_data.get("result", {}).get("success") is False
+                    result = saved_data.get("result", {})
+                    failed = bool(saved_data.get("error")) or result.get("success") is False
                     updates.append(update_tool_call(message.tool_call_id, status="failed" if failed else "completed",
+                                                    raw_output=(result.get("rawOutput")
+                                                                if message.name == "delegate_to_code_agent" else None),
                                                     content=[tool_content(text_block(str(message.content)))]))
                 for index, update in enumerate(updates):
                     update.field_meta = {
@@ -4025,6 +4061,71 @@ class BoxACPAgent:
         """Check if officev3 capability policy is configured (not just defaults)."""
         return getattr(self._config.officev3, "_present", False)
 
+    async def _run_code_assistant(
+        self, state: SessionState, session_id: str, turn_id: str, assistant: str | dict[str, str], task: str,
+        *, saved: dict[str, Any] | None,
+    ) -> dict[str, Any]:
+        """An explicit composer choice runs once, before the model sees this input."""
+        from box_agent.tools.base import ToolInvocationContext, ToolResult
+        from box_agent.tools.code_assistant_tool import CodeAssistantTool, run_selected_assistant
+
+        store = state.agent.session_log
+        call_id = saved["toolCallId"] if saved is not None else f"code-assistant-{uuid4().hex}"
+        name = CodeAssistantTool.name
+        args = {"assistant": assistant, "task": task} if isinstance(assistant, str) else {
+            "assistant": assistant["id"], "mode": "execute", "task": task,
+        }
+
+        async def progress(kind: str):
+            await self._send(session_id, turn_id, update_tool_call(
+                call_id, status="in_progress", raw_output={"activity": kind},
+            ), best_effort=True)
+
+        def record(**outcome):
+            # Older readers can ignore these preparation receipts. The writer
+            # must flush both barriers before dispatch and before notification.
+            store.append("input/code_assistant", {"turn_id": turn_id, "toolCallId": call_id, **outcome},
+                         ignorable=True)
+            store.flush()
+
+        await self._send(session_id, turn_id, start_tool_call(call_id, name, kind="execute", raw_input=args))
+        tool = state.agent.tools.get(name)
+        if saved is not None:
+            success = saved.get("success", False)
+            detail = saved.get("content", "上次委托中断，发送或完成状态未知。为避免重复发送，本次未再次委托。")
+            raw_output = saved.get("rawOutput")
+        else:
+            if store is None:
+                result = ToolResult(success=False, error="无法安全记录本次委托，未发送任务。")
+            else:
+                await run_session_write(store, record)
+                try:
+                    if isinstance(assistant, dict):
+                        result = await run_selected_assistant(
+                            state.agent.workspace_dir, self._config.tools.codex_acp_path, assistant["id"], task,
+                            ask=partial(_ask_code_assistant, self._conn, session_id),
+                            # Before display negotiation, hosts received progress unconditionally.
+                            progress=progress if getattr(self, "_display_updates_enabled", True) else None,
+                        )
+                    elif isinstance(tool, CodeAssistantTool) and state.grant_store is not None:
+                        negotiator = _PermissionNegotiator(self._conn, session_id, state.grant_store)
+                        result = await tool.invoke(args, context=ToolInvocationContext(permission_negotiator=negotiator))
+                    else:
+                        result = ToolResult(success=False, error="旧版只读委托不可用，请检查代码模式、完整权限和本机适配器。")
+                except Exception as exc:
+                    log.warn("code_assistant/failed", error_type=type(exc).__name__)
+                    result = ToolResult(success=False, error="代码助手调用失败，请检查本机安装和登录状态。")
+            success, raw_output = result.success, result.raw_output
+            detail = "\n".join(filter(None, (result.content, result.error)))
+            if store is not None:
+                await run_session_write(store, record, success=success, content=detail, rawOutput=raw_output)
+        await self._send(session_id, turn_id, update_tool_call(
+            call_id, status="completed" if success else "failed",
+            content=[tool_content(text_block(detail))], raw_output=raw_output,
+        ))
+        return {"toolCallId": call_id, "name": name, "arguments": args,
+                "success": success, "content": detail, "rawOutput": raw_output}
+
     async def _run_image_attachment_tool(
         self, *, state: SessionState, session_id: str, turn_id: str,
         user_text: str, prompt_meta: dict[str, Any],
@@ -4080,7 +4181,7 @@ class BoxACPAgent:
             if error.data is None or isinstance(error.data, dict):
                 data = dict(error.data or {})
                 data.pop("sessionWritesStopped", None)
-                if state is not None and not (
+                if data.get("promptAccepted") is not False and state is not None and not (
                     self._session_in_use(session_id, state)
                     or state._closing or state._mcp_apps_closing
                     or session_id in self._retirements
@@ -4120,7 +4221,15 @@ class BoxACPAgent:
             raise RequestError(-32602, str(exc), {"code": "INVALID_SELF_EVOLVE"}) from exc
         params = PromptRequest(session_id=session_id, prompt=prompt, field_meta=meta or None)
         context = normalize_input_context(meta)
-        if session_id in self._waking_prompts:
+        assistant = _code_assistant_choice(meta)
+        # A prompt may contain host-generated history and references. Never
+        # infer the external task from these blocks, even for text-only turns.
+        if isinstance(assistant, dict) and not _meta_string(context.get("input_context"), "userRequest"):
+            raise RequestError(-32602, "CODE_ASSISTANT_USER_REQUEST_REQUIRED")
+        waking = self._waking_prompts.get(session_id)
+        if waking is not None:
+            if waking[1].is_set():
+                raise _restore_prompt_busy_error(session_id)
             raise _session_busy_error(session_id, rebinding=True)
         current = self._sessions.get(session_id)
         next_turn = _meta_string(meta, "turn_id", "turnId")
@@ -4164,7 +4273,14 @@ class BoxACPAgent:
             await asyncio.wait({binding, cancellation}, return_when=asyncio.FIRST_COMPLETED)
             if cancelled.is_set():
                 return PromptResponse(stop_reason="cancelled", field_meta={"turnId": waking[0]})
-            state = binding.result()
+            try:
+                state = binding.result()
+            except RequestError as error:
+                # A previous binding may have timed out while retirement or
+                # cleanup is still pending. This turn has not acquired the session.
+                if error.code == -32010 and isinstance(error.data, dict) and error.data.get("code") == "SESSION_BUSY":
+                    raise _restore_prompt_busy_error(session_id) from error
+                raise
             handoff_template = None
             if meta.get("cloudHandoff") is True:
                 handoff_template = await asyncio.to_thread(
@@ -4185,7 +4301,7 @@ class BoxACPAgent:
             return PromptResponse(stop_reason="cancelled", field_meta={"turnId": waking[0]})
         self._require_accepting_requests()
         if any(session_id in binding.handles for binding in self._session_bindings_in_progress.values()):
-            raise _session_busy_error(session_id, rebinding=True)
+            raise _restore_prompt_busy_error(session_id)
         if state is None and self._is_session_handle(session_id):
             raise RequestError(-32012, "SESSION_RESUME_REQUIRED", {"code": "SESSION_RESUME_REQUIRED"})
         if not state:
@@ -4204,6 +4320,9 @@ class BoxACPAgent:
                 return PromptResponse(stop_reason="refusal")
 
         meta = getattr(params, "field_meta", None) or {}
+        if state.device_expert_id and isinstance(assistant, dict):
+            # Device experts forward the entire prompt to a different executor.
+            raise RequestError(-32602, "CODE_ASSISTANT_LOCAL_SESSION_REQUIRED")
         if state.device_expert_id and wake_turn is None and not _meta_string(meta, "sourceDeviceId"):
             raise RequestError(-32602, "DEVICE_NOT_SELECTED")
         continuation = meta.get("session_continuation")
@@ -4241,6 +4360,9 @@ class BoxACPAgent:
         requested_turn_id = requested_turn_id or new_turn_id()
         input_value = UserInput(tuple(params.prompt), context, requested_turn_id)
         input_fingerprint = input_value.fingerprint()
+        if assistant:
+            payload = _json.dumps([input_fingerprint, {"codeAssistant": assistant}])
+            input_fingerprint = sha256(payload.encode()).hexdigest()
         if provenance is not None:
             input_fingerprint = sha256(
                 _json.dumps(
@@ -4273,8 +4395,8 @@ class BoxACPAgent:
             attachment_grants=preview or state.grant_store,
             allow_full_access=getattr(state.agent, "_input_allow_full_access", False),
         )
-        if provenance is not None:
-            prepared_input.update(provenance, fingerprint=input_fingerprint)
+        if provenance is not None or assistant:
+            prepared_input.update(provenance or {}, fingerprint=input_fingerprint)
         context = prepared_input["context"]
         if edit is not None:
             try:
@@ -4295,7 +4417,6 @@ class BoxACPAgent:
         if state._prompt_in_progress or state.run_handle.is_active or state.needs_retirement:
             raise _session_busy_error(session_id)
         state._prompt_in_progress = True
-        state._cloud_handoff_active = handoff_template is not None
         state._prompt_turn_id = requested_turn_id
         state._last_prompt_turn_id = requested_turn_id
         state._user_stop_requested = False
@@ -4472,7 +4593,7 @@ class BoxACPAgent:
             if control.needs_runtime_replacement and not state._retired_after_cancel:
                 self._start_cancelled_retirement(session_id, state)
             state._prompt_in_progress = False
-            state._cloud_handoff_active = False
+            state._summary_only_active = False
             state._prompt_turn_id = ""
             self._mcp_apps.observations.end_turn(session_id)
             if state._prompt_task is not None and state._prompt_task.done():
@@ -5091,6 +5212,31 @@ class BoxACPAgent:
                         },
                     )
             state.continuation_applied = True
+        input_kind = prepared_input.get("kind")
+        runtime_input = (
+            device_wake or input_kind in _DEVICE_RUNTIME_INPUT_KINDS
+            or (input_kind == "device_delegation_continuation" and user_decision_response is not None
+                and user_decision_response["trigger"] == "timeout")
+        )
+        assistant = _code_assistant_choice(prompt_meta)
+        assistant_receipt = None
+        if assistant and policy_reply is None:
+            # A matching receipt can be reported even when this request
+            # cannot start work. Never transfer a v2 task to the parent.
+            store = state.agent.session_log
+            if store is not None:
+                assistant_receipt = await run_session_write(store, store.code_assistant_receipt, turn_id)
+            if assistant_receipt is None and (
+                not state.is_local_code_session or runtime_input
+                or input_kind in _DEVICE_INPUT_KINDS or user_decision_response
+                or any(prompt_meta.get(k) for k in (
+                    "auto_recovery", "scheduleTaskId", "billing_resume", "sourceDeviceId", "cloudHandoff",
+                    "connector_continuation", "component_continuation", "history_edit",
+                ))
+            ):
+                if isinstance(assistant, dict):
+                    policy_reply = "本轮未派发给代码助手，小浣熊也未代为执行。请重新选择代码助手后发送。"
+                assistant = ""
         state.turn_counter += 1
         if policy_reply is not None:
             await run_session_write(
@@ -5203,14 +5349,18 @@ class BoxACPAgent:
         state.pending_llm_binding = None
         if state.memory_extractor is not None and hasattr(state.memory_extractor, "set_turn_id"):
             state.memory_extractor.set_turn_id(turn_id)
-        plan_approval = None if cloud_handoff else _plan_approval_from_meta(prompt_meta)
-        if plan_approval is None and not cloud_handoff:
+        # The selected assistant owns execution. The parent may only report
+        # its result, even after an error or an interrupted dispatch.
+        summary_only = cloud_handoff or isinstance(assistant, dict)
+        state._summary_only_active = summary_only
+        plan_approval = None if summary_only else _plan_approval_from_meta(prompt_meta)
+        if plan_approval is None and not summary_only:
             plan_approval = _plan_approval_from_pending_text(
                 state.pending_plan_approval,
                 plan_detection_text,
             )
         holds_pending_plan = (
-            not cloud_handoff
+            not summary_only
             and state.pending_plan_approval is not None
             and (
                 text_declines_plan_execution(plan_detection_text)
@@ -5222,13 +5372,13 @@ class BoxACPAgent:
         if holds_pending_plan:
             plan_approval = None
         plan_approval_approved = _plan_approval_is_approved(plan_approval)
-        auto_approve_plan = not cloud_handoff and not holds_pending_plan and _meta_bool(
+        auto_approve_plan = not summary_only and not holds_pending_plan and _meta_bool(
             prompt_meta,
             "auto_approve_plan",
             "skip_plan_approval",
         )
         session_force_plan_start = state.force_plan_start
-        if session_force_plan_start and not cloud_handoff:
+        if session_force_plan_start and not summary_only:
             state.force_plan_start = False
         prompt_force_plan_hint = _meta_bool(
             prompt_meta,
@@ -5236,7 +5386,7 @@ class BoxACPAgent:
         )
         host_plan_hint = session_force_plan_start or prompt_force_plan_hint
         force_plan_start = (
-            not cloud_handoff
+            not summary_only
             and not plan_approval_approved
             and (holds_pending_plan or text_requests_plan_start(plan_detection_text))
         )
@@ -5433,12 +5583,12 @@ class BoxACPAgent:
             }
             if image_content else {}
         )
-        input_kind = prepared_input.get("kind")
-        runtime_input = (
-            device_wake or input_kind in _DEVICE_RUNTIME_INPUT_KINDS
-            or (input_kind == "device_delegation_continuation" and user_decision_response is not None
-                and user_decision_response["trigger"] == "timeout")
-        )
+        if assistant and not state.prompt_stop_requested:
+            prepared_input["code_assistant_tool"] = await self._run_code_assistant(
+                state, session_id, turn_id, assistant, request_text, saved=assistant_receipt,
+            )
+            if state.grant_store:
+                state.grant_store.code_assistant_blocked = True
         if state.device_delegations is not None:
             source_device = _meta_string(prompt_meta, "sourceDeviceId")
             interactive = (not runtime_input and input_kind not in _DEVICE_INPUT_KINDS
@@ -5479,7 +5629,7 @@ class BoxACPAgent:
             if state.session_title and state.session_title.title is None:
                 self._start_session_title(session_id, state, pending_llm)
 
-        if not cloud_handoff and state.pending_plan_approval is not None:
+        if not summary_only and state.pending_plan_approval is not None:
             if not (plan_approval_approved or holds_pending_plan):
                 await run_session_write(
                     state.agent.session_log, CompletionChecks.close_pending, state.agent.tools,
@@ -5516,7 +5666,7 @@ class BoxACPAgent:
             _meta_string(prompt_meta, "browser_host_binding") or None
         )
         auto_enabled = (
-            not cloud_handoff
+            not summary_only
             and state.config.agent.goal_autopilot_enabled
             and state.config.agent.goal_autopilot_max_turns > 0
         )
@@ -5560,8 +5710,8 @@ class BoxACPAgent:
                         pending_llm=pending_llm,
                         pending_summary_llm=pending_summary_llm,
                         initial_context_transition=initial_context_transition,
-                        max_tool_calls=0 if cloud_handoff else None,
-                        completion_checks_enabled=not cloud_handoff,
+                        max_tool_calls=0 if summary_only else None,
+                        completion_checks_enabled=not summary_only,
                     )
                     while (
                         auto_enabled
@@ -6201,9 +6351,9 @@ class BoxACPAgent:
                 from box_agent.injections import submit_user_input
                 receipt = submit_user_input(
                     value, agent=state.agent, queue=state.inject_queue,
-                    # A handoff owns one JSON response. Keep receipt lookup for
-                    # retries, but leave new input with the host for its next turn.
-                    active=state.turn_active and not state._cloud_handoff_active,
+                    # A summary-only response cannot execute a new task. Keep
+                    # receipt lookup but leave new input for the next turn.
+                    active=state.turn_active and not state._summary_only_active,
                     local_reply=local_reply, permission_engine=input_engine,
                     attachment_grants=preview or state.grant_store,
                 )
@@ -6432,7 +6582,11 @@ class BoxACPAgent:
             if not self._config.tools.mcp.deferred_loading_enabled:
                 self._sync_mcp_registries(get_all_mcp_tools())
             injected = 0
+            # Local settings edits only update discovery and the registry.
+            # Enqueuing a status while the model is finishing would request another reply.
             for item in result.get("results", []):
+                if item.pop("_localPluginEdit", False):
+                    continue
                 name = item.get("name", "")
                 if not name:
                     continue
@@ -7817,7 +7971,7 @@ class BoxACPAgent:
                             status = "completed" if ok else "failed"
                             prefix = "[OK]" if ok else "[ERROR]"
                             detail = text if ok else err or "Tool execution failed"
-                            if tname == "execute_code" and not ok and text and text != detail:
+                            if tname in {"execute_code", "delegate_to_code_agent"} and not ok and text and text != detail:
                                 detail = f"{text}\n{detail}"
                             result_text = f"{prefix} {detail}"
                             output = _tool_result_raw_output(
@@ -8345,6 +8499,15 @@ class BoxACPAgent:
         return response if isinstance(response, dict) else {"status": "unavailable"}
 
 
+async def _ask_code_assistant(conn, session_id: str, assistant: str, tool_call, options):
+    # Only the containing session and the source label change. Preserve the
+    # original options and response, including provider-specific option IDs.
+    tagged = tool_call.model_copy(update={
+        "field_meta": {**(tool_call.field_meta or {}), "codeAssistant": assistant},
+    })
+    return await conn.request_permission(session_id=session_id, tool_call=tagged, options=options)
+
+
 class _PermissionNegotiator:
     """In-band permission negotiation via ACP ``session/request_permission`` reverse RPC.
 
@@ -8374,10 +8537,22 @@ class _PermissionNegotiator:
         self._inflight: dict[tuple[str, str, str], asyncio.Task[bool]] = {}
         self._inflight_waiters: dict[tuple[str, str, str], int] = {}
 
+    async def ask_code_assistant(self, assistant, tool_call, options):
+        return await _ask_code_assistant(self._conn, self._session_id, assistant, tool_call, options)
+
     async def negotiate(self, permission_request: dict) -> bool:
         """Coalesce identical requests and serialize host approval prompts."""
         if approval_turn_id() or permission_request.get("scope") == "safety":
             async with self._prompt_lock:
+                if permission_request.get("requested_scope") == "code_assistant":
+                    # A composer choice (including a refusal) consumes this turn.
+                    # Do not let the model re-prompt after a rejected request either.
+                    if self._store.code_assistant_blocked:
+                        return False
+                    self._store.code_assistant_blocked = True
+                    allowed = await self._negotiate_once(permission_request.copy())
+                    self._store.code_assistant_blocked = not allowed
+                    return allowed
                 return await self._negotiate_once(permission_request.copy())
 
         # Register identical waiters before any filesystem I/O. Otherwise a

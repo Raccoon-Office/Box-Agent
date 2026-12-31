@@ -28,6 +28,14 @@ def test_prompt_limits_the_receipt_to_turns_that_change_files():
     assert "only answers questions and changes no files" in prompt
 
 
+def test_final_receipt_reuses_evidence_and_names_completed_fields():
+    prompt = build_execution_result_prompt({EXECUTION_RESULT_TOOL_NAME})
+    assert "existing evidence for the current files" in prompt
+    assert "once with your final reply" in prompt
+    assert "For completed, include changes, checks and criteria_evaluations" in prompt
+    assert "criterion_index, status, summary and evidence" in prompt
+
+
 class _ToolRecordingLLM:
     def __init__(self, responses):
         self._responses = list(responses)

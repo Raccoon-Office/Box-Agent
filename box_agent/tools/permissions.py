@@ -763,6 +763,7 @@ class GrantStore:
         self._session_dirs: set[Path] = set()
         self._prompt_dirs: set[Path] = set()
         self._prompt_denials: set[Path] = set()
+        self.code_assistant_blocked = False
         self._attachment_files: frozenset[str] = frozenset()
         self.attachment_versions = AttachmentVersions()
 
@@ -903,6 +904,7 @@ class GrantStore:
         self._prompt_grants.clear()
         self._prompt_dirs.clear()
         self._prompt_denials.clear()
+        self.code_assistant_blocked = False
 
     def apply_permission_grant(
         self, request: Mapping[str, object], grant_scope: str,
