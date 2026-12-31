@@ -516,20 +516,8 @@ function normalizePatchProps(slide, supplied, changes, omitted) {
       `${basePath}.${key}`, omitted
     );
     if (normalizedValue === undefined) return;
-    if (contract.type === "array" && Array.isArray(normalizedValue)) {
-      const bounded = normalizedValue.slice();
-      const fallbacks = Array.isArray(slide.props[key]) ? slide.props[key] : [];
-      let fallbackIndex = 0;
-      while (bounded.length < contract.minItems && fallbackIndex < fallbacks.length) {
-        bounded.push(clone(fallbacks[fallbackIndex]));
-        fallbackIndex += 1;
-      }
-      if (bounded.length !== normalizedValue.length) {
-        recordChange(changes, `${basePath}.${key}: restored required collection size`);
-      }
-      result[key] = bounded;
-      return;
-    }
+    // An explicit list replaces the old list. Let deck validation report a
+    // capacity mismatch instead of restoring discarded items or template copy.
     result[key] = normalizedValue;
   });
   return result;

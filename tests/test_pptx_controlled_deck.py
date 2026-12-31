@@ -9197,6 +9197,39 @@ def test_batch_patch_reconciles_ready_manifest_background_at_declared_path(
     )
 
 
+@pytest.mark.parametrize(
+    ("layout", "field"),
+    [("timeline-horizontal-v1", "steps"), ("cards-grid-v1", "items")],
+)
+def test_batch_patch_never_pads_short_lists_with_old_content(
+    tmp_path: Path, layout: str, field: str,
+) -> None:
+    deck = tmp_path / "deck.json"
+    patch = tmp_path / "deck.patch.json"
+    scaffold = _run("inspect_deck_contract.js", layout, "--out", str(deck))
+    assert scaffold.returncode == 0, scaffold.stderr
+    original = deck.read_bytes()
+    items = json.loads(original)["slides"][0]["props"][field]
+    for i, item in enumerate(items):
+        item["title"] = f"Revised step {i + 1}"
+
+    def apply(props):
+        patch.write_text(json.dumps({"slides": {"slide-01": {"props": props}}}))
+        return _run("apply_deck_patch.js", str(deck), str(patch))
+
+    rejected = apply({field: items[:1]})
+    assert rejected.returncode != 0
+    assert f"props.{field}" in rejected.stderr and "got 1" in rejected.stderr
+    assert "choose a layout" in rejected.stderr
+    assert deck.read_bytes() == original
+
+    repaired = apply({field: items})
+    assert repaired.returncode == 0, repaired.stderr
+    title_only = apply({"title": "Updated heading"})
+    assert title_only.returncode == 0, title_only.stderr
+    assert json.loads(deck.read_bytes())["slides"][0]["props"][field] == items
+
+
 def test_batch_patch_normalizes_nested_architecture_module_capacity(
     tmp_path: Path,
 ) -> None:

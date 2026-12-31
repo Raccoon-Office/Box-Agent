@@ -505,8 +505,11 @@ function validateArray(value, contract, fieldPath, issues) {
     return;
   }
   if (value.length < contract.minItems || value.length > contract.maxItems) {
+    const hint = value.length < contract.minItems
+      ? ". Keep only supported content and choose a layout that fits the available items."
+      : "";
     issues.push(
-      `${fieldPath}: expected ${contract.minItems}-${contract.maxItems} item(s), got ${value.length}`
+      `${fieldPath}: expected ${contract.minItems}-${contract.maxItems} item(s), got ${value.length}${hint}`
     );
   }
   value.forEach((item, index) => {
