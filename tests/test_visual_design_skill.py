@@ -62,6 +62,8 @@ async def test_guide_is_hidden_from_recommendations_but_readable_by_name(loader)
     assert "#63E8C0" in result.content and "子任务" in result.content
     assert "references/color-guidelines.md" in result.content
     assert "Skydive" not in result.content
+    for principle in ("阅读顺序", "中文按语义断行", "装饰", "状态"):
+        assert principle in result.content
 
 
 def test_guide_can_be_reused_only_while_visible(loader):

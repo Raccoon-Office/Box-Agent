@@ -2,6 +2,7 @@
 
 import json
 import os
+import re
 import shutil
 import subprocess
 from pathlib import Path
@@ -243,3 +244,33 @@ def test_dashboard_fragments_reject_non_isolated_page_content(
 
     assert result.returncode == 1
     assert expected_error in result.stderr
+
+
+def test_dashboard_reuses_web_guidance_without_replacing_design_spec() -> None:
+    instructions = SKILL_INSTRUCTIONS.read_text(encoding="utf-8")
+    assert 'get_skill(skill_name="html-templates")' in instructions
+    assert "跳过模板匹配" in instructions
+    assert "references/design-spec.md" in instructions
+
+    web = SKILL_DIR.parent / "html-templates"
+    guidance = (web / "SKILL.md").read_text(encoding="utf-8")
+    assert "不再做结论卡" in guidance
+    assert "桌面和手机" in guidance
+    assert "references/web-design.md" in guidance
+    assert (web / "references/web-design.md").is_file()
+    assert "data-dashboard" in guidance
+    for text in (guidance, instructions):
+        assert 'get_skill(skill_name="visual-design")' in text
+    assert "不用粗色边" in guidance and "sideAccents" in guidance
+    assert "去掉彩色侧边框" in instructions and "border-radius:0" in instructions
+    assert "标题、图表、表格" in instructions
+    assert "Figma" not in (SKILL_DIR / "references/design-spec.md").read_text(encoding="utf-8")
+
+
+def test_dashboard_template_keeps_metrics_and_insights_unboxed() -> None:
+    template = TEMPLATE.read_text(encoding="utf-8")
+    for selector in (".kpi", ".card", ".insight"):
+        rule = re.search(re.escape(selector) + r"\s*\{([^}]*)\}", template)
+        assert rule, selector
+        assert not re.search(r"border|background|box-shadow", rule.group(1))
+    assert "font-size:0;" not in template
