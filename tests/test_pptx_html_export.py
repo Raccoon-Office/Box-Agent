@@ -1481,6 +1481,49 @@ def test_finalizer_reports_unavailable_check_without_abandoning_the_export(tmp_p
     assert Path(receipt["html"]).is_file() and zipfile.is_zipfile(receipt["pptx"])
 
 
+def test_final_delivery_tracks_paths_changed_pages_and_actual_files(tmp_path, monkeypatch):
+    import base64
+    from pptx import Presentation
+
+    monkeypatch.setenv("BOX_AGENT_PYTHON", sys.executable)
+    monkeypatch.setenv("BOX_AGENT_WORKSPACE_DIR", str(tmp_path))
+    prompt = "Deliver copy/sheet.html and copy/sheet.pptx"
+    monkeypatch.setenv("BOX_AGENT_SOURCE_TEXT_B64", base64.b64encode(prompt.encode()).decode())
+    deck = json.loads((SCRIPTS_DIR.parent / "examples/controlled-deck/deck.json").read_text())
+    deck["slides"] = deck["slides"][:2]
+    deck_path = tmp_path / "deck.json"
+    deck_path.write_text(json.dumps(deck))
+
+    def finalize(directory, *flags):
+        result = _run_node(FINALIZE_SCRIPT_PATH, str(deck_path), "--out", str(directory / "sheet.html"),
+                           "--require-pptx", "--summary", *flags)
+        assert result.returncode == 0, result.stdout + result.stderr
+        return json.loads(result.stdout.splitlines()[-1])
+
+    first = finalize(tmp_path)
+    assert set(first["path_review"]["mismatches"]) == {"html", "pptx"}
+    assert first["delivery_status"] != "complete" and not (tmp_path / "copy").exists()
+    out = tmp_path / "copy"
+    out.mkdir()
+    deck["slides"][0]["props"]["title"] = "Updated heading"
+    deck_path.write_text(json.dumps(deck))
+    second = finalize(out)
+    assert not second["path_review"]["mismatches"]
+    assert second["visual_changes"]["unchanged_pages"] == [2]
+    assert second["visual_changes"]["changed_pages"] == [1]
+    pptx = out / "sheet.pptx"
+    updated = Presentation(pptx)
+    updated.slides[0].notes_slide.notes_text_frame.text = "Edited externally"
+    updated.save(pptx)
+    files = [pptx, out / "sheet.html", tmp_path / "qa/finalization.json"]
+    original = [file.read_bytes() for file in files]
+    readback = finalize(out, "--verify-only")
+    assert readback["changed_files"] == ["pptx"]
+    assert readback["pptx_review"]["pages"][0]["notes"] == ["Edited externally"]
+    assert readback["pptx_review"]["content_review"]["differences"]
+    assert [file.read_bytes() for file in files] == original
+
+
 def test_summary_keeps_the_original_source_separate_from_permissions_and_previews(tmp_path, monkeypatch):
     import base64
 

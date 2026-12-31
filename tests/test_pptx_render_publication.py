@@ -58,6 +58,34 @@ def test_external_renderer_marks_successful_and_partial_images(tmp_path, monkeyp
     assert published_images(tmp_path) == {"unrelated.png", "slide-99.png", "deck-overview.png"}
 
 
+def test_rerender_identifies_only_unchanged_current_pages(tmp_path, monkeypatch, capsys):
+    main = runpy.run_path(str(SCRIPTS / "render_pptx.py"))["main"]
+    state = main.__globals__
+    pptx = tmp_path / "pages.pptx"
+    pptx.write_bytes(b"fixture")
+    out = tmp_path / "renders"
+    out.mkdir()
+    for page in (1, 2, 3):
+        (out / f"slide-{page}.png").write_bytes(b"old")
+    monkeypatch.setitem(state, "find_binary", lambda _: "renderer")
+
+    def run(cmd, **kwargs):
+        if "--outdir" in cmd:
+            (Path(cmd[cmd.index("--outdir") + 1]) / "pages.pdf").write_bytes(b"pdf")
+        else:
+            (out / "slide-1.png").write_bytes(b"old")
+            (out / "slide-2.png").write_bytes(b"new")
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+
+    monkeypatch.setitem(state, "run", run)
+    monkeypatch.setattr(sys, "argv", ["render_pptx.py", str(pptx), "--out", str(out)])
+    assert main() == 0
+    report = capsys.readouterr().out
+    assert "Unchanged PPTX previews: slide-1.png." in report
+    assert "slide-2.png" in report and "slide-3.png" not in report
+    assert (out / "slide-3.png").read_bytes() == b"old"
+
+
 def test_renderer_exception_still_marks_partial_output(tmp_path, monkeypatch):
     render = runpy.run_path(str(SCRIPTS / "render_pptx.py"))["run_image_renderer"]
 

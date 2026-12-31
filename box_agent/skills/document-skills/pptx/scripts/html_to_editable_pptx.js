@@ -202,6 +202,8 @@ function parseArgs(argv) {
       i += 1;
     } else if (arg === "--readback") {
       opts.readback = true;
+    } else if (arg === "--readback-only") {
+      opts.readback = opts.readbackOnly = true;
     } else if (arg === "--allow-self-check-issues") {
       // Backward-compatible no-op: editable export no longer runs HTML self-check.
     } else {
@@ -283,8 +285,10 @@ async function main() {
   );
   const bundlePath = resolveBrowserBundle();
 
-  fs.mkdirSync(path.dirname(pptxPath), { recursive: true });
-  fs.mkdirSync(outDir, { recursive: true });
+  if (!opts.readbackOnly) {
+    fs.mkdirSync(path.dirname(pptxPath), { recursive: true });
+    fs.mkdirSync(outDir, { recursive: true });
+  }
 
   let browser;
   try {
@@ -337,14 +341,13 @@ async function main() {
       viewport: { width: detectedWidth, height: detectedHeight },
       deviceScaleFactor: 2,
     });
-    await page.exposeFunction("__writePptxBase64", base64 => {
-      fs.writeFileSync(pptxPath, Buffer.from(base64, "base64"));
-    });
     await page.goto(pathToFileURL(htmlPath).href, { waitUntil: "domcontentloaded" });
     await page.waitForLoadState("networkidle", { timeout: 10000 }).catch(() => {});
     await page.evaluate(() => document.fonts && document.fonts.ready);
   } else {
     await page.setViewportSize({ width: detectedWidth, height: detectedHeight });
+  }
+  if (!opts.readbackOnly) {
     await page.exposeFunction("__writePptxBase64", base64 => {
       fs.writeFileSync(pptxPath, Buffer.from(base64, "base64"));
     });
@@ -431,6 +434,11 @@ async function main() {
     return { warnings, incompleteDiagramCount, researchNotes, slideNotes, htmlPages };
   }, { slideSelector, width: expectedWidth, height: expectedHeight, readback: opts.readback });
   diagnostics.warnings.forEach(warning => console.warn(warning));
+  if (opts.readbackOnly) {
+    await browser.close();
+    console.log(JSON.stringify({ html_pages: diagnostics.htmlPages, warnings: diagnostics.warnings }));
+    return;
+  }
   const diagramCount = await page.locator(diagramSelector).count();
   const effectiveSvgVector = opts.svgVector || diagramCount > 0;
   if (diagramCount > 0 && !opts.svgVector) {
@@ -454,12 +462,22 @@ async function main() {
   // Source previews must reflect the authored HTML before background capture
   // mutates stacking and visibility for the editable PPTX export tree.
   const previews = [];
+  const visualChanges = { source: "html", changed_pages: [], unchanged_pages: [] };
   for (let i = 0; i < slideHandles.length; i += 1) {
     const imagePath = path.join(outDir, `slide-${String(i + 1).padStart(2, "0")}.png`);
     // Source previews are QA inputs, not standalone user deliverables.
     markIntermediate(imagePath);
-    await slideHandles[i].screenshot({ path: imagePath });
+    let previous;
+    try {
+      if (fs.lstatSync(imagePath).isFile()) previous = fs.readFileSync(imagePath);
+    } catch { /* No previous screenshot to compare. */ }
+    const current = await slideHandles[i].screenshot({ path: imagePath });
+    const same = previous && previous.equals(current);
+    (same ? visualChanges.unchanged_pages : visualChanges.changed_pages).push(i + 1);
     previews.push(imagePath);
+  }
+  if (visualChanges.unchanged_pages.length) {
+    visualChanges.reuse = "Same HTML preview pixels. Reuse prior observations for the same question on unchanged pages only. This does not verify PowerPoint rendering.";
   }
 
   // Tight single-line controlled text needs some native font-metric room.
@@ -681,6 +699,7 @@ async function main() {
         diagramVectorExport: exportResult.diagramVectorExport && diagnostics.incompleteDiagramCount === 0,
         nativeChartCount: exportResult.nativeChartCount,
         html_pages: diagnostics.htmlPages,
+        visual_changes: visualChanges,
         previews,
         fontResolution,
         warnings: diagnostics.warnings,

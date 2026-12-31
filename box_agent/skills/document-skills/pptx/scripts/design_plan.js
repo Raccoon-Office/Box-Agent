@@ -5,6 +5,7 @@ const fs = require("fs");
 const path = require("path");
 const { spawnSync } = require("child_process");
 const core = require("./deck_spec_core.js");
+const { requestText, requestedPaths } = require("./delivery_paths.js");
 const plans = require("./design_plan_core.js");
 const { analyzeOutlineLayoutIntent, outlineQuantitativeEvidenceCount } = require("./outline_layout_contract.js");
 const { inferPreferences, inferTheme } = require("./theme_selection_core.js");
@@ -13,14 +14,16 @@ function write(file, value) {
   fs.mkdirSync(path.dirname(file), { recursive: true });
   fs.writeFileSync(file, `${JSON.stringify(value, null, 2)}\n`);
 }
-function outlineCalculations(slides) {
-  if (!slides.some(slide => slide.calculations?.length)) return undefined;
+function outlineReview(slides, sources) {
+  if (!slides.some(slide => slide.calculations?.length || slide.source_checks?.length)) return {};
   if (process.env.BOX_AGENT_PYTHON) {
     const result = spawnSync(process.env.BOX_AGENT_PYTHON, [path.join(__dirname, "delivery_review.py")],
-      { input: JSON.stringify(slides), encoding: "utf8", timeout: 10000 });
-    if (result.status === 0) return JSON.parse(result.stdout);
+      { input: JSON.stringify({ slides, sources, request: requestText() }), encoding: "utf8", timeout: 10000 });
+    if (result.status === 0) {
+      try { return JSON.parse(result.stdout); } catch { /* Keep the validated outline available. */ }
+    }
   }
-  return [{ status: "unverified", reason: "Could not compute outline expressions. Check source operands." }];
+  return { source_review: "Outline checks unavailable. Check the original claims and operands." };
 }
 function writeCorrection(file, value) {
   fs.mkdirSync(path.dirname(file), { recursive: true });
@@ -299,10 +302,14 @@ function checkScaffold(planPath, inputPath) {
 function main() {
   const [action, target, ...args] = process.argv.slice(2);
   if (!["prepare", "correct", "accept", "validate", "apply"].includes(action) || !target) {
-    throw new Error("Usage: design_plan.js prepare outline.json [--out design_input.json] [--research-handoff PATH] | correct design_input.json --pages 1,2 [--issue TEXT] [--fields theme_id] | accept design_input.json | validate design_plan.json [--input design_input.json] | apply design_plan.json --deck deck.json [--input design_input.json]");
+    throw new Error("Usage: design_plan.js prepare outline.json [--out design_input.json] [--source PATH]... [--research-handoff PATH] | correct design_input.json --pages 1,2 [--issue TEXT] [--fields theme_id] | accept design_input.json | validate design_plan.json [--input design_input.json] | apply design_plan.json --deck deck.json [--input design_input.json]");
   }
-  const opts = {};
+  const opts = { sources: [] };
   for (let index = 0; index < args.length; index += 2) {
+    if (action === "prepare" && args[index] === "--source" && args[index + 1] && !args[index + 1].startsWith("--")) {
+      opts.sources.push(core.resolveArtifactPath(args[index + 1]));
+      continue;
+    }
     if (!["--out", "--input", "--plan", "--report", "--research-handoff", "--deck", "--title", "--pages", "--fields", "--issue"].includes(args[index]) || !args[index + 1]) {
       throw new Error(`Unknown or missing option: ${args[index]}`);
     }
@@ -473,13 +480,17 @@ function main() {
         "Use a compatible layout with a media slot where the brief calls for an image. Do not return image_plan, acquire_via, image prompts, or file paths. The main workflow owns image acquisition.",
       ].join("\n"),
     };
+    const review = outlineReview(finalOutline.slides, opts.sources);
+    const checkBasis = review.calculations?.some(item => item.status !== "computed")
+      || review.source_checks?.some(item => item.status !== "located");
     console.log(JSON.stringify({ ok: true, input: out, designer_brief: input.request_file,
-      calculations: outlineCalculations(finalOutline.slides),
+      ...review, requested_paths: requestedPaths(),
+      ...(checkBasis ? { source_review: "Compare flagged claims and calculations with the original before design. Keep valid paraphrases, omit unsupported comparisons. Re-prepare only if the outline changes." } : {}),
       ...(!reusable ? { designer_task: designerTask } : {}),
       plan: planFile, reusable, research_status: researchStatus,
       ...(checked.auto_degraded ? { auto_degraded: true, degraded: checked.degraded, unverified_claims: checked.unverified_claims,
         disclose: "Tell the user which claims were removed or left unverified." } : {}),
-      next: reusable ? "reuse the accepted design" : "Pass designer_task unchanged to sub_agent. Run design_plan.js accept design_input.json after the reply. Do not write the plan yourself." }));
+      next: (checkBasis ? "Resolve source_review first. " : "") + (reusable ? "reuse the accepted design" : "Pass designer_task unchanged to sub_agent. Run design_plan.js accept design_input.json after the reply. Do not write the plan yourself.") }));
     return;
   }
   if (action === "accept") {

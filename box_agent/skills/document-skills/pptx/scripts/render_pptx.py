@@ -11,6 +11,7 @@ renderer is available, Quick Look can produce a lightweight preview thumbnail.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import platform
@@ -268,6 +269,17 @@ def main() -> int:
     return render(args)
 
 
+def preview_digest(image: Path) -> bytes | None:
+    try:
+        with image.open("rb") as stream:
+            digest = hashlib.sha256()
+            for part in iter(lambda: stream.read(65536), b""):
+                digest.update(part)
+            return digest.digest()
+    except OSError:
+        return None
+
+
 def render(args) -> int:
     soffice = find_binary(soffice_candidates())
     pdftoppm = find_binary(pdftoppm_candidates())
@@ -338,6 +350,11 @@ def render(args) -> int:
             return 1
         fresh_pdf.replace(pdf_path)
 
+    pattern = f"slide-*.{args.format if args.format == 'png' else 'jpg'}"
+    previous = {
+        p: (p.stat().st_mtime_ns, preview_digest(p)) for p in args.out.glob(pattern)
+        if not args.overview and not p.is_symlink() and p.is_file()
+    }
     if pdftoppm:
         prefix = args.out / "slide"
         image_cmd = [
@@ -369,9 +386,23 @@ def render(args) -> int:
 
     if args.overview:
         return 0
-    images = sorted(args.out.glob(f"slide-*.{args.format if args.format == 'png' else 'jpg'}"))
+    images = []
+    unchanged = []
+    for image in sorted(args.out.glob(pattern)):
+        if image.is_symlink() or not image.is_file():
+            continue
+        if image in previous:
+            modified, digest = previous[image]
+            if digest and digest == preview_digest(image):
+                if modified == image.stat().st_mtime_ns:
+                    continue  # A stale page left in the output directory.
+                unchanged.append(image.name)
+        images.append(image)
     print(f"PDF: {pdf_path}")
     print(f"Rendered slides: {len(images)}")
+    if unchanged:
+        print(f"Unchanged PPTX previews: {', '.join(unchanged)}. "
+              "Reuse previous observations for the same question only. Unchecked pages still need review if requested.")
     for path in images:
         print(path)
     return 0

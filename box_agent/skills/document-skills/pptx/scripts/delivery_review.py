@@ -2,18 +2,24 @@
 from __future__ import annotations
 
 import ast
+import json
 import operator
 import re
+import sys
 import unicodedata
 from decimal import Decimal, ROUND_HALF_UP, localcontext
+from pathlib import Path
 
 
 OPERATIONS = {ast.Add: operator.add, ast.Sub: operator.sub, ast.Mult: operator.mul, ast.Div: operator.truediv}
 
 
+ARITHMETIC = re.compile(r"[0-9.()+*/ \-]{1,160}")
+
+
 def calculate(expression, places):
     """Read decimal literals from the original expression, without executing user code."""
-    if not isinstance(expression, str) or not re.fullmatch(r"[0-9.()+*/ \-]{1,160}", expression):
+    if not isinstance(expression, str) or not ARITHMETIC.fullmatch(expression):
         raise ValueError("expected decimal arithmetic")
     if type(places) is not int or not 0 <= places <= 8:
         raise ValueError("expected 0-8 decimal places")
@@ -39,7 +45,90 @@ def compact(text):
     return re.sub(r"[\s\u200b]+", "", unicodedata.normalize("NFKC", text)).casefold()
 
 
-def calculation(item, page, bodies=None):
+def passages(text):
+    return [line.strip() for line in re.split(r"\n|(?<=[。！？])|(?<=[.!?])\s+", text) if line.strip()]
+
+
+def read_source(path):
+    with path.open("rb") as stream:
+        raw = stream.read(128 * 1024 + 1)
+    if len(raw) > 128 * 1024:
+        raise ValueError("source exceeds 128 KiB")
+    return raw.decode("utf-8-sig")
+
+
+def source_checks(slide, page, originals, bodies):
+    checks = slide.get("source_checks") or []
+    for pair in checks if isinstance(checks, list) else [None]:
+        if not isinstance(pair, dict) or not all(isinstance(pair.get(k), str) and pair[k].strip()
+                                                 for k in ("scope", "quote")):
+            yield {"page": page, "status": "unverified", "reason": "Expected a scope and a short source quote"}
+            continue
+        parts = [compact(pair[key]) for key in ("scope", "quote")]
+        together = any(all(part in compact(line) for part in parts) for line in originals)
+        missing = [name for name, text in bodies.items() if any(part not in compact(text) for part in parts)]
+        yield {"page": page, "scope": pair["scope"], "quote": pair["quote"],
+               "basis": "located" if together else "review", "missing_from": missing,
+               "status": "located" if together and not missing else "review"}
+
+
+def expression_names(items):
+    names = {}
+    for item in items:
+        if not isinstance(item, dict) or not isinstance(item.get("label"), str):
+            continue
+        expression = item.get("expression")
+        if not isinstance(expression, str) or not ARITHMETIC.fullmatch(expression):
+            continue
+        try:
+            key = ast.dump(ast.parse(expression.strip(), mode="eval").body)
+        except SyntaxError:
+            continue
+        names.setdefault(key, set()).add(item["label"])
+    return names
+
+
+def comparison_basis(item, originals, names):
+    """Locate a quoted condition or a literal compared to a derived value, in context."""
+    expression = item["expression"].strip()
+    root = ast.parse(expression, mode="eval").body
+    reference = None
+    scope = item.get("scope") or item.get("label")
+    if isinstance(root, ast.BinOp) and isinstance(root.op, ast.Sub):
+        for literal, other in ((root.left, root.right), (root.right, root.left)):
+            if isinstance(literal, ast.Constant) and isinstance(other, ast.BinOp):
+                reference = Decimal(ast.get_source_segment(expression, literal))
+                # A comparison may add words to the metric's name. Resolve the exact
+                # underlying calculation, never a different metric with the same value.
+                labels = names.get(ast.dump(other), set())
+                if len(labels) == 1 and not item.get("scope"):
+                    scope = next(iter(labels))
+    quote = item.get("quote")
+    if reference is None and quote is None and not item.get("scope"):
+        return None
+    label = compact(item.get("label") or "")
+    key = compact(scope or "")
+    candidates = []
+    for passage in originals:
+        if reference is not None:
+            numbers = re.findall(r"[-+]?\d+(?:\.\d+)?", unicodedata.normalize("NFKC", passage))
+            if not any(Decimal(value) == reference for value in numbers):
+                continue
+        elif not quote or compact(quote) not in compact(passage):
+            continue
+        candidates.append(passage)
+    # Finding the number and label in separate sentences isn't evidence of a relationship.
+    if quote is not None and reference is not None:
+        quoted = re.findall(r"[-+]?\d+(?:\.\d+)?", unicodedata.normalize("NFKC", quote))
+        if not any(Decimal(value) == reference for value in quoted):
+            return {"status": "review", "scope": scope, "reason": "Reference value missing from quote"}
+    matches = [p for p in candidates if key and key in label and key in compact(p)
+               and (quote is None or (quote and compact(quote) in compact(p) and key in compact(quote)))]
+    return {"status": "located" if matches else "review", "scope": scope,
+            "passages": [p[:320] for p in (matches or candidates)[:3]]}
+
+
+def calculation(item, page, bodies=None, originals=(), names=None):
     result = {"page": page, "status": "unverified"}
     if not isinstance(item, dict):
         return result
@@ -48,8 +137,12 @@ def calculation(item, page, bodies=None):
         number = calculate(item.get("expression"), item.get("places"))
         unit = item.get("unit", "")
         result["expected"] = (number + " " + unit).strip()
+        basis = comparison_basis(item, originals, names or {})
+        if basis:
+            result["basis"] = basis
+        needs_review = basis and basis["status"] == "review"
         if bodies is None:
-            return {**result, "status": "computed"}
+            return {**result, "status": "review" if needs_review else "computed"}
         # A value on another page, in notes, or within a longer number isn't a match.
         suffix = re.escape(compact(unit))
         if suffix and suffix[-1].isascii() and suffix[-1].isalpha():
@@ -63,29 +156,32 @@ def calculation(item, page, bodies=None):
             if not token.search(normalized):
                 missing.append(name)
                 observed[name] = re.findall(r"[-+]?\d+(?:\.\d+)?\s*" + suffix, normalized)[:12]
-        result.update(status="review" if missing else "located", missing_from=missing, observed=observed)
-    except (ValueError, ArithmeticError, TypeError, SyntaxError):
+        result.update(status="review" if missing or needs_review else "located", missing_from=missing, observed=observed)
+    except (ValueError, ArithmeticError, AttributeError, TypeError, SyntaxError):
         result["reason"] = "Check expression, operands, unit and rounding"
     return result
 
 
-def source_review(path, documents):
+def slide_calculations(slide, page, originals, bodies=None):
+    items = slide.get("calculations") or []
+    if not isinstance(items, list):
+        return [{"page": page, "status": "unverified", "reason": "Expected an array of calculations"}]
+    names = expression_names(items)
+    return [calculation(item, page, bodies, originals, names) for item in items]
+
+
+def source_review(path, documents, originals):
     result = {"file": str(path), "status": "unverified"}
     try:
-        with path.open("rb") as stream:
-            raw = stream.read(128 * 1024 + 1)
-        if len(raw) > 128 * 1024:
-            raise ValueError("source exceeds 128 KiB")
-        text = raw.decode("utf-8-sig")
+        lines = dict.fromkeys(passages(read_source(path)))
     except (OSError, ValueError) as exc:
         return {**result, "reason": str(exc)}
     # These are passages to consult, not requirements to reproduce every line.
-    passages = dict.fromkeys(line.strip() for line in re.split(r"\n|(?<=[。！？])|(?<=[.!?])\s+", text)
-                             if line.strip())
-    if not passages:
+    if not lines:
         return {**result, "reason": "empty source"}
     result.update(status="compared", unmatched=[], pptx_only_missing=[], html_only_missing=[])
-    for line in passages:
+    originals.extend(lines)
+    for line in lines:
         phrase = compact(line)
         missing = [name for name, body in documents.items() if phrase not in body]
         if missing:
@@ -99,7 +195,7 @@ def compare_delivery(pages, data, sources):
     outline = data.get("outline") or []
     if not pages or len(html) != len(pages):
         return {"status": "unverified", "reason": "HTML readback unavailable or page count differs"}
-    gaps, differences, calculations = [], [], []
+    gaps, differences, planned_pages = [], [], []
     documents = {"html": [], "pptx": []}
     covered = set()
     for index, (slide, saved) in enumerate(zip(html, pages), 1):
@@ -136,24 +232,40 @@ def compare_delivery(pages, data, sources):
             missing = [name for name, text in actual.items() if compact(expected) not in text]
             if missing:
                 gaps.append({"page": index, "field": field, "expected": expected, "missing_from": missing})
-        for item in planned.get("calculations", []):
-            calculations.append(calculation(item, index, bodies))
+        planned_pages.append((planned, index, bodies))
     for page in range(1, len(outline) + 1):
         if page not in covered:
             gaps.append({"outline_page": page, "field": "missing_page"})
     documents = {name: "\n".join(parts) for name, parts in documents.items()}
-    evidence = [source_review(path, documents) for path in sources]
-    pending = (gaps or differences or any(item["status"] != "located" for item in calculations)
+    originals = passages(data.get("request") or "")
+    evidence = [source_review(path, documents, originals) for path in sources]
+    calculations, checks = [], []
+    for planned, index, bodies in planned_pages:
+        calculations.extend(slide_calculations(planned, index, originals, bodies))
+        checks.extend(source_checks(planned, index, originals, bodies))
+    pending = (gaps or differences or any(item["status"] != "located" for item in calculations + checks)
                or any(s.get(k) for s in evidence for k in ("unmatched", "pptx_only_missing", "html_only_missing")))
     unavailable = not outline or any(s["status"] == "unverified" for s in evidence)
     return {"status": "review" if pending else "unverified" if unavailable else "compared",
             "outline_pages": len(outline), "source_files": len(evidence), "sources": evidence, "gaps": gaps,
-            "calculations": calculations, "differences": differences}
+            "calculations": calculations, "source_checks": checks, "differences": differences}
 
 
 if __name__ == "__main__":
-    import json
-    import sys
-
-    print(json.dumps([calculation(item, page) for page, slide in enumerate(json.load(sys.stdin), 1)
-                      for item in slide.get("calculations", [])]))
+    data = json.load(sys.stdin)
+    if isinstance(data, list):
+        print(json.dumps([item for page, slide in enumerate(data, 1) for item in slide_calculations(slide, page, [])]))
+        sys.exit(0)
+    originals = passages(data.get("request") or "")
+    for filename in data["sources"]:
+        try:
+            originals.extend(passages(read_source(Path(filename))))
+        except (OSError, ValueError):
+            # An unavailable source cannot corroborate a comparison. Keep other calculations usable.
+            continue
+    calculations, checks = [], []
+    for index, slide in enumerate(data["slides"], 1):
+        calculations.extend(slide_calculations(slide, index, originals))
+        text = [slide.get("title"), slide.get("message"), *(slide.get("bullets") or [])]
+        checks.extend(source_checks(slide, index, originals, {"outline": "\n".join(map(str, text))}))
+    print(json.dumps({"calculations": calculations, "source_checks": checks}))

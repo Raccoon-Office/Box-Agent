@@ -145,6 +145,38 @@ def test_quick_review_preserves_order_table_notes_and_conflicting_evidence(tmp_p
     assert "第2页备注" in report["number_review"]["message"]
 
 
+def test_comparison_checks_original_scope_even_when_both_files_repeat_the_same_error(tmp_path):
+    compare = runpy.run_path(str(QUICK.with_name("delivery_review.py")))["compare_delivery"]
+    source = tmp_path / "spec.txt"
+    source.write_text("容量仅限展示。出货重量上限为 19 kg。", encoding="utf-8")
+    metric = {"label": "出货重量", "expression": "4 * 3", "places": 0, "unit": "kg"}
+    gap = {**metric, "label": "出货重量余量", "expression": "19 - (4 * 3)"}
+    text = "出货重量 12 kg, 余量 7 kg"
+    page = {"text": [text], "notes": [], "charts": [], "chart_titles": []}
+    data = {"outline": [{"calculations": [metric, gap]}], "html": [{"text": text}]}
+    assert compare([page], data, [source])["calculations"][1]["status"] == "located"
+    source.write_text("出货重量另列。包装重量上限为 19 kg。", encoding="utf-8")
+    wrong = compare([page], data, [source])["calculations"][1]
+    assert wrong["status"] == "review" and not wrong["missing_from"]
+    assert wrong["basis"]["passages"] == ["包装重量上限为 19 kg。"]
+    assert compare([page], data, [tmp_path / "missing"])["calculations"][1]["status"] == "review"
+
+
+def test_scoped_condition_must_be_together_in_the_original_and_survive_on_the_page(tmp_path):
+    compare = runpy.run_path(str(QUICK.with_name("delivery_review.py")))["compare_delivery"]
+    source = tmp_path / "source.md"
+    source.write_text("East section opens in spring. West section opens in winter.")
+    pair = {"scope": "East section", "quote": "opens in spring"}
+    data = {"outline": [{"source_checks": [pair, {**pair, "scope": "West section"}]}],
+            "html": [{"text": "East section opens in spring"}]}
+    page = {"text": ["East section"], "notes": ["opens in spring"], "charts": [], "chart_titles": []}
+    missing, wrong = compare([page], data, [source])["source_checks"]
+    assert missing["missing_from"] == ["pptx"]
+    assert wrong["basis"] == "review"
+    page["text"] = ["East section", "opens in spring"]
+    assert compare([page], data, [source])["source_checks"][0]["status"] == "located"
+
+
 def test_quick_review_reads_native_chart_points_without_assuming_business_roles(tmp_path):
     from pptx.chart.data import CategoryChartData
     from pptx.enum.chart import XL_CHART_TYPE

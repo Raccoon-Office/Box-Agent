@@ -124,6 +124,44 @@ def scaffold(root):
     return run("inspect_deck_contract.js", "--design-plan", "design_plan.json", "--out", "deck.json", cwd=root)
 
 
+def test_prepare_compares_a_reference_with_its_original_scope(design_case, monkeypatch):
+    import base64
+
+    root, outline, _, _ = design_case
+    monkeypatch.setenv("BOX_AGENT_PYTHON", sys.executable)
+    monkeypatch.setenv("BOX_AGENT_WORKSPACE_DIR", str(root))
+    request = "Keep input.pdf. Deliver 'print/run notes.html' and print/run.pptx."
+    monkeypatch.setenv("BOX_AGENT_SOURCE_TEXT_B64", base64.b64encode(request.encode()).decode())
+    (root / "data.md").write_text("Outdoor cycles. Indoor cycles allow 14 hours.\n", encoding="utf-8")
+    calc = {"label": "Outdoor cycles", "expression": "14 - (27 / 3)", "unit": "h", "places": 0}
+    outline["slides"][0]["calculations"] = [
+        calc, {**calc, "label": "Indoor cycles"}, {**calc, "quote": "Outdoor cycles allow 14 hours."},
+    ]
+    write(root / "outline.json", outline)
+    result = run("design_plan.js", "prepare", "outline.json", "--source", "data.md", cwd=root)
+    assert result.returncode == 0, result.stderr
+    handoff = json.loads(result.stdout)
+    assert handoff["requested_paths"] == {"html": "print/run notes.html", "pptx": "print/run.pptx"}
+    wrong, right, fabricated = handoff["calculations"]
+    assert wrong["status"] == fabricated["status"] == "review"
+    assert wrong["basis"]["passages"] == ["Indoor cycles allow 14 hours."]
+    assert right["status"] == "computed" and right["expected"] == "5 h"
+    assert handoff["designer_task"] and not (root / "print").exists()
+
+
+def test_delivery_path_hints_skip_ambiguous_and_untrusted_paths(design_case, monkeypatch):
+    import base64
+
+    root, _, _, _ = design_case
+    request = ("Use in/a.pptx and out/b.pptx, ../draft.html and https://example.org/page.html"
+               "\nAttached input files (copied into this session workspace):\n[{\"name\":\"temp.html\"}]"
+               "\n\n交付 “出版/研讨 稿.html”。")
+    monkeypatch.setenv("BOX_AGENT_SOURCE_TEXT_B64", base64.b64encode(request.encode()).decode())
+    result = run("design_plan.js", "prepare", "outline.json", cwd=root)
+    assert result.returncode == 0
+    assert json.loads(result.stdout)["requested_paths"] == {"html": "出版/研讨 稿.html"}
+
+
 def test_designer_can_follow_the_input_reference_only_after_reading_the_current_brief(design_case, monkeypatch):
     root, outline, _, _ = design_case
     monkeypatch.setenv("BOX_AGENT_PYTHON", sys.executable)

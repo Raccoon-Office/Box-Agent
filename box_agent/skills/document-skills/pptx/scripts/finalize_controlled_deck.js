@@ -7,6 +7,7 @@ const { spawnSync } = require("child_process");
 const { createHash } = require("crypto");
 
 const { assertDistinctArtifactPaths, resolveArtifactPath } = require("./deck_spec_core.js");
+const { reviewPaths, requestText } = require("./delivery_paths.js");
 const { reconcileReadyManifestMedia } = require("./apply_deck_patch.js");
 const { renderQuality, correctionNext, trackRepairProgress } = require("./render_quality.js");
 
@@ -15,7 +16,7 @@ let failureContext = null;
 function usage() {
   console.error(
     "Usage: finalize_controlled_deck.js deck.json --out index.html " +
-    "[--manifest assets/generated/manifest.json] [--summary] [--require-pptx [--pptx output.pptx] [--source PATH]... [--numeric-dates]]"
+    "[--manifest assets/generated/manifest.json] [--summary] [--require-pptx [--pptx output.pptx] [--source PATH]... [--numeric-dates] [--verify-only]]"
   );
   process.exit(2);
 }
@@ -44,11 +45,13 @@ function parseArgs(argv) {
       opts.numericDates = true;
     } else if (arg === "--summary") {
       opts.summary = true;
+    } else if (arg === "--verify-only") {
+      opts.verifyOnly = true;
     } else {
       usage();
     }
   }
-  if (!opts.out || (!opts.requirePptx && (opts.pptx || opts.sources.length || opts.numericDates))) usage();
+  if (!opts.out || (!opts.requirePptx && (opts.pptx || opts.sources.length || opts.numericDates || opts.verifyOnly))) usage();
   return opts;
 }
 
@@ -432,7 +435,7 @@ function checkPptx(candidate, slides, opts, htmlPages) {
     ...opts.sources.flatMap(source => ["--source", source]),
     ...(opts.numericDates ? ["--numeric-dates"] : []),
   ], { encoding: "utf8", timeout: 30000, maxBuffer: 16 * 1024 * 1024,
-    input: JSON.stringify({ html, outline: opts.outline }) });
+    input: JSON.stringify({ html, outline: opts.outline, request: requestText() }) });
   if (result.error || ![0, 1].includes(result.status)) {
     return { package: "unverified", reason: result.error?.message || tail(result.stderr) || "PPTX checker failed" };
   }
@@ -500,7 +503,7 @@ function exportRequiredPptx(htmlPath, pptxPath, slides, reportDir, opts) {
     } catch (_error) {
       // Optional previews cannot withhold a successfully exported PPTX.
     }
-    return { error: null, previews, review };
+    return { error: null, previews, review, visualChanges: receipt.visual_changes };
   } catch (error) {
     const message = error.message || String(error);
     console.error(`FINALIZE_STOP stage=pptx ${message}`);
@@ -508,6 +511,44 @@ function exportRequiredPptx(htmlPath, pptxPath, slides, reportDir, opts) {
   } finally {
     if (temporaryDir) fs.rmSync(temporaryDir, { recursive: true, force: true });
   }
+}
+
+function fileDigest(file) {
+  try {
+    if (!fs.statSync(file).isFile()) return null;
+    return createHash("sha256").update(fs.readFileSync(file)).digest("hex");
+  } catch { return null; }
+}
+
+// Read the files at their final paths. Never regenerate, republish or replace the export report.
+function verifyDelivery(deckPath, html, pptx, opts, previous) {
+  const paths = reviewPaths(html, pptx);
+  const files = { html: fileDigest(html), pptx: fileDigest(pptx) };
+  const missing = Object.keys(files).filter(name => !files[name]);
+  const changed = Object.keys(files).filter(name => files[name] && files[name] !== previous?.files?.[name]);
+  const issues = [];
+  let htmlPages;
+  if (files.html) {
+    const result = spawnSync(process.execPath, [
+      path.join(__dirname, "html_to_editable_pptx.js"), html, pptx, "--readback-only",
+    ], { encoding: "utf8", timeout: 60000, maxBuffer: 16 * 1024 * 1024 });
+    try {
+      if (result.status !== 0) throw new Error(result.error?.message || tail(result.stderr));
+      htmlPages = JSON.parse(result.stdout.trim().split("\n").pop()).html_pages;
+    } catch (error) { issues.push(`HTML readback unavailable: ${error.message}`); }
+  }
+  let review;
+  if (files.pptx) {
+    try { opts.outline = readJson(path.join(path.dirname(deckPath), "outline.json")).slides; }
+    catch { opts.outline = []; }
+    try { review = checkPptx(pptx, readJson(deckPath).slides, opts, htmlPages); }
+    catch (error) { issues.push(error.message); }
+  }
+  const ok = !missing.length && !paths.mismatches.length && !issues.length && review?.package === "valid";
+  console.log(JSON.stringify({ ok, stage: "readback", html, pptx, path_review: paths, changed_files: changed,
+    readback_status: ok ? "available" : "partial",
+    missing_files: missing, issues, pptx_review: review,
+    next: "Use these current files and findings. Earlier checks do not cover changed files or layout changes." }));
 }
 
 function main() {
@@ -531,6 +572,13 @@ function main() {
     ? resolveArtifactPath(opts.manifest)
     : path.join(artifactRoot, "assets", "generated", "manifest.json");
   const reportDir = path.join(artifactRoot, "qa");
+  const finalReport = path.join(reportDir, "finalization.json");
+  if (opts.verifyOnly) {
+    let previous;
+    try { previous = readJson(finalReport); } catch { /* No usable previous receipt. */ }
+    return verifyDelivery(deckPath, outputPath, pptxPath, opts, previous);
+  }
+  const paths = reviewPaths(outputPath, pptxPath);
   failureContext = { deckPath, outputPath, reportDir, requirePptx: opts.requirePptx };
   const reports = {
     contract: path.join(reportDir, "deck_contract.json"),
@@ -686,7 +734,7 @@ function main() {
     ? imageReport.blockingIssues
     : [];
   const degraded = degradedStages.length > 0 || !quality.ok;
-  const deliveryStatus = pptxPending ? "partial" : blockingImageIssues.length > 0
+  const deliveryStatus = pptxPending || paths.mismatches.length ? "partial" : blockingImageIssues.length > 0
     ? "incomplete"
     : degraded ? "degraded" : "complete";
   const { publishArtifact } = require("./artifact_delivery.js");
@@ -703,6 +751,9 @@ function main() {
     html: outputPath,
     pptx: pptxPending ? null : pptxPath,
     pptx_review: review,
+    path_review: paths,
+    files: { html: fileDigest(outputPath), pptx: pptxPath && !pptxPending ? fileDigest(pptxPath) : null },
+    visual_changes: exported.visualChanges,
     pptx_export_deferred: exportDeferred,
     requested_format: opts.requirePptx ? "pptx" : "html",
     source_previews: exported.previews,
@@ -717,14 +768,15 @@ function main() {
     correction_required: !quality.ok && !used,
     repair_progress: repairProgress,
     numeric_gaps: numericGaps,
-    next: qualityNext || reviewNext || (!exportError && numericGaps.length
+    next: qualityNext || (paths.mismatches.length && !exportError
+      ? "Compare path_review.requested with the original delivery request. Use its exact paths for --out and --pptx. Do not overwrite inputs."
+      : null) || reviewNext || (!exportError && numericGaps.length
       ? "Check numeric_gaps against the requested page contents. Restore missing data on its assigned page. Keep intentional summaries."
       : null),
     blocking_issues: [...quality.issues.map(issue => `Page ${issue.page}: ${issue.detail}`),
       ...blockingImageIssues, ...(exportError ? [`PPTX export failed: ${exportError}`] : [])],
     delivery_status: deliveryStatus,
   };
-  const finalReport = path.join(reportDir, "finalization.json");
   writeJson(finalReport, payload);
   // Limit only the console copy. Keep findings for every page and complete evidence on disk.
   if (review?.pages && JSON.stringify(review.pages).length > 8000) {
@@ -733,6 +785,7 @@ function main() {
   }
   if (opts.summary) {
     payload.report = finalReport;
+    delete payload.files;
     delete payload.source_previews;
     delete payload.preview_source;
     delete payload.qa_reports;

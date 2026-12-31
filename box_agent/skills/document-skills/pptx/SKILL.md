@@ -29,6 +29,9 @@ the missing preview. Never redraw slides as a substitute for a render.
 
 ## Default path for a new presentation
 
+Keep the user's exact delivery paths from the start. Use them directly for
+`--out` (HTML) and `--pptx`. Resolve workspace-relative paths before changing
+directories. Never treat an attachment name as an output.
 Start with `outline.json` and run `design_plan.js prepare`. The designer selects
 theme and layouts. Accept that decision and fill the deck. Use the controlled
 finalizer with `--summary` once for the requested formats. It already produces
@@ -48,13 +51,25 @@ writing, use the direct-writing example in `references/outline.md`. Keep the
 page order and explicit constraints, with placeholders for required missing
 private facts. Preserve the supplied page boundaries and conditions in the
 visible copy. Put verbatim speaker notes in the assigned `slides[].notes` fields. Write `outline.json`
-in one `write_file` call if it fits.
+in one `write_file` call if it fits. Include `deck_goal`, `audience`, `storyline`,
+`source_mode: "user_provided"` and `slides`. Each slide needs `page` (from 1),
+`title`, `message`, `bullets`, `layout`, `visual` and `evidence` (an array, empty
+when no citations apply).
+For a critical restriction at risk of changing scope, put the original subject
+and the short qualifying phrase from the same sentence in the slide's optional
+`source_checks` array as `{"scope":"…","quote":"…"}`. Keep both visible.
+Use only for material restrictions, without copying a whole document.
 
 For derived figures, put `calculations` on the corresponding outline slide.
 Each item has a `label`, an arithmetic `expression` using the original operands
 (decimal literals, parentheses and + - * /), `places` for display precision and
-a `unit` suffix. Express percentages in displayed units. Use the results returned
-by prepare when filling the layout. Verify the chosen operands against the source.
+a `unit` suffix. Express percentages in displayed units. Keep the source's
+subject, population, period and qualifications with each claim. For a comparison
+to a supplied reference, include its exact source `quote` and the qualifying
+`scope` from that quote in the calculation. Include that scope in the label.
+Compare only where the source applies. A missing condition stays unknown.
+Use the values returned by prepare and resolve any `source_review` against
+the original. A correct formula alone cannot establish its applicability.
 
 For a finished deck that can proceed directly to design, run the combined
 outline check and design preparation next. Use the presentation directory prefix
@@ -64,6 +79,8 @@ and the loader-expanded script path:
 "$BOX_AGENT_NODE" scripts/design_plan.js prepare outline.json --out design_input.json
 ```
 
+Append `--source PATH` for each original text or Markdown attachment to both
+prepare and finalization. Check `requested_paths` against the user's request.
 Use the outline example for field names and fix any issues returned by prepare
 together. Pass its prepared task to the designer once validation succeeds. The
 designer reads its role instructions then, and the main agent reads the media
@@ -694,9 +711,11 @@ the page title/message/bullets as well; speaker notes do not replace it.
 ### 6. Finalize and deliver
 
 For PPTX and its editable HTML source, run the single finalizer directly.
+Replace both path placeholders with actual paths from the request. Use
+`index.html` and `output.pptx` only for unspecified names.
 
 ```bash
-"$BOX_AGENT_NODE" scripts/finalize_controlled_deck.js deck.json --out index.html --require-pptx --pptx output.pptx --summary
+"$BOX_AGENT_NODE" scripts/finalize_controlled_deck.js deck.json --out "<HTML_PATH>" --require-pptx --pptx "<PPTX_PATH>" --summary
 ```
 
 Use the requested filenames. For HTML only, omit both PPTX flags. For PPTX,
@@ -707,7 +726,11 @@ Use the last JSON result or `qa/finalization.json`. Progress lines are not JSON.
 Do not pipe or mask the exit status. A nonzero result identifies the failed
 stage and the next action. The program checks the entire deck on each export.
 
-- `delivery_status` describes files. Use `pptx_review.content_review` for content.
+- Check the returned `html` and `pptx` paths against the request, including
+  `path_review` mismatches. If either file was moved or edited after export,
+  run the same command with the actual paths and `--verify-only` for a read-only
+  check of that pair. Use the new findings and review any layout changes.
+  `delivery_status` describes files. Use `pptx_review.content_review` for content.
   Review gaps against the original page list and notes. Differences compare HTML
   with PPTX. Unmatched source passages can be valid paraphrases or unused context.
   A located result still needs the correct label, operands, units and rounding.
@@ -726,6 +749,9 @@ stage and the next action. The program checks the entire deck on each export.
 - Use these results directly. Do not repeat package checks, text extraction,
   reviewer delegation or exports to reconfirm unchanged evidence. If needed,
   correct the shared deck, re-export both files and check the affected pages.
+  For the same visual question use existing observations on unchanged pages
+  (`visual_changes` covers HTML previews only). New questions and unreviewed
+  pages need their own evidence. Rewording the question adds no evidence.
   Changing either delivered file invalidates its earlier checks. If space is
   tight, combine related points without losing conditions, or adjust layout.
 - For confirmed overflow, truncation or unreadable text, use `render_quality`,
