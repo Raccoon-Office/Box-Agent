@@ -349,6 +349,47 @@ def test_ratio_checks_respect_rounding_units_and_expression_boundaries(tmp_path,
     assert check(path)["status"] == "no_conflicts"
 
 
+def test_explicit_share_uses_only_its_own_operands_and_saved_notes(tmp_path):
+    deck = Presentation()
+    slide = deck.slides.add_slide(deck.slide_layouts[6])
+    slide.shapes.add_textbox(0, 0, Inches(6), Inches(1)).text = "修复 4.8 公顷，占 12 公顷的 45%。"
+    slide.notes_slide.notes_text_frame.text = "回收 1,500 kg 占 2,000 kg 的 83.0%。"
+    path = tmp_path / "recovery.pptx"
+    deck.save(path)
+    before = path.read_bytes()
+    fast = invoke(tmp_path, QUICK, path, "--readback", rc=1)
+    design = json.loads(invoke(tmp_path, DSL / "dsl.py", "verify", path))["number_review"]
+    assert design["status"] == "review" and design["message"] in fast
+    assert "第1页 4.8÷12 约为 40%" in fast and "第1页备注 1,500÷2,000 约为 75.0%" in fast
+    assert path.read_bytes() == before
+
+
+@pytest.mark.parametrize("text, expected", [
+    ("气体 1 升，占 3 升的 33.3%。", None),
+    ("气体 1 升，占 3 升的 44.4%。", "33.3%"),
+    ("12千克，占0千克的60%", "分母为零"),
+    ("面积 3 平方米，占 0.2 公顷的 30%", None),
+    ("延期 4 天，约占 6 天的 70%", None),
+    ("延期约 4 天，占 6 天的 70%", None),
+    ("延期 4 天，占 6 天的 60%～80%", None),
+    ("申请 3 台。占 10 台的 40%", None),
+    ("4 kg 占 10 kg 的 35%以上", None),
+    ("至多 8 台，占 20 台的 35%", None),
+    ("输送 4 升\n占 10 升的 80%", None),
+    ("产量 40 吨，占上年总量的 20%", None),
+    ("2 + 3 吨，占 10 吨的 50%", None),
+    ("新增长度 20 米，占 40 米的 50% + 额外补偿", None),
+    ("甲 40 米，乙 32 米，12 月进度 70%", None),
+])
+def test_share_evidence_must_be_complete_local_and_unambiguous(text, expected):
+    check = runpy.run_path(str(DSL / "check_numbers.py"))["_division_conflicts"]
+    results = list(check(text))
+    if expected:
+        assert len(results) == 1 and expected in results[0]
+    else:
+        assert results == []
+
+
 def test_both_modes_report_the_same_table_notes_and_explicit_quarter_series(tmp_path):
     report = Presentation()
     for title in ("年度报告", "收支表", "六成来自续订"):

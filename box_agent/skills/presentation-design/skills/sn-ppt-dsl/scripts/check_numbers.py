@@ -32,6 +32,7 @@ _STREAK = re.compile(r"连续\s*(\d{1,2}|[一二两三四五六七八九十])\s*
 _TIME_UNIT = {"W": "周", "M": "月", "Q": "季度"}
 
 
+_SHARE_QUALIFIERS = ("约", "近", "超", "逾", "超过", "不到", "不足", "至少", "低于", "高于")
 _SHARE_CLAIM = re.compile(
     r"(?<![\d.一二两三四五六七八九十])(?:(\d{1,3}(?:\.\d{1,2})?)\s*[%％]|([一二两三四五六七八九十1-9])成(半)?)"
     r"\s*(?:集中[于在]|来自|用于|源于|归因于|属于)\s*"
@@ -40,6 +41,12 @@ _SHARE_CLAIM = re.compile(
 
 
 _PERCENT = r"(\d{1,4}(?:\.\d{1,6})?)[ \t]*[%％]"
+# A part, a whole with exactly the same explicit unit, and the stated share
+# must occur together. Do not join unrelated numbers across cells or sentences.
+_PART_WHOLE = re.compile(
+    rf"(?<![\d.,])({_NUMBER})[ \t]*([a-zA-Z]{{1,12}}|[\u4e00-\u9fff]{{1,5}})[ \t]*[,，]?[ \t]*"
+    rf"占[ \t]*({_NUMBER})[ \t]*\2[ \t]*的[ \t]*{_PERCENT}"
+)
 _DIVISION = re.compile(
     rf"(?<![\d.,])({_NUMBER})[ \t]*([\u4e00-\u9fff]{{0,3}})[ \t]*÷[ \t]*"
     rf"({_NUMBER})[ \t]*([\u4e00-\u9fff]{{0,3}})(?![\d.\u4e00-\u9fff])"
@@ -50,8 +57,28 @@ _RATE_CARD = re.compile(
 )
 
 
+def _rate_issue(a: str, b: str, stated: str) -> str | None:
+    left, right, value = (Decimal(n.replace(",", "")) for n in (a, b, stated))
+    if not right:
+        return f"{a}÷{b} 的分母为零，无法计算百分比"
+    digits = -value.as_tuple().exponent
+    actual = left * 100 / right
+    if abs(actual - value) > Decimal("0.5").scaleb(-digits):
+        return f"{a}÷{b} 约为 {actual:.{digits}f}%，与标注的 {value}% 不一致，请核对原始分子、分母和比例"
+    return None
+
+
 def _division_conflicts(text: str) -> Iterator[str]:
     """Check explicit ratios, including a rate card with its division directly below."""
+    if "占" in text and ("%" in text or "％" in text):
+        for claim in _PART_WHOLE.finditer(text):
+            before = text[max(0, claim.start() - 32):claim.start()].rstrip(" \t")
+            after = text[claim.end():claim.end() + 32].lstrip(" \t")
+            if (before.endswith(_SHARE_QUALIFIERS + tuple("+＋−-×*/÷=<>≤≥≈～~") + ("至多",))
+                    or after.startswith(tuple("+＋−-×*/÷～~至到") + ("以上", "以下"))):
+                continue
+            if issue := _rate_issue(claim[1], claim[3], claim[4]):
+                yield issue
     if "÷" not in text:
         return
     for claim in _DIVISION.finditer(text):
@@ -70,14 +97,8 @@ def _division_conflicts(text: str) -> Iterator[str]:
             result = _RATE_CARD.search(before)
         if not result:
             continue
-        left, right, value = (Decimal(n.replace(",", "")) for n in (a, b, result[1]))
-        if not right:
-            yield f"{a}÷{b} 的分母为零，无法计算百分比"
-            continue
-        digits = -value.as_tuple().exponent
-        actual = left * 100 / right
-        if abs(actual - value) > Decimal("0.5").scaleb(-digits):
-            yield f"{a}÷{b} 约为 {actual:.{digits}f}%，与标注的 {value}% 不一致，请核对原始分子、分母和比例"
+        if issue := _rate_issue(a, b, result[1]):
+            yield issue
 
 
 def _share_conflicts(text: str) -> Iterator[str]:
@@ -88,7 +109,7 @@ def _share_conflicts(text: str) -> Iterator[str]:
         if index >= 16:
             break
         prefix = text[max(0, claim.start() - 8):claim.start()].rstrip()
-        if prefix.endswith(("约", "近", "超", "逾", "超过", "不到", "不足", "至少", "低于", "高于")):
+        if prefix.endswith(_SHARE_QUALIFIERS):
             continue
         percent, digit, half, label = claim.groups()
         if percent:
