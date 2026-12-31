@@ -1227,7 +1227,10 @@ async def _run_agent_loop_impl(
                 raise _CompactionThrashing(estimated)
 
         summary_projector = getattr(context_engine, "prepare_summary", None)
-        if initial_context_transition is not None:
+        if callable(prepare_summary := getattr(context_engine, "aprepare_summary", None)):
+            async def summary_projector(history, model):
+                return await prepare_summary(history, model, preview=initial_context_transition is not None)
+        elif initial_context_transition is not None:
             summary_projector = getattr(context_engine, "preview_summary", summary_projector)
 
         async def project_compacted_history(history, *, max_skill_bodies=None, skill_budget=None):
@@ -2187,6 +2190,12 @@ async def _run_agent_loop_impl(
                 yield await cancellation_done_event()
                 return
             if callable(on_request_committed):
+                recheck = getattr(projection, "recheck_inputs", None)
+                if recheck is not None:
+                    await recheck()
+                    if cancelled():
+                        yield await cancellation_done_event()
+                        return
                 await run_session_write(session_log, on_request_committed)
             if initial_context_transition is not None:
                 initial_context_transition.commit()

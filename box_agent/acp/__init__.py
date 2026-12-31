@@ -39,7 +39,7 @@ import re
 import signal
 import sys
 import weakref
-from contextlib import AsyncExitStack, aclosing, contextmanager, nullcontext, suppress
+from contextlib import AsyncExitStack, aclosing, asynccontextmanager, contextmanager, nullcontext, suppress
 from contextvars import ContextVar
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field, replace
@@ -225,7 +225,7 @@ from box_agent.session_log import (
 from box_agent.windows_session_lock import ERROR_ACCESS_DENIED
 from box_agent.api.input import UserInput
 from box_agent.input_preparation import (
-    combine_attachment_images, prepare_user_input, register_legacy_image_paths, resource_image_paths,
+    combine_attachment_images, prepare_file_input, prepare_user_input, register_legacy_image_paths, resource_image_paths,
 )
 from box_agent.input_images import MAX_INPUT_IMAGES
 from box_agent.acp.wire_fields import (
@@ -1225,6 +1225,10 @@ class SessionState(AgentSession):
     job_registry: BackgroundJobRegistry | None = field(default=None, init=False, repr=False)
     _prompt_in_progress: bool = field(default=False, init=False, repr=False)
     _summary_only_active: bool = field(default=False, init=False, repr=False)
+    _inject_lock: asyncio.Lock = field(default_factory=asyncio.Lock, init=False, repr=False)
+    _preparing_injections: dict[tuple[RunControl | None, str], tuple[UserInput, asyncio.Event]] = field(
+        default_factory=dict, init=False, repr=False,
+    )
     _prompt_finished: asyncio.Future[None] | None = field(default=None, init=False, repr=False)
     _history_edit_in_progress: bool = field(default=False, init=False, repr=False)
     _history_cancel_requested: bool = field(default=False, init=False, repr=False)
@@ -1310,8 +1314,32 @@ class SessionState(AgentSession):
             log.warn("task_registry/finish_failed", session_id=task.session_id,
                      task_id=task.task_id, error=str(exc))
 
+    @asynccontextmanager
+    async def preparing_injection(self, value: UserInput):
+        # Register before waiting: withdrawal must also reach requests behind a slow attachment.
+        key = (self._prompt_control, value.input_id)
+        pending = (value, asyncio.Event())
+        original, stop = self._preparing_injections.setdefault(key, pending)
+        if original is not value and original.fingerprint() != value.fingerprint():
+            raise ValueError("INJECTION_IDEMPOTENCY_CONFLICT")
+        try:
+            async with self._inject_lock:
+                if original is not value:
+                    # A concurrent retry can become the reader if the first attempt timed out.
+                    pending = (value, stop)
+                    self._preparing_injections[key] = pending
+                yield stop
+        finally:
+            if self._preparing_injections.get(key) is pending:
+                del self._preparing_injections[key]
+
+    def stop_injection_reads(self) -> None:
+        for _, stop in self._preparing_injections.values():
+            stop.set()
+
     def request_cancel(self) -> None:
         super().request_cancel()
+        self.stop_injection_reads()
         control, task = self._prompt_control, self._prompt_task
         if control is not None:
             control.request_cancel()
@@ -1758,6 +1786,8 @@ class BoxACPAgent:
     async def aclose(self) -> None:
         """Release sessions and application plugins, retaining interrupted owners."""
         self._closing = True
+        for _, cancelled in self._waking_prompts.values():
+            cancelled.set()
         async with self._close_lock:
             if self._mcp_status_notice is not None:
                 self._mcp_status_notice.cancel()
@@ -4390,11 +4420,26 @@ class BoxACPAgent:
             _meta_string(meta, "ui_language", "uiLanguage").lower(),
         ) if self._input_policy is not None and not state.utility_session else None)
         input_engine, preview = _preview_input_grants(state, meta)
-        prepared_input, _ = prepare_user_input(
-            input_value, state.agent.workspace_dir, input_engine, local_reply=policy_reply,
-            attachment_grants=preview or state.grant_store,
-            allow_full_access=getattr(state.agent, "_input_allow_full_access", False),
-        )
+        if policy_reply is None and any(block["type"] == "resource_link" for block in input_value.blocks):
+            # Keep the unbound turn reserved and cancellable while the disk worker runs.
+            self._waking_prompts[session_id] = (requested_turn_id, cancelled)
+            try:
+                prepared = await prepare_file_input(
+                    input_value, state.agent.workspace_dir, input_engine, cancelled=cancelled,
+                    attachment_grants=preview or state.grant_store,
+                    allow_full_access=getattr(state.agent, "_input_allow_full_access", False),
+                )
+            finally:
+                self._waking_prompts.pop(session_id, None)
+            if prepared is None or self._sessions.get(session_id) is not state:
+                return PromptResponse(stop_reason="cancelled", field_meta={"turnId": requested_turn_id})
+            prepared_input, _ = prepared
+        else:
+            prepared_input, _ = prepare_user_input(
+                input_value, state.agent.workspace_dir, input_engine, local_reply=policy_reply,
+                attachment_grants=preview or state.grant_store,
+                allow_full_access=getattr(state.agent, "_input_allow_full_access", False),
+            )
         if provenance is not None or assistant:
             prepared_input.update(provenance or {}, fingerprint=input_fingerprint)
         context = prepared_input["context"]
@@ -4594,6 +4639,7 @@ class BoxACPAgent:
                 self._start_cancelled_retirement(session_id, state)
             state._prompt_in_progress = False
             state._summary_only_active = False
+            state.stop_injection_reads()
             state._prompt_turn_id = ""
             self._mcp_apps.observations.end_turn(session_id)
             if state._prompt_task is not None and state._prompt_task.done():
@@ -6039,11 +6085,9 @@ class BoxACPAgent:
         self, session_id: str, target: str, *, targeted_cancel: bool, user_stop: bool = False,
     ) -> bool:
         waking = self._waking_prompts.get(session_id)
-        if waking is not None:
-            turn_id, cancelled = waking
-            if target and target != turn_id:
-                return False
-            cancelled.set()
+        # An edit can be reading its files while its predecessor is still running.
+        if waking is not None and (not target or target == waking[0]):
+            waking[1].set()
             return True
         state = self._sessions.get(session_id)
         if state is None:
@@ -6342,24 +6386,49 @@ class BoxACPAgent:
                 if not isinstance(blocks, list) or (structured and "resources" in params):
                     raise ValueError("INVALID_INPUT_BLOCKS")
                 host_meta = params.get("_meta") or {}
-                input_engine, preview = _preview_input_grants(state, host_meta)
                 value = UserInput(tuple(blocks), params.get("_meta") or {}, injection_id)
                 local_reply = (self._input_policy.reply_for(
                     original_request(value.user_text, value.context),
                     _meta_string(params.get("_meta") or {}, "ui_language", "uiLanguage").lower(),
                 ) if self._input_policy is not None and not state.utility_session else None)
-                from box_agent.injections import submit_user_input
-                receipt = submit_user_input(
-                    value, agent=state.agent, queue=state.inject_queue,
-                    # A summary-only response cannot execute a new task. Keep
-                    # receipt lookup but leave new input for the next turn.
-                    active=state.turn_active and not state._summary_only_active,
-                    local_reply=local_reply, permission_engine=input_engine,
-                    attachment_grants=preview or state.grant_store,
-                )
-                if preview is not None and not receipt.get("deduplicated"):
-                    state.grant_store.accept_attachment_files(preview)
-                return receipt
+                from box_agent.injections import input_receipt, submit_user_input
+                # Serialize supplements per session so a slow read cannot overwrite newer grants.
+                owner = state._prompt_control
+                if state._inject_lock.locked():
+                    previous = input_receipt(value, state.agent, state.inject_queue)
+                    if previous is not None:
+                        return previous
+                async with state.preparing_injection(value) as stop:
+                    if stop.is_set():
+                        previous = input_receipt(value, state.agent, state.inject_queue)
+                        if previous is not None:
+                            return previous
+                        raise ValueError("no_active_turn")
+                    input_engine, preview = _preview_input_grants(state, host_meta)
+                    active = state.turn_active and not state._summary_only_active and state._prompt_control is owner
+                    prepared = None
+                    if active and local_reply is None and any(b["type"] == "resource_link" for b in value.blocks):
+                        previous = input_receipt(value, state.agent, state.inject_queue)
+                        if previous is not None:
+                            return previous
+                        prepared = await prepare_file_input(
+                            value, state.agent.workspace_dir, input_engine, cancelled=stop,
+                            attachment_grants=preview or state.grant_store,
+                            allow_full_access=getattr(state.agent, "_input_allow_full_access", False),
+                        )
+                        if (not state.turn_active or state._summary_only_active or state.cancelled
+                                or state._prompt_control is not owner or self._sessions.get(session_id) is not state):
+                            raise ValueError("no_active_turn")
+                        if prepared is None:
+                            return {"ok": True, "injectionId": injection_id, "status": "cancelled"}
+                    receipt = submit_user_input(
+                        value, agent=state.agent, queue=state.inject_queue, active=active, prepared=prepared,
+                        local_reply=local_reply, permission_engine=input_engine,
+                        attachment_grants=preview or state.grant_store,
+                    )
+                    if preview is not None and not receipt.get("deduplicated"):
+                        state.grant_store.accept_attachment_files(preview)
+                    return receipt
             except (ValueError, TypeError) as exc:
                 return {"error": str(exc), "injectionId": injection_id}
         if method == "cancel_inject":
@@ -6370,6 +6439,11 @@ class BoxACPAgent:
                 return {"error": "session_not_found"}
             if not injection_id:
                 return {"error": "empty_injection_id"}
+            pending = state._preparing_injections.get((state._prompt_control, injection_id))
+            if pending and not pending[1].is_set():
+                state.inject_queue.cancel_preparation(pending[0])
+                pending[1].set()
+                return {"ok": True}
             removed = state.inject_queue.cancel(injection_id)
             log.info(
                 "session/inject_cancel",

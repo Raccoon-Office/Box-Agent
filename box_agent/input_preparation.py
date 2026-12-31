@@ -2,23 +2,116 @@
 
 from __future__ import annotations
 
+import asyncio
 import base64
+from concurrent.futures import Future
+from contextvars import copy_context
 from copy import deepcopy
 from hashlib import sha256
 from pathlib import Path
+from threading import BoundedSemaphore, Event, Thread
 from typing import Any
 from uuid import uuid4
-from urllib.parse import urlsplit
-from urllib.request import url2pathname
 
 from .api.input import UserInput
 from .input_images import MAX_INPUT_IMAGES
 from .input_resources import normalize_file_inputs
 
 
+_READ_SLOTS = BoundedSemaphore(8)
+_READ_TIMEOUT = 60.0
+
+
+class _ReadUnavailable(ValueError):
+    """The attachment worker could not start or finish within its budget."""
+
+
+async def prepare_file_input(
+    value: UserInput, workspace_dir: str | Path, permission_engine, *, cancelled: asyncio.Event,
+    attachment_grants, allow_full_access: bool,
+) -> tuple[dict[str, Any], list[dict[str, Any]]] | None:
+    """Only compute input facts here. The session owner publishes them after admission."""
+    return await _read_attachments(
+        prepare_user_input, value, workspace_dir, permission_engine, cancelled=cancelled,
+        attachment_grants=attachment_grants, allow_full_access=allow_full_access,
+    )
+
+
+async def _read_attachments(operation, *args, cancelled=None, **kwargs):
+    # A blocked OS read can outlive cancellation. Keep it off the session log
+    # and protocol executors, and hold its slot until the worker actually exits.
+    slots = _READ_SLOTS
+    if not slots.acquire(blocking=False):
+        raise _ReadUnavailable("INVALID_INPUT_RESOURCE:busy")
+    pending = Future()
+    stopped = Event()
+    context = copy_context()
+
+    def read():
+        try:
+            if pending.set_running_or_notify_cancel():
+                pending.set_result(context.run(operation, *args, stopped=stopped, **kwargs))
+        except BaseException as exc:
+            pending.set_exception(exc)
+        finally:
+            slots.release()
+
+    try:
+        Thread(target=read, name="attachment-read", daemon=True).start()
+    except RuntimeError:
+        slots.release()
+        raise
+    worker = asyncio.wrap_future(pending)
+    stop = asyncio.create_task(cancelled.wait()) if cancelled is not None else None
+    try:
+        await asyncio.wait((worker, stop) if stop else (worker,), timeout=_READ_TIMEOUT,
+                           return_when=asyncio.FIRST_COMPLETED)
+        if cancelled is not None and cancelled.is_set():
+            return None
+        if not worker.done():
+            raise _ReadUnavailable("INVALID_INPUT_RESOURCE:timeout")
+        return worker.result()
+    finally:
+        stopped.set()
+        if stop is not None:
+            stop.cancel()
+        if not worker.done():
+            worker.cancel()
+        elif not worker.cancelled():
+            worker.exception()  # Cancellation may race a failed read.
+
+
+def file_changes(batches, permission_engine, *, attachment_grants, allow_full_access, stopped=None):
+    from .input_resources import verify_input_versions
+
+    changed, unavailable = [], []
+    for files, workspace in batches:
+        if stopped is not None and stopped.is_set():
+            break
+        changed.extend(verify_input_versions(
+            files, workspace, permission_engine, allow_full_access=allow_full_access,
+            attachment_grants=attachment_grants, unavailable=unavailable, stopped=stopped,
+        ))
+    return changed, unavailable
+
+
+async def recheck_files(batches, permission_engine, *, attachment_grants, allow_full_access):
+    """A late or unavailable check must not authorize sending previously captured images."""
+    if not batches:
+        return [], []
+    try:
+        return await _read_attachments(
+            file_changes, batches, permission_engine,
+            attachment_grants=attachment_grants, allow_full_access=allow_full_access,
+        )
+    except _ReadUnavailable:
+        return [], [item["path"] for files, _ in batches for item in files]
+
+
 def prepare_user_input(
     value: str | UserInput, workspace_dir: str | Path, permission_engine=None,
     *, local_reply: str | None = None, allow_full_access: bool = False, attachment_grants=None,
+    stopped: Event | None = None,
 ) -> tuple[dict[str, Any], list[dict[str, Any]]]:
     value = UserInput.text(value) if isinstance(value, str) else value
     if not isinstance(value, UserInput):
@@ -31,8 +124,10 @@ def prepare_user_input(
         record["fingerprint"] = value.fingerprint()
         record["policy"]["local_reply"] = local_reply
         return record, images
+    resolved_paths: dict[str, str] = {}
     files = normalize_file_inputs(list(value.blocks), workspace_dir, permission_engine,
-                                 allow_full_access=allow_full_access, attachment_grants=attachment_grants)
+                                 allow_full_access=allow_full_access, attachment_grants=attachment_grants,
+                                 resolved_paths=resolved_paths, stopped=stopped)
     if sum(block["type"] == "image" for block in value.blocks) + sum(
         item.get("mimeType", "").startswith("image/") for item in files
     ) > MAX_INPUT_IMAGES:
@@ -59,9 +154,7 @@ def prepare_user_input(
         context["files"] = files
     image_files = [item for item in files if item.get("mimeType", "").startswith("image/")]
     positions = {item["path"]: len(images) + index for index, item in enumerate(image_files)}
-    resource_images = {block["uri"]: positions[str(Path(url2pathname(urlsplit(block["uri"]).path)).resolve())]
-                       for block in blocks if block["type"] == "resource_link"
-                       and str(Path(url2pathname(urlsplit(block["uri"]).path)).resolve()) in positions}
+    resource_images = {uri: positions[path] for uri, path in resolved_paths.items() if path in positions}
     return {"schemaVersion": 1, "id": value.input_id or uuid4().hex,
             "fingerprint": value.fingerprint(), "blocks": blocks, "context": context,
             "workspace": str(Path(workspace_dir).resolve()), "policy": {},

@@ -17,6 +17,7 @@ if TYPE_CHECKING:
 # Legacy projectors take history alone. The shared projector also accepts
 # max_skill_bodies to rebuild locators and visibility metadata together.
 CompactedHistoryProjector = Callable[..., list[Message] | Awaitable[list[Message]]]
+SummaryProjector = Callable[[list[Message], Any], list[Message] | Awaitable[list[Message]]]
 
 
 def project_ordered_history(
@@ -93,7 +94,7 @@ class CompactionInput:
     force: bool = False
     estimate_tools: dict[str, Any] | None = None
     summary_input_token_limit: int | None = None
-    summary_projector: Callable[[list[Message], Any], list[Message]] | None = None
+    summary_projector: SummaryProjector | None = None
     request_headroom_tokens: int | None = None
     compacted_history_projector: CompactedHistoryProjector | None = None
     compaction_source_projector: Callable[[list[Message]], list[Message]] | None = None
