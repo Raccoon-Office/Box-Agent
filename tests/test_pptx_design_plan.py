@@ -8,6 +8,7 @@ import uuid
 import os
 import shutil
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -121,6 +122,31 @@ def design_case(tmp_path, monkeypatch):
 
 def scaffold(root):
     return run("inspect_deck_contract.js", "--design-plan", "design_plan.json", "--out", "deck.json", cwd=root)
+
+
+def test_prepare_reports_ratio_conflicts_before_design_without_rewriting_the_outline(design_case, monkeypatch):
+    root, outline, _, _ = design_case
+    monkeypatch.setenv("BOX_AGENT_PYTHON", sys.executable)
+    slide = outline["slides"][1]
+    slide["bullets"][0] = "实际完成比例 36 ÷ 80 = 48.00%"
+    path = root / "outline.json"
+    write(path, outline)
+    before = path.read_bytes()
+
+    response = json.loads(run("design_plan.js", "prepare", path, cwd=root).stdout)
+    assert response["ok"] and response["designer_task"]
+    assert "36÷80" in response["number_review"] and "45.00%" in response["number_review"]
+    assert "48.00%" in response["number_review"]
+    assert path.read_bytes() == before
+
+    monkeypatch.setenv("BOX_AGENT_PYTHON", str(root / "missing-python"))
+    fallback = json.loads(run("design_plan.js", "prepare", path, cwd=root).stdout)
+    assert fallback["ok"] and "number_review" not in fallback
+    monkeypatch.setenv("BOX_AGENT_PYTHON", sys.executable)
+    slide["bullets"][0] = "实际完成比例 36 ÷ 80 = 45.00%"
+    write(path, outline)
+    corrected = json.loads(run("design_plan.js", "prepare", path, cwd=root).stdout)
+    assert corrected["ok"] and "number_review" not in corrected
 
 
 def test_first_outline_check_reports_every_unquoted_page_requirement(design_case, monkeypatch):

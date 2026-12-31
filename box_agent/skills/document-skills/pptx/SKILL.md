@@ -35,7 +35,10 @@ and the loader-expanded script path:
 ```
 
 Use the outline example for field names and fix any issues returned by prepare
-together. Pass its prepared task to the designer once validation succeeds. The
+together. If `number_review` flags a ratio, check its numerator and denominator
+against the source. Use the computed result consistently in the title, body and
+notes. A self-written expected value is not independent evidence. Re-run prepare
+after correcting the outline. Pass its prepared task to the designer once validation succeeds. The
 designer reads its role instructions then, and the main agent reads the media
 instructions when acquiring planned assets. For research-backed decks and
 outline-only requests, use the applicable content and review steps below.
@@ -477,12 +480,12 @@ run the existing exporter on that same file, using its absolute path in place of
 ```bash
 "$BOX_AGENT_NODE" scripts/check_html_export_env.js
 "$BOX_AGENT_NODE" scripts/html_to_editable_pptx.js '<PRIMARY_ARTIFACT>' output.pptx
-"$BOX_AGENT_PYTHON" scripts/validate_pptx_package.py output.pptx
+"$BOX_AGENT_PYTHON" scripts/validate_pptx_package.py output.pptx --readback
 ```
 
 Use the source arguments and fact review under **Export and runtime** below.
 
-Then extract text and check actual page count/order, required content and picture
+Check the returned text, actual page count/order, required content and picture
 objects. Explain the design/content limitations and any page-count difference
 from the request; fallback pagination can add pages to retain supplied content.
 Claim independently replaceable images only for actual picture objects, not
@@ -873,7 +876,7 @@ decode and geometry checks remain program checks, independent of model vision.
 
 ## Export and runtime
 
-For every saved PPTX, run `scripts/validate_pptx_package.py output.pptx`.
+For every saved PPTX, run `scripts/validate_pptx_package.py output.pptx --readback`.
 Pass `--source PATH` for each relevant original text with dates or ordered rates,
 and `--numeric-dates` when the user requests slash dates. The check reads text,
 native tables and linked notes in slide order. Review the paired passages in
@@ -892,12 +895,18 @@ A blocked export does not suppress an existing editable HTML deliverable.
 
 The controlled canvas remains exactly 1920px × 1080px. Do not pass --width/--height;
 nonstandard exports require matching explicit --canvas WxH on the relevant tools.
-Every created/modified PPTX needs package validation, text extraction, placeholder
-scan, and page count/order checks. Use `"$BOX_AGENT_PYTHON" scripts/extract_text.py
-output.pptx` for text extraction: it includes native table cells and grouped
-text. Checking only `shape.text` misses table content. Before requesting a
-missing-text design correction, confirm the omission with this complete
-extraction or a rendered slide. Missing optional render dependencies do not
+Use the same readback for slide count, order, text (including tables and groups),
+picture counts, aspect ratio and placeholder candidates. Compare titles and main
+text to the request. If `omitted_from_page` is present, use
+`"$BOX_AGENT_PYTHON" scripts/extract_text.py output.pptx` for the remaining text.
+For charts, compare cached labels and values with the source. Check any custom
+labels against their own data points. Axis and data label formats are separate.
+Use the source to confirm units and how to interpret differences. Check
+`percent_review` for a possible display scaling issue. A comparison is only
+provided for an explicit actual/target pair with a shared metric and unit.
+Do not patch the PPTX ZIP to restate values or enforce optional styling. Fix a
+confirmed error in the source and re-export. Check gaps marked `truncated` or
+`unverified` separately. Keep the required visual checks. Missing optional render dependencies do not
 block HTML. For maintenance, use `references/presentation-system.md` and the
 all-theme/all-layout matrix; it is not a routine authoring stage.
 

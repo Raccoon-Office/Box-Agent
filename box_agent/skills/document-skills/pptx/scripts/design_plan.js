@@ -22,6 +22,20 @@ function writeCorrection(file, value) {
 const hasHttpUrl = value => typeof value === "string" && /https?:\/\/\S+/i.test(value);
 const URL_CITED_RECOVERY_WARNING = "Recovery retained URL-cited slide evidence from outline.json without automated verification against a research report or cited pages.";
 
+function outlineNumberReview(file) {
+  // Reuse the export checker before layout. This advisory never consumes a repair attempt.
+  const python = process.env.BOX_AGENT_PYTHON;
+  if (!python) return;
+  const checker = path.resolve(__dirname, "../../../presentation-design/skills/sn-ppt-dsl/scripts/check_numbers.py");
+  const result = spawnSync(python, ["-I", "-B", "-X", "utf8", checker, file],
+    { encoding: "utf8", timeout: 3000, maxBuffer: 64 * 1024, windowsHide: true });
+  if (result.status !== 1 || !result.stdout) return;
+  try {
+    const review = JSON.parse(result.stdout);
+    if (review.status === "review") return review.message;
+  } catch (_) { /* Optional preview only. The saved presentation still requires validation. */ }
+}
+
 function selectedResearchFacts(outline, checked) {
   if (checked?.ok !== true || checked.repair_required
     || String(outline.source_mode || "").trim() !== "public_authoritative_research"
@@ -349,13 +363,14 @@ function main() {
     const checkArgs = [path.join(__dirname, "validate_outline.js"), targetPath, "--report", report, "--repair-flow"];
     if (opts["research-handoff"]) checkArgs.push("--research-handoff", core.resolveArtifactPath(opts["research-handoff"]));
     const check = spawnSync(process.execPath, checkArgs, { encoding: "utf8", maxBuffer: 16 * 1024 * 1024 });
+    const numberReview = outlineNumberReview(targetPath);
     if (check.status !== 0) {
       let hardReport = {};
       try { hardReport = JSON.parse(fs.readFileSync(report, "utf8")); } catch (_error) { hardReport = {}; }
       if (hardReport.repair_required && ["hard_issues", "references"].includes(hardReport.repair_round)) {
         // Non-terminal: one reference correction and one content correction are bounded separately.
         console.log(JSON.stringify({ ok: false, repair_required: true, status: "outline_needs_fixes",
-          attempt: hardReport.attempt, instructions: hardReport.repair_instructions,
+          number_review: numberReview, attempt: hardReport.attempt, instructions: hardReport.repair_instructions,
           repair_round: hardReport.repair_round, validation_stage: hardReport.validation_stage,
           deferred_evidence_checks: hardReport.deferred_evidence_checks || [],
           issues: hardReport.repair_hard_issues, how_to_fix: hardReport.repair_how_to_fix,
@@ -395,7 +410,7 @@ function main() {
       // Non-terminal: one content correction after references resolve; a reference
       // correction does not spend this opportunity. Repeated content failure falls back.
       console.log(JSON.stringify({ ok: false, repair_required: true, status: "outline_needs_fixes",
-        attempt: checked.attempt, instructions: checked.repair_instructions,
+        number_review: numberReview, attempt: checked.attempt, instructions: checked.repair_instructions,
         repair_round: checked.repair_round, validation_stage: checked.validation_stage,
         how_to_fix: checked.repair_how_to_fix, checklist: checked.repair_checklist, report,
         next: `Edit ${path.basename(targetPath)} for every checklist item (one write_file), then re-run this same prepare command.` }));
@@ -473,12 +488,13 @@ function main() {
         "Use a compatible layout with a media slot where the brief calls for an image. Do not return image_plan, acquire_via, image prompts, or file paths. The main workflow owns image acquisition.",
       ].join("\n"),
     };
-    console.log(JSON.stringify({ ok: true, input: out, designer_brief: input.request_file,
+    const handoff = reusable ? "reuse the accepted design" : "Pass designer_task unchanged to sub_agent. Run design_plan.js accept design_input.json after the reply. Do not write the plan yourself.";
+    console.log(JSON.stringify({ ok: true, number_review: numberReview, input: out, designer_brief: input.request_file,
       ...(!reusable ? { designer_task: designerTask } : {}),
       plan: planFile, reusable, research_status: researchStatus,
       ...(checked.auto_degraded ? { auto_degraded: true, degraded: checked.degraded, unverified_claims: checked.unverified_claims,
         disclose: "Tell the user which claims were removed or left unverified." } : {}),
-      next: reusable ? "reuse the accepted design" : "Pass designer_task unchanged to sub_agent. Run design_plan.js accept design_input.json after the reply. Do not write the plan yourself." }));
+      next: numberReview ? `对照原始资料核对 number_review，若有误则修正大纲后重新 prepare。 ${handoff}` : handoff }));
     return;
   }
   if (action === "accept") {

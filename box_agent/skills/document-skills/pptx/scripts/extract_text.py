@@ -37,7 +37,10 @@ def slide_order(zf: zipfile.ZipFile) -> list[str]:
 
 
 def extract_slide_text(zf: zipfile.ZipFile, slide_path: str) -> list[str]:
-    root = ET.fromstring(zf.read(slide_path))
+    return slide_paragraphs(ET.fromstring(zf.read(slide_path)))
+
+
+def slide_paragraphs(root: ET.Element) -> list[str]:
     paragraphs: list[str] = []
     for paragraph in root.findall(".//a:p", NS):
         text = "".join(node.text or "" for node in paragraph.findall(".//a:t", NS)).strip()

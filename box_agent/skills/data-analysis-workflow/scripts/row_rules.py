@@ -57,12 +57,28 @@ def _parse(node, text, fields):
     raise ValueError("Use only fields, numbers, + - * / and ceil, floor, abs, round, min, max")
 
 
+def _literal_bound(node, text):
+    """Only an outer min/max constrains the result of the whole expression."""
+    if not (isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
+            and node.func.id in {"min", "max"} and len(node.args) >= 2):
+        return None
+    values = []
+    for arg in node.args:
+        operand = arg.operand if isinstance(arg, ast.UnaryOp) else arg
+        if isinstance(operand, ast.Constant):
+            values.append(_parse(arg, text, set())({}))
+    if values:
+        return {"lower": str(max(values))} if node.func.id == "max" else {"upper": str(min(values))}
+    return None
+
+
 class RowRules:
     def __init__(self, rules, headers):
         if not rules or len(rules) > 64 or set(rules).intersection(headers):
             raise ValueError("Use 1–64 derived fields distinct from the source headers")
         order = TopologicalSorter()
         self.fields = set()
+        self.bounds = {}
         expressions = {}
         for name, text in rules.items():
             if not name or not isinstance(text, str) or len(text) > 512:
@@ -73,6 +89,8 @@ class RowRules:
                 raise ValueError(f"Rule too complex: {name}")
             names = set()
             expressions[name] = _parse(tree.body, text, names)
+            if bound := _literal_bound(tree.body, text):
+                self.bounds[name] = bound
             if missing := names - rules.keys() - set(headers):
                 raise ValueError(f"{name}: unknown fields {sorted(missing)}")
             self.fields.update(names - rules.keys())

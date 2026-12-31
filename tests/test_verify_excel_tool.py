@@ -379,6 +379,25 @@ def measured(tmp_path, example, verifier, monkeypatch):
     return path, options, values
 
 
+def test_rule_bounds_describe_only_completed_outer_min_max_checks(measured, verifier):
+    _, options, _ = measured
+    rules = verifier.RowRules({
+        "temperature": "min(1.25, -0.5, a + b)",
+        "pressure": "max(a - b, 0)",
+        "net": "max(0, a) * b",
+        "cost": "min(a, b)",
+    }, ["a", "b"])
+    assert rules.bounds == {"temperature": {"upper": "-0.5"}, "pressure": {"lower": "0"}}
+    assert "rule_bounds" not in verifier.verify(options)["business"]
+    options["rules"]["available"] = "max(-1, qty - used)"
+    result = verifier.verify(options)
+    assert result["status"] == "valid"
+    assert result["business"]["rule_bounds"] == {"available": {"lower": "-1"}}
+    options["rules"]["available"] = "max(0, qty - used)"
+    failed = verifier.verify(options)
+    assert failed["status"] != "valid" and "rule_bounds" not in failed["business"]
+
+
 @requires_calc
 @pytest.mark.asyncio
 async def test_summary_reference_hint_reaches_agent_and_clears_after_repair(tmp_path, example):

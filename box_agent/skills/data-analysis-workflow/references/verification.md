@@ -8,6 +8,8 @@ Use `verify_excel` directly on the saved file. For CSV/TSV models, compare to th
  "summary":{"sheet":"Regions","by":"region","sum":["net","due"],"chart":"due"}}
 ```
 
+On a successful row comparison, `business.rule_bounds` reports explicit lower or upper bounds of the supplied rules. Compare them with the notes. A match on the current rows does not prove the saved formulas for other inputs.
+
 If a header was renamed, keep the original CSV, `key`, expressions and grouping fields. Map only renamed fields to their exact saved labels. For example, add `"header_map":{"id":"编号","due":"金额"}` to the request for the detail sheet and `"header_map":{"region":"区域","due":"合计金额"}` inside `summary` for the summary sheet. Each label must identify one distinct column. Unchanged headers need no mapping.
 
 The tool checks every original row by ID, every named formula, grouped sums and the requested chart links. It supports numeric expressions with + - * /, parentheses, ceil, floor, abs, round, min and max. Even with only `path`, it checks structure and attempts formula recalculation on a copy. Read `formula_check` for the result. Supply the rules you can express and independently check only the remaining requirements. Add `preserve` with the original .xlsx for append-only edits.

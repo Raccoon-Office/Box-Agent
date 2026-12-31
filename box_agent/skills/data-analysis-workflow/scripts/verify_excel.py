@@ -357,6 +357,8 @@ def _check_rows(book, calculated, options, charts, issues, review):
               "totals": {name: float(value) for name, value in totals.items()}}
     if facts:
         result["text_key_facts"] = facts
+    if expressions.bounds and not issues and calculated is not None:
+        result["rule_bounds"] = expressions.bounds
     if group:
         sheet, by = book[group["sheet"]], group["by"]
         group_labels = group.get("header_map", {})
@@ -454,6 +456,8 @@ def verify(options):
 
     result = validate_workbook(options["path"], preserve=options.get("preserve"),
                                inspect=inspect, recalculate=_calculation)
+    if result["status"] != "valid" and isinstance(result.get("business"), dict):
+        result["business"].pop("rule_bounds", None)
     if len(result["issues"]) > 8:
         result["issue_count"] = len(result["issues"])
         result["issues"] = result["issues"][:8]
