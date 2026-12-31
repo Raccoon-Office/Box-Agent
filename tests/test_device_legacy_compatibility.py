@@ -203,7 +203,10 @@ async def _exercise_legacy_host(root):
             return history
 
         assert (await probe.request("session/resume", params))["_meta"]["historyRevisionId"]
-        assert replay_frames() == []
+        # Ordinary resume reports the context window without replaying conversation history.
+        usage, = replay_frames()
+        assert usage["sessionUpdate"] == "usage_update"
+        assert 0 < usage["used"] <= usage["size"]
         full = await probe.request("session/load", {**params, "_meta": {"device": {"version": 2}}})
         assert full["_meta"]["replayed"] is True
         load = replay_frames()

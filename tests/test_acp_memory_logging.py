@@ -200,7 +200,7 @@ async def test_prompt_failure_keeps_sanitized_diagnostics_and_releases_reservati
     logger = ACPDebugLogger()
     config = session_config(tmp_path)
     config.agent.memory_backend_type = backend
-    state = SessionState(agent=SimpleNamespace(session_log=None, workspace_dir=tmp_path), config=config)
+    state = SessionState(agent=SimpleNamespace(session_log=None, workspace_dir=tmp_path, tools={}), config=config)
 
     async def fail_prompt(*_):
         try:

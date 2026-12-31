@@ -442,7 +442,7 @@ def test_xlsx_skill_requires_excel_compatibility_validation() -> None:
     assert "Never set `worksheet.auto_filter.ref`" in instructions
     instructions = (XLSX_SKILL_DIR / "references/verification.md").read_text(encoding="utf-8") + instructions
     assert '"$BOX_AGENT_PYTHON" "<Skill Root Directory>/scripts/validate_xlsx.py" <excel_file>' in instructions
-    assert "--expect checks.json" in instructions
+    assert '--expect "$BOX_AGENT_SCRATCH_DIR/checks.json"' in instructions
     assert "--preserve original.xlsx" in instructions
     assert "workbook epoch" in instructions
     assert "openpyxl.load_workbook()" in instructions

@@ -12,8 +12,15 @@ from pptx import Presentation
 from pptx.util import Inches
 import pytest
 
+from scripts.generate_skills_manifest import BUILTIN_SKILL_NAMES
+
 
 SKILLS = Path(__file__).parents[1] / "box_agent/skills"
+DSL = SKILLS / "presentation-design/skills/sn-ppt-dsl/scripts"
+requires_ppt_dsl = pytest.mark.skipif(
+    "sn-ppt-dsl" not in BUILTIN_SKILL_NAMES,
+    reason="This distribution does not ship sn-ppt-dsl",
+)
 NUMBERS = SKILLS / "document-skills/pptx/scripts/check_numbers.py"
 QUICK = SKILLS / "document-skills/pptx/scripts/validate_pptx_package.py"
 WINDOWS = SKILLS / "data-analysis-workflow/scripts/check_windows.py"
@@ -25,6 +32,7 @@ def invoke(tmp_path, *args, rc=0, python=sys.executable):
     return result.stdout
 
 
+@requires_ppt_dsl
 def test_line_chart_review_reports_only_data_wholly_outside_an_explicit_axis(tmp_path):
     from pptx.chart.data import CategoryChartData
     from pptx.enum.chart import XL_CHART_TYPE
@@ -239,6 +247,7 @@ def test_window_receipt_distinguishes_inclusion_from_last_observation_without_a_
     assert empty["ok"] and empty["last_eligible_group"] is None
 
 
+@requires_ppt_dsl
 def test_design_receipt_leads_with_pending_work_and_saved_slide_properties(tmp_path):
     from pptx.dml.color import RGBColor
 
@@ -260,6 +269,7 @@ def test_design_receipt_leads_with_pending_work_and_saved_slide_properties(tmp_p
     assert "background_rgb" not in result["pages"][1] and "delivery_path" not in result
 
 
+@requires_ppt_dsl
 def test_next_inspection_uses_full_risk_images_and_never_reopens_reviewed_pages(monkeypatch):
     monkeypatch.syspath_prepend(str(DSL))
     select = runpy.run_path(str(DSL / "verify.py"))["next_inspection"]
@@ -276,6 +286,7 @@ def test_next_inspection_uses_full_risk_images_and_never_reopens_reviewed_pages(
     assert select(pages[1:], batches)["image_paths"][0] == "/deck/2.jpg"
 
 
+@requires_ppt_dsl
 @pytest.mark.parametrize("preview_source", ["saved", "rendered"])
 def test_review_reopens_only_the_page_with_changed_speaker_notes(tmp_path, monkeypatch, preview_source):
     monkeypatch.syspath_prepend(str(DSL))
