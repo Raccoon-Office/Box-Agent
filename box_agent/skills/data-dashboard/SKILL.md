@@ -53,7 +53,7 @@ keywords: [dashboard, 数据看板, 经营看板, 看板, 仪表盘, 交互式�
 - 每页的图表、数据和 DOM 都能以 `P1`、`P2` 等页面 ID 隔离；
 - 并行生成的收益明确高于子 Agent 启动、重复读取上下文、等待与合并成本。
 
-不要把多个子 Agent 指向同一个 `dashboard.html`。父 Agent 先串行确定页面、数据口径、主题 token、导航和共享交互；再让 **2–3 个**子 Agent 并行写各自独占的 `drafts/P*.json`。在每个委派的 `task` 中写明唯一的 fragment 输出路径。父 Agent 不得把 fragment 正文读回后用模型拼接，而应运行 `scripts/merge_dashboard_fragments.js` 生成唯一的最终 HTML。
+不要把多个子 Agent 指向同一个 `dashboard.html`。父 Agent 先串行确定页面、数据口径、主题 token、导航和共享交互；再让 **2–3 个**子 Agent 并行写各自独占的 `drafts/P*.json`。在每个委派的 `task` 中写明唯一的 fragment 输出路径。只传当前工具支持的字段。若旧版工具提供 `write_scope`，还须把该文件相对会话目录的路径放入 `write_scope`，每个子任务只授权自己的一个文件。父 Agent 不得把 fragment 正文读回后用模型拼接，而应运行 `scripts/merge_dashboard_fragments.js` 生成唯一的最终 HTML。
 
 父 Agent 先写 `drafts/dashboard-contract.json`：
 
