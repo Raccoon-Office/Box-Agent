@@ -6,6 +6,7 @@ from hashlib import sha256
 from pathlib import Path
 import re
 import stat
+from threading import Event
 from typing import Any
 from urllib.parse import unquote, urlsplit
 
@@ -15,7 +16,7 @@ from .tools.safety import validate_path_in_workspace
 def normalize_file_inputs(
     prompt: list[Any], workspace_dir: str | Path, permission_engine=None,
     *, allow_full_access: bool = False, attachment_grants=None,
-    resolved_paths: dict[str, str] | None = None,
+    resolved_paths: dict[str, str] | None = None, stopped: Event | None = None,
 ) -> list[dict[str, Any]]:
     """Validate all links before accepting input; tools recheck access when reading.
 
@@ -31,6 +32,8 @@ def normalize_file_inputs(
     if len(links) > 520:
         raise ValueError("INVALID_INPUT_RESOURCE:too_many_files")
     for block in links:
+        if stopped is not None and stopped.is_set():
+            raise ValueError("INVALID_INPUT_RESOURCE:cancelled")
         uri, name = block.get("uri"), block.get("name")
         if (not isinstance(uri, str) or not uri or len(uri) > 16_384
                 or not isinstance(name, str) or not name.strip() or len(name) > 1024
@@ -85,6 +88,8 @@ def normalize_file_inputs(
                 if not decision.allowed:
                     raise ValueError("permission_denied")
             # Stream the version without loading file bodies into the prompt.
+            if stopped is not None and stopped.is_set():
+                raise ValueError("cancelled")
             with path.open("rb") as stream:
                 before = os.fstat(stream.fileno())
                 if not stat.S_ISREG(before.st_mode) or before.st_nlink != info.st_nlink:
@@ -95,7 +100,12 @@ def normalize_file_inputs(
                             or (opened.st_dev, opened.st_ino) != (before.st_dev, before.st_ino)):
                         raise ValueError("invalid_file_identity")
                 digest = sha256()
-                for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+                while True:
+                    if stopped is not None and stopped.is_set():
+                        raise ValueError("cancelled")
+                    chunk = stream.read(1024 * 1024)
+                    if not chunk:
+                        break
                     digest.update(chunk)
                 after = os.fstat(stream.fileno())
                 current = path.lstat()

@@ -2,10 +2,14 @@
 
 from __future__ import annotations
 
+import asyncio
 import base64
+from concurrent.futures import Future
+from contextvars import copy_context
 from copy import deepcopy
 from hashlib import sha256
 from pathlib import Path
+from threading import BoundedSemaphore, Event, Thread
 from typing import Any
 from uuid import uuid4
 
@@ -14,9 +18,64 @@ from .input_images import MAX_INPUT_IMAGES
 from .input_resources import normalize_file_inputs
 
 
+_READ_SLOTS = BoundedSemaphore(8)
+_READ_TIMEOUT = 60.0
+
+
+async def prepare_file_input(
+    value: UserInput, workspace_dir: str | Path, permission_engine, *, cancelled: asyncio.Event,
+    attachment_grants, allow_full_access: bool,
+) -> tuple[dict[str, Any], list[dict[str, Any]]] | None:
+    """Only compute input facts here. The session owner publishes them after admission."""
+    # A blocked OS read can outlive cancellation. Keep it off the session log
+    # and protocol executors, and hold its slot until the worker actually exits.
+    slots = _READ_SLOTS
+    if not slots.acquire(blocking=False):
+        raise ValueError("INVALID_INPUT_RESOURCE:busy")
+    pending = Future()
+    stopped = Event()
+    context = copy_context()
+
+    def read():
+        try:
+            if pending.set_running_or_notify_cancel():
+                pending.set_result(context.run(
+                    prepare_user_input, value, workspace_dir, permission_engine,
+                    attachment_grants=attachment_grants, allow_full_access=allow_full_access,
+                    stopped=stopped,
+                ))
+        except BaseException as exc:
+            pending.set_exception(exc)
+        finally:
+            slots.release()
+
+    try:
+        Thread(target=read, name="attachment-read", daemon=True).start()
+    except RuntimeError:
+        slots.release()
+        raise
+    worker = asyncio.wrap_future(pending)
+    stop = asyncio.create_task(cancelled.wait())
+    try:
+        await asyncio.wait((worker, stop), timeout=_READ_TIMEOUT, return_when=asyncio.FIRST_COMPLETED)
+        if cancelled.is_set():
+            return None
+        if not worker.done():
+            raise ValueError("INVALID_INPUT_RESOURCE:timeout")
+        return worker.result()
+    finally:
+        stopped.set()
+        stop.cancel()
+        if not worker.done():
+            worker.cancel()
+        elif not worker.cancelled():
+            worker.exception()  # Cancellation may race a failed read.
+
+
 def prepare_user_input(
     value: str | UserInput, workspace_dir: str | Path, permission_engine=None,
     *, local_reply: str | None = None, allow_full_access: bool = False, attachment_grants=None,
+    stopped: Event | None = None,
 ) -> tuple[dict[str, Any], list[dict[str, Any]]]:
     value = UserInput.text(value) if isinstance(value, str) else value
     if not isinstance(value, UserInput):
@@ -32,7 +91,7 @@ def prepare_user_input(
     resolved_paths: dict[str, str] = {}
     files = normalize_file_inputs(list(value.blocks), workspace_dir, permission_engine,
                                  allow_full_access=allow_full_access, attachment_grants=attachment_grants,
-                                 resolved_paths=resolved_paths)
+                                 resolved_paths=resolved_paths, stopped=stopped)
     if sum(block["type"] == "image" for block in value.blocks) + sum(
         item.get("mimeType", "").startswith("image/") for item in files
     ) > MAX_INPUT_IMAGES:

@@ -49,7 +49,7 @@ from .kernel.ports import KernelServices
 from .injections import InjectionManager
 from .runtime import run_agent_loop
 from .schema import Message
-from .session_log import SessionLog, SessionLogReplayError, run_session_write
+from .session_log import SessionLog, SessionLogReplayError, run_session_io, run_session_write
 from .session_projection import SessionProjection
 from .tool_interface import DEFAULT_TOOL_INTERFACE, SUPPORTED_TOOL_INTERFACES, discovery_guidance, is_tool_catalog
 from .tools.base import Tool, ToolResult, build_tool_name_index
@@ -1089,7 +1089,8 @@ class Agent:
         # Text references are rechecked at projection and dispatch. Only images
         # need file access here, before invoking the image tool on a queued input.
         unavailable: list[str] = []
-        verify_input_versions(
+        await run_session_io(
+            verify_input_versions,
             [item for item in record["context"]["files"] if item["path"] in paths],
             self.workspace_dir, getattr(self, "_input_permission_engine", None),
             attachment_grants=getattr(self, "_input_attachment_grants", None),

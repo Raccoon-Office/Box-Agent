@@ -170,6 +170,117 @@ def link(path):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("action", ["prompt", "supplement", "withdraw", "finish"])
+async def test_slow_attachment_does_not_block_peer_or_cancel(tmp_path, monkeypatch, injection_connection, action):
+    import asyncio
+    from pathlib import Path
+    from threading import Event
+
+    host, llm, client, _ = injection_connection
+    await client.send_request("initialize", {"protocolVersion": 1, "clientCapabilities": {}})
+
+    async def session(name):
+        result = await client.send_request("session/new", {"cwd": str(tmp_path / name), "mcpServers": []})
+        return result["sessionId"]
+
+    sid, peer = await session("first"), await session("peer")
+    state = host._sessions[sid]
+    text = [{"type": "text", "text": "continue"}]
+    supplement = action != "prompt"
+    if supplement:
+        running = asyncio.create_task(client.send_request("session/prompt", {"sessionId": sid, "prompt": text}))
+        await asyncio.wait_for(llm.started.wait(), 5)
+    else:
+        llm.release.set()
+    source = (tmp_path / "contract.docx").resolve()
+    source.write_bytes(b"original")
+    entered, release, returned = Event(), Event(), Event()
+    original = Path.open
+
+    def slow_open(path, *args, **kwargs):
+        if path == source:
+            entered.set()
+            release.wait(6)
+            returned.set()
+        return original(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", slow_open)
+    payload = {"sessionId": sid, "prompt": [link(source)], "_meta": {"attachment_file_grants": [str(source)]}}
+    if supplement:
+        payload["injectionId"] = "slow"
+    request = asyncio.create_task(client.send_request("_inject" if supplement else "session/prompt", payload))
+    try:
+        assert await asyncio.to_thread(entered.wait, 5)
+        result = await asyncio.wait_for(client.send_request("session/prompt", {"sessionId": peer, "prompt": text}), 4)
+        assert result["stopReason"] == "end_turn"
+        assert not returned.is_set()
+        if action == "withdraw":
+            assert (await client.send_request("_cancel_inject", {"sessionId": sid, "injectionId": "slow"}))["ok"]
+            assert (await asyncio.wait_for(request, 3))["status"] == "cancelled"
+            assert (await client.send_request("_inject", payload))["deduplicated"]
+            llm.release.set()
+            assert (await asyncio.wait_for(running, 3))["stopReason"] == "end_turn"
+        elif action == "finish":
+            llm.release.set()
+            assert (await asyncio.wait_for(running, 3))["stopReason"] == "end_turn"
+            assert (await asyncio.wait_for(request, 3))["error"] == "no_active_turn"
+        else:
+            await client.send_notification("session/cancel", {"sessionId": sid})
+            response = await asyncio.wait_for(request, 3)
+            if supplement:
+                assert response.get("error") == "no_active_turn"
+                response = await asyncio.wait_for(running, 3)
+            assert response["stopReason"] == "cancelled"
+        assert not returned.is_set()
+    finally:
+        release.set()
+        llm.release.set()
+    assert await asyncio.to_thread(returned.wait, 2)
+    assert not state.grant_store.has_attachment_file_grant(source)
+    assert state.inject_queue.empty()
+    assert (await client.send_request("session/prompt", {"sessionId": sid, "prompt": text}))["stopReason"] == "end_turn"
+    assert source.name not in str(llm.requests)
+
+
+@pytest.mark.asyncio
+async def test_attachment_timeout_keeps_slot_until_read_exits_and_allows_retry(tmp_path, monkeypatch):
+    import asyncio
+    from threading import BoundedSemaphore, Event
+    from box_agent import input_preparation
+
+    source = tmp_path / "contract.docx"
+    source.write_bytes(b"sample")
+    host = adapter(tmp_path, CaptureLLM())
+    sid = (await host.new_session(str(tmp_path))).session_id
+    entered, release = Event(), Event()
+    slots = BoundedSemaphore(1)
+    original = input_preparation.prepare_user_input
+
+    def delayed(*args, **kwargs):
+        entered.set()
+        release.wait(5)
+        return original(*args, **kwargs)
+
+    try:
+        with monkeypatch.context() as patch:
+            patch.setattr(input_preparation, "_READ_TIMEOUT", 0.2)
+            patch.setattr(input_preparation, "_READ_SLOTS", slots)
+            patch.setattr(input_preparation, "prepare_user_input", delayed)
+            with pytest.raises(ValueError, match="INVALID_INPUT_RESOURCE:timeout"):
+                await host.prompt(sid, [link(source)], turnId="retry")
+            assert entered.is_set()
+            with pytest.raises(ValueError, match="INVALID_INPUT_RESOURCE:busy"):
+                await host.prompt(sid, [link(source)], turnId="retry")
+            release.set()
+            assert await asyncio.to_thread(slots.acquire, timeout=2)
+            slots.release()
+        assert (await host.prompt(sid, [link(source)], turnId="retry")).stop_reason == "end_turn"
+    finally:
+        release.set()
+        await host.aclose()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("structured", [False, True], ids=["text", "structured"])
 @pytest.mark.parametrize("language", ["zh", "en", "ja"])
 async def test_injected_policy_reply_keeps_original_out_of_model_memory_and_compaction(

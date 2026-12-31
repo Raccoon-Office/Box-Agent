@@ -152,16 +152,11 @@ class InjectionStatus(Enum):
     DISCARDED = "discarded"
 
 
-def submit_user_input(value, *, agent, queue, active=True, local_reply=None, permission_engine=None,
-                      attachment_grants=None):
-    """Prepare once, with receipt lookup before touching mutable resources."""
-    from .api.input import UserInput
-    from .input_preparation import prepare_user_input
-
-    value = UserInput.text(value) if isinstance(value, str) else value
-    if not isinstance(value, UserInput):
-        raise TypeError("input must be a string or UserInput")
-    identifier = value.input_id or str(uuid4())
+def input_receipt(value, agent, queue):
+    """Check replay before reading files, and again before publishing delayed input."""
+    identifier = value.input_id
+    if not identifier:
+        return None
     fingerprint = value.fingerprint()
     receipt = queue.receipt(identifier, fingerprint)
     if receipt is None:
@@ -175,6 +170,22 @@ def submit_user_input(value, *, agent, queue, active=True, local_reply=None, per
                 break
     if receipt is not None:
         return {"ok": True, "injectionId": identifier, "deduplicated": True, "status": receipt.value}
+    return None
+
+
+def submit_user_input(value, *, agent, queue, active=True, local_reply=None, permission_engine=None,
+                      attachment_grants=None, prepared=None):
+    """Prepare once, with receipt lookup before touching mutable resources."""
+    from .api.input import UserInput
+    from .input_preparation import prepare_user_input
+
+    value = UserInput.text(value) if isinstance(value, str) else value
+    if not isinstance(value, UserInput):
+        raise TypeError("input must be a string or UserInput")
+    receipt = input_receipt(value, agent, queue)
+    if receipt is not None:
+        return receipt
+    identifier = value.input_id or str(uuid4())
     if not active:
         raise ValueError("no_active_turn")
     if not value.user_text and not any(block["type"] != "text" for block in value.blocks):
@@ -183,9 +194,10 @@ def submit_user_input(value, *, agent, queue, active=True, local_reply=None, per
         permission_engine = getattr(agent, "_input_permission_engine", None)
     if attachment_grants is None:
         attachment_grants = getattr(agent, "_input_attachment_grants", None)
-    record, images = prepare_user_input(value, agent.workspace_dir, permission_engine,
-                                       local_reply=local_reply, attachment_grants=attachment_grants,
-                                       allow_full_access=getattr(agent, "_input_allow_full_access", False))
+    record, images = prepared or prepare_user_input(
+        value, agent.workspace_dir, permission_engine, local_reply=local_reply,
+        attachment_grants=attachment_grants, allow_full_access=getattr(agent, "_input_allow_full_access", False),
+    )
     record.update(id=identifier, kind="user_supplement")
     queue.submit(MessageInjection(InjectionKind.USER_SUPPLEMENT, value.user_text,
                                   identifier, input_facts=record, input_images=tuple(images)))
@@ -318,6 +330,11 @@ class InjectionManager(asyncio.Queue[Any]):
             self._statuses[injection.injection_id] = InjectionStatus.TAKEN
         self._after_removal()
         return item
+
+    def cancel_preparation(self, value) -> None:
+        """Keep retries of a withdrawn attachment from submitting it again."""
+        self._inputs[value.input_id] = value.fingerprint()
+        self._statuses[value.input_id] = InjectionStatus.CANCELLED
 
     def cancel(self, injection_id: str) -> bool:
         """Cancel pending input without forgetting already consumed IDs."""
