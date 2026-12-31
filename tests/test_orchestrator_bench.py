@@ -200,7 +200,7 @@ async def test_offline_cli_batch(tmp_path, monkeypatch):
     defaults = bench.parse_args(["--output", str(tmp_path)])
     assert defaults.groups == list(bench.GROUPS) and defaults.tasks == list(bench.TASKS)
     assert (defaults.repeats, defaults.concurrency, defaults.duration_scale, defaults.timeout) == (2, 2, 1., 120)
-    monkeypatch.setattr(bench, "clients", lambda *_: (Script(), Script(bench.OTHER)))
+    monkeypatch.setattr(bench, "clients", lambda *_: (Script(), Script(bench.OTHER), None))
     args = bench.parse_args(["--output", str(tmp_path), "--groups", "orch_same_ack,orch_same_noack",
                              "--tasks", "S1_short_read", "--repeats", "1", "--duration-scale", ".02"])
     await bench.run(args)
@@ -277,7 +277,8 @@ async def test_main_model_overrides(tmp_path, monkeypatch):
             bench.clients(bench.parse_args(argv), stack)
         args = bench.parse_args(argv + ["--api-base", "https://gateway.invalid/v1", "--model", "test/model",
                                         "--api-key-env", "BENCH_API_KEY", "--reasoning-effort", "high"])
-        main, other = bench.clients(args, stack)
+        main, other, root = bench.clients(args, stack)
+        assert root is None
         assert other is None
         assert main.model == "test/model" and main.api_base == "https://gateway.invalid/v1"
         assert main.api_key == "dummy-override" and main.auth_file is None
@@ -294,3 +295,68 @@ async def test_missing_bench_key(tmp_path, monkeypatch, value):
     async with AsyncExitStack() as stack:
         with pytest.raises(ValueError, match="BENCH_API_KEY.*missing or empty"):
             bench.clients(args, stack)
+
+
+@pytest.mark.parametrize("group", ["classic_full", "orch_same_ack", "orch_same_noack"])
+async def test_root_override_routing(tmp_path, monkeypatch, group):
+    (tmp_path / "config.yaml").write_text("api_key: dummy-main\nprovider: openai\n")
+    monkeypatch.setenv("ROOT_KEY", "dummy-root")
+    args = bench.parse_args(["--config-dir", str(tmp_path), "--output", str(tmp_path / "out"),
+                             "--groups", group, "--model", "executor", "--root-model", "planner",
+                             "--root-api-base", "https://root.invalid", "--root-api-key-env", "ROOT_KEY",
+                             "--root-reasoning-effort", "high"])
+    seen = set()
+    script = Script(fault="nested")
+
+    def generate(self, messages, tools, **kwargs):
+        scope = bench.CURRENT.get()
+        seen.add((scope.role.value if scope else "classic", self.model))
+        return script.generate_stream(messages, tools, **kwargs)
+
+    monkeypatch.setattr(bench.LLMClient, "generate_stream", generate)
+    async with AsyncExitStack() as stack:
+        main, _, root = bench.clients(args, stack)
+        assert root.api_key == "dummy-root" and root.auth_file is None
+        assert root.api_base == args.root_api_base and root.reasoning_effort == "high"
+        assert main.api_key == "dummy-main"
+        with bench.recording():
+            row = await bench.trial(tmp_path, group, "S1_short_read", 0, main, root_client=root,
+                                    duration_scale=.02, timeout=10)
+    assert row["ok"], row
+    if group == "classic_full":
+        assert seen == {("classic", "executor")}
+        assert row["models_used"] == ["executor"]
+    else:
+        assert seen == {("orchestrator", "planner"), ("worker", "executor"), ("specialist", "executor")}
+        assert row["models_used"] == ["executor", "planner"]
+        models = bench.BenchModels(root, main)
+        assert models.choose("worker", "primary") == models.choose("specialist", "primary") == "worker"
+
+
+@pytest.mark.parametrize("value", [None, "", "  "])
+async def test_missing_root_key(tmp_path, monkeypatch, value):
+    monkeypatch.delenv("ROOT_KEY", raising=False)
+    if value is not None:
+        monkeypatch.setenv("ROOT_KEY", value)
+    args = bench.parse_args(["--output", str(tmp_path), "--root-api-key-env", "ROOT_KEY"])
+    with pytest.raises(ValueError, match="--root-api-key-env: 'ROOT_KEY' is missing or empty"):
+        await bench.run(args)
+
+
+@pytest.mark.parametrize("flag,value", [("--root-model", "planner"), ("--root-reasoning-effort", "low"),
+                                        ("--root-api-base", "https://root.invalid"), ("--root-api-key-env", "ROOT_KEY")])
+async def test_single_root_override_inherits_and_closes(tmp_path, monkeypatch, flag, value):
+    (tmp_path / "config.yaml").write_text("api_key: dummy-main\nprovider: openai\napi_base: https://main.invalid\n")
+    monkeypatch.setenv("ROOT_KEY", "dummy-root")
+    args = bench.parse_args(["--config-dir", str(tmp_path), "--output", str(tmp_path), "--model", "executor",
+                             "--groups", "orch_same_ack", "--reasoning-effort", "high", flag, value])
+    close = AsyncMock()
+    monkeypatch.setattr(bench.LLMClient, "aclose", close)
+    async with AsyncExitStack() as stack:
+        main, _, root = bench.clients(args, stack)
+        assert root is not main
+        assert root.model == (args.root_model or main.model)
+        assert root.api_base == (args.root_api_base or main.api_base)
+        assert root.reasoning_effort == (args.root_reasoning_effort or main.reasoning_effort)
+        assert root.api_key == ("dummy-root" if args.root_api_key_env else main.api_key)
+    assert close.await_count == 2

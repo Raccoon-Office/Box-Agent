@@ -56,7 +56,9 @@ from box_agent.tools.setup import add_workspace_tools, await_mcp_tools, initiali
 from box_agent.tools.skill_loader import SkillSelector, move_skill_slot_to_end
 from box_agent.tools.skill_scratch import acleanup_skill_scratch_dir
 from box_agent.tools.skill_tool import create_skill_tools
-from scripts.bench_orchestrator import BenchTrace, Case, add_model_args, model_overrides, orchestrated
+from scripts.bench_orchestrator import (
+    BenchModels, BenchTrace, Case, add_model_args, model_overrides, open_clients, orchestrated, root_meter,
+)
 from scripts.probe_orchestrator import CURRENT, Meter, recording
 
 CONFIG_DIR = Path("/Users/wangbo4/Library/Application Support/office-raccoon/agent/config")
@@ -555,6 +557,20 @@ def make_client(cfg):
     )
 
 
+def redact_session_logs(stack, secrets):
+    encode = session_log._encode_record
+    masked = [json.dumps(key, ensure_ascii=False)[1:-1].encode()
+              for key in sorted(set(filter(None, secrets)), key=len, reverse=True)]
+
+    def encode_redacted(record):
+        encoded = encode(record)
+        for key in masked:
+            encoded = encoded.replace(key, b"[REDACTED]")
+        return encoded
+
+    stack.enter_context(patch.object(session_log, "_encode_record", encode_redacted))
+
+
 async def setup_batch(args, stack, *, secrets=None):
     # MCP connections and server registrations are process-wide. Load once, before
     # starting concurrent trials. The explicit host path bypasses managed bootstrap.
@@ -585,8 +601,6 @@ async def setup_batch(args, stack, *, secrets=None):
     cfg = config.llm.model_copy(update=overrides)
     # Keep the original key masked even after replacing config.llm.
     keys = {config.llm.api_key, cfg.api_key, config.image_generation.api_key}
-    if secrets is not None:
-        secrets.extend(sorted(keys - {""}, key=len, reverse=True))
     if overrides:
         config.llm = cfg
         if "box-agent-web-extract" in selected:
@@ -602,19 +616,13 @@ async def setup_batch(args, stack, *, secrets=None):
             server = selected["box-agent-web-extract"]
             server["env"] = {**(server.get("env") or {}), "BOX_AGENT_HOME": str(home)}
     mcp.write_text(json.dumps({"mcpServers": selected}), encoding="utf-8")
-    client = make_client(cfg)
-    stack.push_async_callback(client.aclose)
-    if args.reasoning_effort is not None:
-        client = client.for_reasoning_effort(args.reasoning_effort)
-    if overrides and cfg.api_key:
-        # Cover all concurrent root and child writers before the first disk write.
-        encode = session_log._encode_record
-        masked = json.dumps(cfg.api_key, ensure_ascii=False)[1:-1].encode()
-
-        def encode_redacted(record):
-            return encode(record).replace(masked, b"[REDACTED]")
-
-        stack.enter_context(patch.object(session_log, "_encode_record", encode_redacted))
+    client, root_client = open_clients(args, stack, cfg, make_client)
+    if root_client is not None:
+        keys.add(root_client.api_key)
+    if secrets is not None:
+        secrets.extend(sorted(filter(None, keys), key=len, reverse=True))
+    if overrides or root_client is not None:
+        redact_session_logs(stack, keys)
     stack.push_async_callback(cleanup_mcp_connections)
     tools, _, mcp_task, _ = await initialize_base_tools(config, output=lambda *_: None, llm=client)
     merge_mcp_tools(tools, await await_mcp_tools(mcp_task))
@@ -626,7 +634,7 @@ async def setup_batch(args, stack, *, secrets=None):
         missing = {"managed_browser_navigate", "managed_browser_take_screenshot"} - isolated
         if missing:
             raise RuntimeError("Missing isolated Playwright tools: " + ", ".join(sorted(missing)))
-    return config, client, tools
+    return config, client, tools, root_client
 
 
 async def catalog(folder, config, base_tools, child, log, stack, question):
@@ -783,7 +791,7 @@ async def idle_watchdog(trace, seconds):
         raise
 
 
-async def trial(args, group, task_id, folder, config, client, base_tools, secrets):
+async def trial(args, group, task_id, folder, config, client, base_tools, secrets, root_client=None):
     history = folder.parent / "session_logs"
     trace_file = folder.parent / "trace.json"
     stale = [path for path in (folder, history, trace_file) if path.exists()]
@@ -800,7 +808,7 @@ async def trial(args, group, task_id, folder, config, client, base_tools, secret
     trace = ComplexTrace(case)
     # In orchestration mode CURRENT identifies worker/specialist calls even
     # with a single primary client. Classic sub_agent needs a separate meter.
-    main, child = Meter(client, trace, "root"), Meter(client, trace, "worker")
+    main, child = root_meter(group, client, root_client, trace), Meter(client, trace, "worker")
     session = None
     try:
         async with AsyncExitStack() as stack:
@@ -822,7 +830,8 @@ async def trial(args, group, task_id, folder, config, client, base_tools, secret
                     else:
                         budget, batch_timeout = orchestration_limits(config)
                         session = OrchestrationSession(
-                            models=WorkerModels(main), catalog=tools, workspace=folder, log=log,
+                            models=BenchModels(main, child) if root_client is not None else WorkerModels(main),
+                            catalog=tools, workspace=folder, log=log,
                             interactive=False, capacity=config.agent.max_parallel_tools, auto_ack_dispatches=True,
                             max_steps=config.agent.max_steps, config=config, skill_runtime_context=runtime,
                             budget=budget, batch_timeout=batch_timeout,
@@ -860,6 +869,7 @@ def save(path, data):
 
 
 async def run(args):
+    model_overrides(args, root=True)
     output = args.output.resolve()
     output.mkdir(mode=0o700, parents=True, exist_ok=True)
     slots = asyncio.Semaphore(args.concurrency)
@@ -874,7 +884,7 @@ async def run(args):
 
     async def once(key, path):
         async with slots:
-            row = await trial(args, *key, path.parent / "workspace", config, client, tools, secrets)
+            row = await trial(args, *key, path.parent / "workspace", config, client, tools, secrets, root_client)
             save(path, row)
             rows[key] = row
             print(*key, row["ok"], row["failure_reason"], round(row["total_s"], 2), row["total_tokens"], flush=True)
@@ -882,7 +892,7 @@ async def run(args):
     if pending:
         async with AsyncExitStack() as stack:
             secrets = []
-            config, client, tools = await setup_batch(args, stack, secrets=secrets)
+            config, client, tools, root_client = await setup_batch(args, stack, secrets=secrets)
             with recording():
                 async with asyncio.TaskGroup() as batch:
                     for key, path in pending:

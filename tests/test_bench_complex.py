@@ -481,7 +481,7 @@ async def test_playwright_optional_but_requires_isolated_tools_when_configured(o
     del data["mcpServers"]["playwright"]
     config_file.write_text(json.dumps(data))
     async with AsyncExitStack() as stack:
-        config, _, _ = await bench.setup_batch(args, stack)
+        config, _, _, _ = await bench.setup_batch(args, stack)
         assert config.tools.mcp.playwright_per_session_context is True
         assert "playwright" not in calls[-1]["mcpServers"]
 
@@ -849,7 +849,9 @@ async def test_trace_survives_trial_interruption(offline, monkeypatch, stage):
 
 
 async def test_web_extract_uses_isolated_model_overrides(offline, monkeypatch):
-    defaults, script, calls = offline
+    from box_agent import LLMClient
+
+    defaults, _, calls = offline
     source = defaults.config_dir / "config.yaml"
     source.write_text(source.read_text() + "auth_file: /old/auth.json\n")
     original = source.read_bytes()
@@ -857,9 +859,13 @@ async def test_web_extract_uses_isolated_model_overrides(offline, monkeypatch):
     args = bench.parse_args(["--output", str(defaults.output), "--config-dir", str(defaults.config_dir),
                              "--api-base", "https://gateway.invalid/v1", "--model", "test/model",
                              "--api-key-env", "BENCH_API_KEY"])
-    script.model = args.model
+    args.root_model = "planner"
+    args.root_api_key_env = "ROOT_KEY"
+    monkeypatch.setenv("ROOT_KEY", "dummy-planner")
+    monkeypatch.setattr(bench, "LLMClient", LLMClient)
     async with AsyncExitStack() as stack:
-        config, _, _ = await bench.setup_batch(args, stack)
+        config, _, _, root = await bench.setup_batch(args, stack)
+        assert root.model == "planner" and root.api_key == "dummy-planner"
         expected = dict(api_base=args.api_base, model=args.model, api_key="dummy-override", provider="openai")
         assert config.llm.model_dump(include=set(expected)) == expected
         assert config.llm.auth_file is None
@@ -926,4 +932,54 @@ async def test_missing_bench_key(tmp_path, monkeypatch, value):
     args = bench.parse_args(["--output", str(tmp_path), "--config-dir", str(tmp_path),
                              "--api-key-env", "BENCH_API_KEY"])
     with pytest.raises(ValueError, match="BENCH_API_KEY.*missing or empty"):
+        await bench.run(args)
+
+
+async def test_root_override_nested_and_redaction(offline, monkeypatch):
+    from box_agent import LLMClient
+
+    defaults, _, _ = offline
+    monkeypatch.setenv("ROOT_KEY", "dummy-secret-value-root")
+    args = bench.parse_args(["--output", str(defaults.output), "--config-dir", str(defaults.config_dir),
+                             "--groups", "orch_same_ack", "--tasks", "FS_Q84_QRCode", "--timeout", "10",
+                             "--root-model", "planner", "--root-api-base", "https://root.invalid",
+                             "--root-api-key-env", "ROOT_KEY", "--root-reasoning-effort", "high"])
+    seen = set()
+
+    async def delegate(self, messages, tools, **kwargs):
+        scope = CURRENT.get()
+        seen.add((scope.role.value, self.model, self.api_base))
+        calls = []
+        if scope.role.child and current(messages).source != "runtime" and not any(m.role == "tool" for m in messages):
+            calls = [call("dispatch_worker", task="diagnose", model_alias="primary")]
+        if not calls:
+            yield StreamEvent(type="text", delta="echo dummy-secret-value-root")
+        yield StreamEvent(type="finish", finish_reason="tool_calls" if calls else "stop", tool_calls=calls)
+
+    before = []
+    clean_logs = bench.clean_logs
+
+    def inspect(history, secrets):
+        before.extend(p.read_text() for p in history.rglob("session.jsonl"))
+        clean_logs(history, secrets)
+
+    monkeypatch.setattr(bench, "clean_logs", inspect)
+    monkeypatch.setattr(bench, "LLMClient", LLMClient)
+    monkeypatch.setattr(LLMClient, "generate_stream", delegate)
+    await bench.run(args)
+    assert seen == {("orchestrator", "planner", args.root_api_base),
+                    ("worker", "offline-model", "https://example.invalid"),
+                    ("specialist", "offline-model", "https://example.invalid")}
+    directory = args.output / "orch_same_ack-FS_Q84_QRCode"
+    assert json.loads((directory / "result.json").read_text())["models_used"] == ["offline-model", "planner"]
+    assert len(before) == 3
+    for text in [*before, (directory / "trace.json").read_text(), (directory / "result.json").read_text()]:
+        assert "echo [REDACTED]" in text and "dummy-secret-value" not in text and "[REDACTED]-root" not in text
+
+
+async def test_missing_root_key(offline, monkeypatch):
+    args, _, _ = offline
+    args.root_api_key_env = "ROOT_KEY"
+    monkeypatch.delenv("ROOT_KEY", raising=False)
+    with pytest.raises(ValueError, match="ROOT_KEY.*missing or empty"):
         await bench.run(args)

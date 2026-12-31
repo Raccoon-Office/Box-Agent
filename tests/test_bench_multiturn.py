@@ -707,3 +707,55 @@ async def test_real_background_scored_before_cleanup(offline, monkeypatch):
     assert job["job_id"] and job["job_status"] == "completed"
     assert trace["tool_events"][0]["success"]
     assert row["finished_at"] and (row["deleted_after_finish"] or not row["final_clean"])
+
+
+async def test_root_routing_redaction_and_resume(offline, monkeypatch):
+    defaults, worker, _ = offline
+    secret = uuid4().hex
+    monkeypatch.setenv("ROOT_KEY", secret)
+    args = b.parse_args(["--config-dir", str(defaults.config_dir), "--output", str(defaults.output),
+                         "--no-playwright", "--tasks", TASKS[0], "--groups", "orch_same_ack",
+                         "--root-model", "planner", "--root-api-base", "https://root.invalid",
+                         "--root-api-key-env", "ROOT_KEY", "--root-reasoning-effort", "high",
+                         "--timeout", "10", "--max-steps", "6"])
+    roots = []
+
+    def make_client(cfg):
+        if cfg.model == "offline":
+            return worker
+        assert cfg.api_base == args.root_api_base and cfg.auth_file is None and cfg.api_key == secret
+        root = MockLLM("echo " + secret)
+        root.model, root.api_key = cfg.model, cfg.api_key
+        root.for_reasoning_effort = lambda effort: root if effort == "high" else pytest.fail(effort)
+        roots.append(root)
+        return root
+
+    monkeypatch.setattr(b.base, "make_client", make_client)
+    await b.run(args)
+    directory = args.output / ("orch_same_ack-" + TASKS[0])
+    row = b.read_json(directory / "result.json")
+    assert row["ok"] and row["models_used"] == ["offline", "planner"]
+    assert {role for _, role, _ in roots[0].calls} == {"root"}
+    assert {role for _, role, _ in worker.calls} == {"worker"}
+    logs = "".join(p.read_text() for p in (directory / "session_logs").rglob("*.jsonl"))
+    for text in [logs, (directory / "trace.json").read_text(), (directory / "result.json").read_text()]:
+        assert secret not in text and "echo [REDACTED]" in text
+    await b.run(args)
+    assert len(roots) == 1
+    llm = b.base.Config.from_yaml(args.config_dir / "config.yaml").llm
+    key = (args.groups[0], args.tasks[0])
+    for field, value in [("root_api_base", "https://another.invalid"), ("root_reasoning_effort", "low")]:
+        with monkeypatch.context() as patch:
+            patch.setattr(args, field, value)
+            assert b.fingerprint(args, key, llm) != row["config_fingerprint"]
+    with monkeypatch.context() as patch:
+        patch.setenv("ROOT_KEY", uuid4().hex)
+        assert b.fingerprint(args, key, llm) == row["config_fingerprint"]
+    args.root_model = "planner-2"
+    await b.run(args)
+    changed = b.read_json(directory / "result.json")
+    assert len(roots) == 2 and changed["config_fingerprint"] != row["config_fingerprint"]
+    assert changed["models_used"] == ["offline", "planner-2"]
+    monkeypatch.delenv("ROOT_KEY")
+    with pytest.raises(ValueError, match="ROOT_KEY.*missing or empty"):
+        await b.run(args)

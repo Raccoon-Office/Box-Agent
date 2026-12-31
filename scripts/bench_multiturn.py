@@ -951,7 +951,7 @@ async def exercise(args, task, folder, truth, trace, main, config, tools, prompt
         await score(turn, before)
 
 
-async def trial(args, group, task, folder, config, client, base_tools, secrets):
+async def trial(args, group, task, folder, config, client, base_tools, secrets, root_client=None):
     directory = folder.parent
     history = directory/"session_logs"
     stale = [p for p in (folder, history, directory/"markers", directory/"started", directory/"trace.json", directory/"result.json")
@@ -964,7 +964,7 @@ async def trial(args, group, task, folder, config, client, base_tools, secrets):
         await asyncio.to_thread(base.clean_logs, archive/history.name, secrets)
     truth = prepare(folder, task, args.duration_scale)
     trace = Trace(TASKS[task][0])
-    main, child = Meter(client, trace, "root"), Meter(client, trace, "worker")
+    main, child = base.root_meter(group, client, root_client, trace), Meter(client, trace, "worker")
     turns = []
     session = None
     started = monotonic()
@@ -980,7 +980,8 @@ async def trial(args, group, task, folder, config, client, base_tools, secrets):
             if group == "orch_same_ack":
                 budget, batch_timeout = base.orchestration_limits(config)
                 session = await stack.enter_async_context(base.OrchestrationSession(
-                    models=base.WorkerModels(main), catalog=tools, workspace=folder, log=log,
+                    models=base.BenchModels(main, child) if root_client is not None else base.WorkerModels(main),
+                    catalog=tools, workspace=folder, log=log,
                     interactive=False, capacity=config.agent.max_parallel_tools, auto_ack_dispatches=True,
                     max_steps=config.agent.max_steps, config=config, skill_runtime_context=runtime,
                     budget=budget, batch_timeout=batch_timeout, tool_limits=config.tool_limits,
@@ -1066,7 +1067,7 @@ async def setup_batch(args, stack, secrets):
     collect_keys(base.yaml.safe_load((args.config_dir/"config.yaml").read_text(encoding="utf-8")))
     if not args.no_playwright:
         collect_keys(read_json(args.config_dir/"mcp.system.json"))
-        config, client, tools = await base.setup_batch(args, stack, secrets=secrets)
+        config, client, tools, root_client = await base.setup_batch(args, stack, secrets=secrets)
         if not any(getattr(tool, "supports_isolated_browser_context", False) for tool in tools):
             raise RuntimeError("Missing isolated Playwright MCP")
     else:
@@ -1076,25 +1077,14 @@ async def setup_batch(args, stack, secrets):
         secrets.append(config.llm.api_key)
         config.tools.enable_skills = config.tools.enable_mcp = False
         config.agent.max_steps = args.max_steps or None
-        client = base.make_client(config.llm)
-        stack.push_async_callback(client.aclose)
-        if args.reasoning_effort is not None:
-            client = client.for_reasoning_effort(args.reasoning_effort)
+        client, root_client = base.open_clients(args, stack, config.llm, base.make_client)
+        if root_client is not None:
+            secrets.append(root_client.api_key)
         tools, _, _, _ = await base.initialize_base_tools(config, output=lambda *_: None, llm=client)
         stack.enter_context(patch.object(base, "REQUIRED", base.REQUIRED-{"web_search", "web_extract", "generate_image"}))
     secrets[:] = sorted(set(filter(None, secrets)), key=len, reverse=True)
-    encode = base.session_log._encode_record
-
-    masked = [json.dumps(key, ensure_ascii=False)[1:-1].encode() for key in secrets]
-
-    def redacted(record):
-        encoded = encode(record)
-        for key in masked:
-            encoded = encoded.replace(key, b"[REDACTED]")
-        return encoded
-
-    stack.enter_context(patch.object(base.session_log, "_encode_record", redacted))
-    return config, client, tools
+    base.redact_session_logs(stack, secrets)
+    return config, client, tools, root_client
 
 
 TASK_VERSION = 2
@@ -1102,9 +1092,12 @@ TASK_VERSION = 2
 
 def fingerprint(args, key, llm):
     group, task = key
-    config = [TASK_VERSION, group, task, TASKS[task], args.model or llm.model, llm.api_base, args.reasoning_effort,
-              args.timeout, args.idle_timeout,
+    config = [TASK_VERSION, group, task, TASKS[task], args.model or llm.model, args.api_base or llm.api_base,
+              args.reasoning_effort, args.timeout, args.idle_timeout,
               args.duration_scale, args.no_playwright, args.max_steps, args.start_timeout]
+    root = [args.root_model, args.root_api_base, args.root_reasoning_effort]
+    if any(value is not None for value in root) or args.root_api_key_env is not None:
+        config.extend(root)
     return hashlib.sha256(json.dumps(config).encode()).hexdigest()
 
 
@@ -1144,6 +1137,7 @@ def complete(path, key, expected=None):
 
 
 async def run(args):
+    model_overrides(args, root=True)
     output = args.output.resolve()
     output.mkdir(mode=0o700, parents=True, exist_ok=True)
     slots = asyncio.Semaphore(args.concurrency)
@@ -1157,7 +1151,7 @@ async def run(args):
             path = paths[key]
             started = monotonic()
             try:
-                row = await trial(args, *key, path.parent/"workspace", config, client, tools, secrets)
+                row = await trial(args, *key, path.parent/"workspace", config, client, tools, secrets, root_client)
                 base.save(path, row)
             except Exception as exc:
                 row = dict(group=key[0], task_id=key[1], turns=[], ok=False, total_tokens=None,
@@ -1174,7 +1168,7 @@ async def run(args):
     if not all(rows.values()):
         async with AsyncExitStack() as stack:
             secrets = []
-            config, client, tools = await setup_batch(args, stack, secrets)
+            config, client, tools, root_client = await setup_batch(args, stack, secrets)
             with recording():
                 async with asyncio.TaskGroup() as batch:
                     for key in keys:

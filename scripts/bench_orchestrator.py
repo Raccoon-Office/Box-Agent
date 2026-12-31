@@ -243,9 +243,13 @@ class BenchTrace(Trace):
 
 
 class BenchModels(WorkerModels):
+    def __init__(self, main, child, alias="worker"):
+        super().__init__(main, {alias: child})
+        self.child_alias = alias
+
     def choose(self, role, alias=None):
         # Keep assignments fixed even if the model explicitly requests "primary".
-        return "member"
+        return self.child_alias
 
 
 async def catalog(folder, child, log, stack):
@@ -458,13 +462,13 @@ def grade(folder, before, case, trace, records):
                 execution_ledger=rows, replies=trace.answers)
 
 
-async def trial(base, group, task_id, repeat_idx, primary, other=None, *, duration_scale=1., timeout=120):
+async def trial(base, group, task_id, repeat_idx, primary, other=None, *, root_client=None, duration_scale=1., timeout=120):
     """Run under recording(), once per batch, including concurrent trials."""
     folder = base / "work"
     case = prepare(folder, task_id, repeat_idx, duration_scale)
     before = snapshot(folder)
     trace = BenchTrace(case)
-    main = Meter(primary, trace, "root")
+    main = root_meter(group, primary, root_client, trace)
     child = Meter(other if group == "orch_mix_ack" else primary, trace, "worker")
     session = None
     started = monotonic()
@@ -478,7 +482,8 @@ async def trial(base, group, task_id, repeat_idx, primary, other=None, *, durati
                 await classic(case, folder, duration_scale, trace, tools, prompt, main, log)
             else:
                 session = OrchestrationSession(
-                    models=BenchModels(main, {"member": child}), catalog=tools, workspace=folder, log=log,
+                    models=BenchModels(main, child, "member" if root_client is None else "worker"),
+                    catalog=tools, workspace=folder, log=log,
                     interactive=False, capacity=8, auto_ack_dispatches=group != "orch_same_noack",
                 )
                 await orchestrated(case, folder, duration_scale, trace, session)
@@ -501,18 +506,52 @@ def add_model_args(parser):
     parser.add_argument("--model", help="Override the main model name.")
     parser.add_argument("--api-key-env", help="Environment variable containing the main model API key.")
     parser.add_argument("--reasoning-effort", help="Main model reasoning effort, e.g. high.")
+    parser.add_argument("--root-api-base", help="Override the orchestrator gateway URL.")
+    parser.add_argument("--root-model", help="Override the orchestrator model.")
+    parser.add_argument("--root-api-key-env", help="Environment variable containing the orchestrator API key.")
+    parser.add_argument("--root-reasoning-effort", help="Orchestrator reasoning effort (defaults to main).")
 
 
-def model_overrides(args):
-    overrides = {name: getattr(args, name) for name in ("api_base", "model") if getattr(args, name) is not None}
-    if args.api_key_env is not None:
-        key = os.environ.get(args.api_key_env, "").strip()
+def model_overrides(args, *, root=False):
+    prefix = "root_" if root else ""
+    overrides = {name: getattr(args, prefix + name) for name in ("api_base", "model")
+                 if getattr(args, prefix + name) is not None}
+    env = getattr(args, prefix + "api_key_env")
+    if env is not None:
+        key = os.environ.get(env, "").strip()
         if not key:
-            raise ValueError(f"--api-key-env: {args.api_key_env!r} is missing or empty")
+            flag = "--root-api-key-env" if root else "--api-key-env"
+            raise ValueError(f"{flag}: {env!r} is missing or empty")
         overrides["api_key"] = key
-    if args.api_base is not None or args.api_key_env is not None:
+    if "api_base" in overrides or env is not None:
         overrides["auth_file"] = None
     return overrides
+
+
+def make_client(cfg):
+    return LLMClient(api_key=cfg.api_key, provider=LLMProvider(cfg.provider), api_base=cfg.api_base,
+                     model=cfg.model, auth_file=cfg.auth_file, timeout=cfg.timeout, context_window=cfg.context_window,
+                     max_output_tokens=cfg.max_output_tokens, retry_config=RetryConfig(enabled=False))
+
+
+def open_clients(args, stack, cfg, factory):
+    def create(config, effort):
+        client = factory(config)
+        stack.push_async_callback(client.aclose)
+        return client.for_reasoning_effort(effort) if effort is not None else client
+
+    overrides = model_overrides(args, root=True)
+    main = create(cfg, args.reasoning_effort)
+    if not overrides and args.root_reasoning_effort is None:
+        return main, None
+    effort = args.root_reasoning_effort if args.root_reasoning_effort is not None else args.reasoning_effort
+    return main, create(cfg.model_copy(update=overrides), effort)
+
+
+def root_meter(group, client, root_client, trace):
+    if group != "classic_full" and root_client is not None:
+        client = root_client
+    return Meter(client, trace, "root")
 
 
 def clients(args, stack):
@@ -520,12 +559,7 @@ def clients(args, stack):
     cfg = Config.from_yaml(args.config_dir / "config.yaml").llm.model_copy(update=overrides)
     if args.model is None and cfg.model != MAIN:
         raise ValueError(f"Expected main model {MAIN}")
-    main = LLMClient(api_key=cfg.api_key, provider=LLMProvider(cfg.provider), api_base=cfg.api_base,
-                     model=cfg.model, auth_file=cfg.auth_file, timeout=cfg.timeout, context_window=cfg.context_window,
-                     max_output_tokens=cfg.max_output_tokens, retry_config=RetryConfig(enabled=False))
-    stack.push_async_callback(main.aclose)
-    if args.reasoning_effort is not None:
-        main = main.for_reasoning_effort(args.reasoning_effort)
+    main, root_client = open_clients(args, stack, cfg, make_client)
     other = None
     if "orch_mix_ack" in args.groups:
         path = args.config_dir / "model-profiles.json"
@@ -540,7 +574,7 @@ def clients(args, stack):
         stack.push_async_callback(other.aclose)
         if other.model != OTHER:
             raise ValueError("Worker model mismatch")
-    return main, other
+    return main, other, root_client
 
 
 def save(path, data):
@@ -549,6 +583,7 @@ def save(path, data):
 
 
 async def run(args):
+    model_overrides(args, root=True)
     output = args.output
     output.mkdir(mode=0o700, exist_ok=True, parents=True)
     if output.is_symlink() or any(output.iterdir()):
@@ -561,7 +596,7 @@ async def run(args):
     async def once(group, task, idx):
         async with slots:
             with TemporaryDirectory() as tmp:
-                row = await trial(Path(tmp), group, task, idx, main, other,
+                row = await trial(Path(tmp), group, task, idx, main, other, root_client=root_client,
                                   duration_scale=args.duration_scale, timeout=args.timeout)
             name = f"{group}-{task}-{idx}"
             save(output / f"{name}.json", row)
@@ -569,7 +604,7 @@ async def run(args):
             return {k: v for k, v in row.items() if k != "replies"}
 
     async with AsyncExitStack() as stack:
-        main, other = clients(args, stack)
+        main, other, root_client = clients(args, stack)
         with recording():
             async with asyncio.TaskGroup() as batch:
                 tasks = [batch.create_task(once(*key)) for key in keys]
