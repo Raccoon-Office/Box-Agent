@@ -311,6 +311,8 @@ function validatePlan(plan, input) {
         issues.push(`${prefix}.visual_options.${key}: choose a declared visual enum of ${layout.id}`);
       }
     }
+    // An extra design page has no source. Its generated bindings cannot be repaired individually.
+    if (!input.outline.slides[index]) return;
     if (!object(slide.content_bindings) || !Object.keys(slide.content_bindings).length) {
       issues.push(`${prefix}.content_bindings: map content fields to outline title/message/bullets/evidence`);
     } else for (const [key, refs] of Object.entries(slide.content_bindings)) {
@@ -319,7 +321,7 @@ function validatePlan(plan, input) {
       for (const ref of refs) {
         const match = typeof ref === "string" && /^(title|message|bullets|evidence)(?:\.(\d+))?$/.exec(ref);
         const source = input.outline.slides[index];
-        if (!match || !source || source[match[1]] === undefined || (match[2] !== undefined
+        if (!match || source[match[1]] === undefined || (match[2] !== undefined
           && (!Array.isArray(source[match[1]]) || source[match[1]][Number(match[2])] === undefined))) {
           issues.push(`${prefix}.content_bindings.${key}: invalid outline reference ${JSON.stringify(ref)}`);
         }

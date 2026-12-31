@@ -138,6 +138,56 @@ def record_correction(root, packet_path, update, *, read_result=None):
     log.write_text('\n'.join(json.dumps(row) for row in rows) + '\n')
 
 
+@pytest.mark.parametrize("offset,local", [(1, True), (-1, True), (1, False)])
+def test_design_count_correction_realigns_with_outline_and_keeps_palette(design_case, offset, local):
+    root, outline, _, plan = design_case
+    fresh(root, outline)
+    original = {key: plan[key] for key in ("theme_id", "palette", "visual_requirements", "reason")}
+    slides = [{"layout_id": s["layout_id"], "visual_options": s["visual_options"]} for s in plan["slides"]]
+    original["slides"] = [dict(slides[0]) for _ in range(len(slides) + offset)]
+    # Independent errors on an existing page cannot pin a misaligned list to the old length.
+    original["slides"][0]["visual_options"] = {"composition": "invalid"}
+    record_response(root, original)
+    first = run("design_plan.js", "accept", "design_input.json", cwd=root)
+    assert first.returncode != 0
+    path = Path(json.loads(first.stderr)["correction_file"])
+    packet = json.loads(path.read_text())
+    assert packet["editable_fields"] == ["slides"]
+    assert packet["outline_titles"] == [item["title"] for item in outline["slides"]]
+    assert "content_bindings" not in str(packet["issues"])
+    assert "composition" in str(packet["issues"])
+    update = {"slides": slides, "palette": {**original["palette"], "background": "#FFFFFF"}}
+    if local:
+        record_correction(root, path, update)
+    else:
+        record_response(root, update)
+    accepted = run("design_plan.js", "accept", "design_input.json", cwd=root)
+    assert accepted.returncode == 0, accepted.stderr
+    assert "plan" in json.loads(accepted.stdout)
+    after = json.loads((root / "design_plan.json").read_text())
+    assert after["slides"] == plan["slides"]
+    assert after["palette"] == original["palette"]
+    assert scaffold(root).returncode == 0
+
+
+def test_wrong_length_after_realign_uses_outline_fallback(design_case):
+    root, outline, _, plan = design_case
+    fresh(root, outline)
+    original = {key: plan[key] for key in ("theme_id", "palette", "visual_requirements", "reason")}
+    original["slides"] = [{"layout_id": "cards-grid-v1"}] * (len(outline["slides"]) + 1)
+    record_response(root, original)
+    first = run("design_plan.js", "accept", "design_input.json", cwd=root)
+    path = Path(json.loads(first.stderr)["correction_file"])
+    record_correction(root, path, {"slides": original["slides"][:-2]})
+    result = run("design_plan.js", "accept", "design_input.json", cwd=root)
+    assert result.returncode == 0, result.stderr
+    report = json.loads(result.stdout)
+    assert report["status"] == "degraded"
+    assert "preserve the validated outline page count" in report["reason"]
+    assert report["actual_pages"] == len(outline["slides"])
+    assert Path(report["artifact"]).is_file()
+
+
 @pytest.mark.asyncio
 async def test_ten_page_correction_is_completely_read_with_default_pagination(design_case):
     from box_agent.tools.file.read_tool import ReadTool

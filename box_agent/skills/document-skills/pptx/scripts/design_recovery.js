@@ -83,11 +83,14 @@ function decisionFromResponses(responses, input, plans) {
   catch (failure) { error = failure.message; }
   if (second.error) throw new Error(second.error);
   const update = normalizeCorrectionUpdate(parse(second.text), base);
+  // Page numbers from a rejected list of the wrong length cannot scope its replacement.
+  // Keep any explicit scope of an accepted plan. canonicalPlan revalidates the full result.
+  const listScope = base?.slides?.length === input.outline.slides.length ? null : { pages: [] };
   if (second.correction_base) {
     if (needsFullReplacement((second.correction_issues || []).join("\n"))) {
       return { decision: update, correction_fields: [] };
     }
-    const merged = correction(base,update,(second.correction_issues || []).join("\n"), second.correction_scope);
+    const merged = correction(base, update, (second.correction_issues || []).join("\n"), second.correction_scope ?? listScope);
     return { decision:merged.decision, correction_fields:merged.fields };
   }
   // An already valid decision is frozen. A fresh child reading the same brief
@@ -97,7 +100,7 @@ function decisionFromResponses(responses, input, plans) {
   if (needsFullReplacement(error)) {
     return { decision: update, correction_fields: [] };
   }
-  const merged = correction(base, update, error);
+  const merged = correction(base, update, error, listScope);
   return { decision: merged.decision, correction_fields: merged.fields };
 }
 // User-authorized fail-safe after one design correction: keep the normal deck

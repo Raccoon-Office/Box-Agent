@@ -264,17 +264,22 @@ function accept(inputPath, planPath) {
     } catch (_) {}
     const fullReplacement = !originalDecision || recovery.needsFullReplacement(error.message);
     const correctionFile = path.join(path.dirname(input.request_file), "correction.json");
-    const layoutIds = [...new Set((originalDecision?.slides || []).map(slide => slide.layout_id))];
+    const slides = Array.isArray(originalDecision?.slides) ? originalDecision.slides : [];
+    const realign = fields.includes("slides") && slides.length !== input.outline.slides.length;
+    const layoutIds = [...new Set(slides.map(slide => slide?.layout_id))];
     writeCorrection(correctionFile, { brief_file: input.request_file,
       base_session_id: response.session_id, base_response_hash: response.response_hash,
       // A parsed original decision is sufficient for a bounded correction;
       // require a full reread only when no trustworthy decision exists.
       requires_full_read: fullReplacement,
       page_count: input.outline.slides.length, original_decision: originalDecision,
+      ...(realign ? { outline_titles: input.outline.slides.map(slide => slide.title) } : {}),
       editable_fields: fields, issues: [error.message],
       layout_options: plans.catalog().layouts.filter(layout => layoutIds.includes(layout.id))
         .map(layout => ({ id: layout.id, visual_options: layout.visual_options })),
-      instruction: "Read this entire correction file, following has_more/next_offset until complete. For enum errors, use layout_options here and return only editable_fields as JSON. Preserve all unaffected pages and palette. If requires_full_read is true, read brief_file and all its packets before returning a complete decision. Do not search the catalog again." });
+      instruction: "Read this entire correction file, following has_more/next_offset until complete. " +
+        (realign ? "Return the complete slides list with one design per outline_titles entry in order. Content bindings are generated automatically. " : "") +
+        "For enum errors, use layout_options here and return only editable_fields as JSON. Preserve all unaffected pages and palette. If requires_full_read is true, read brief_file and all its packets before returning a complete decision. Do not search the catalog again." });
     const report = { ok: false, can_retry: true, correction_file: correctionFile,
       fallback_artifact: path.join(root,"fallback.html"),
       source_session: response.session_id, attempts: responses.length, issues: [error.message] };
