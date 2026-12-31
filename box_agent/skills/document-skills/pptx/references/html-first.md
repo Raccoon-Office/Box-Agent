@@ -691,8 +691,10 @@ HTML self-check is the first QA gate. Keep `qa/html_self_check.json` with the
 delivery artifacts. If that report is missing or `"ok"` is not `true`, do not
 claim HTML self-check passed.
 
-After the PPTX is created, run package validation, text extraction, placeholder
-scan, and render.
+After direct export, run `scripts/validate_pptx_package.py output.pptx --json`
+once. Use its page text and findings to check the requested content. Render
+for visual inspection only when explicitly requested or when a specific
+suspected defect needs confirmation. Recheck only the affected pages.
 
 ## When Not To Use
 

@@ -37,54 +37,73 @@ source/truth advisory; keep scaffolded `source_facts`/`research_facts` and
 summarize only its user-visible impact under the localized usage-note label
 defined in `SKILL.md` §6.
 
-For HTML-first decks exported with `scripts/html_to_editable_pptx.js` and
-`dom-to-pptx`, inspect both source HTML preview PNGs and the rendered PPTX only when visual
-inspection was requested or a suspected blocking defect requires it. If rendering is blocked (missing `soffice`/PDF
-renderer), continue with the rest of QA and report render as blocked.
+## Use the current export evidence
 
-Editable export can reflow text, shift layers, or lose CSS effects, so source
-previews alone are not enough.
+For controlled decks use `qa/finalization.json`, including `render_quality`,
+`numeric_gaps` and `pptx_review`. Do not rerun successful checks. For a direct
+export or existing file edit use the standalone `--json` command in
+`SKILL.md` under **Export and runtime**. Check page order, visible text,
+tables, chart data and linked notes against the source. Investigate possible
+placeholders and missing editable text in context. A missing or empty report
+cannot be counted as a pass. Inspect specific technical diagrams for their
+required SVG relationship and ensure they are not baked into a background.
 
-0. HTML self-check for HTML-first decks:
-   - Run `"$BOX_AGENT_NODE" scripts/html_self_check.js index.html --dom-to-pptx --allow-local-images --report qa/html_self_check.json` for controlled decks before export (use `deck.html` only on the legacy/custom route). The editable exporter does not run this check or write this report internally.
-   - Always use the stricter `--dom-to-pptx` compatibility profile for new HTML-first decks.
-   - Confirm every `.slide` reports exactly `1920x1080` unless the user explicitly requested a nonstandard output size.
-   - Confirm `qa/html_self_check.json` exists, is non-empty, and has `"ok": true`. If it is missing, report HTML self-check as `BLOCKED`.
-   - For every `[data-pptx-diagram]`, confirm the report found a non-empty
-     `data-diagram-spec` or `data-diagram-spec-src`, exactly one direct inline
-     SVG root, and no decoration classification. Confirm export reports
-     `diagramCount` and `diagramVectorExport: true` when all marked diagrams are
-     ready for vector export. Missing or failed diagrams set the flag to `false`
-     and appear in the exporter `warnings`.
-   - Treat HTML/layout findings as delivery advisories, not export gates. Deliver a readable PPTX even when it has layout or diagram issues, and identify the affected pages for the user to repair in PowerPoint.
-   - If the command exits non-zero, inspect its report and summarize concrete findings. Do not require the user to repair HTML before receiving an otherwise readable export.
-   - This is QA evidence, not an editable-export gate. Passing it does not mean the slide looks good.
+## Repairing confirmed defects
 
-1. Package validation:
-   - Run `"$BOX_AGENT_PYTHON" scripts/validate_pptx_package.py output.pptx`.
-   - Fix zip, relationship, missing part, or invalid XML errors before delivery.
-   - For a technical-diagram export, inspect the slide relationship/drawing:
-     the primary picture must use an SVG image relationship (PowerPoint may
-     also package a compatibility fallback PNG), and the diagram must not be
-     present in the `pptx-bg` background bitmap.
+Use the failed stage's report. A successful local text fit does not clear
+confirmed container overflow. Ignore cosmetic suggestions when fixing defects.
 
-2. Text extraction:
-   - Run `"$BOX_AGENT_PYTHON" scripts/extract_text.py output.pptx`.
-   - Verify slide count, slide order, expected titles, and requested content.
-   - Verify visible page numbers against actual slide order. Use a consistent
-     `NN / TOTAL` style such as `03 / 08`; non-cover slides should not silently
-     omit folios. A cover may omit the page number only when the deck uses that
-     convention intentionally and the next slide starts at `02 / TOTAL`.
+If finalization returns `correction_required: true`, confirmed unreadable text,
+text overflow or truncated diagram text is a repair request. If the named
+issue can be resolved by wording alone within the existing editable fields, apply
+one content-patch pass without changing meaning, conditions, palette or layout,
+then finalize again. Otherwise use `render_quality.affected_pages` and its concrete
+issues with the existing
+`design_plan.js correct` page-bound correction, accept and apply once.
+Before finalizing this correction, read each changed layout's field contract with
+`"$BOX_AGENT_NODE" scripts/inspect_layout.js LAYOUT_ID` (read-only; do not scaffold
+again). Against the original outline, accepted `content_bindings` and
+`subject_expression`, refill the affected content fields and remove template copy.
+Check all material arguments, relationships and conditions, including nonempty
+migrated fields; a structurally valid mapping does not prove content completeness.
+Apply the content patch with `apply_deck_patch.js`, then finalize once. This
+migration is part of the same correction, not another repair or review round.
+Preserve the accepted palette, theme and all unaffected pages.
+If the correction was already used or the defect persists, keep repairing with
+wording only while the finalizer allows it: its `next` names the round and pages,
+and `repair_progress` tracks the confirmed defect count (at most 3 rounds, each
+must reduce the count). Shorten or rephrase only the affected text with
+`apply_deck_patch.js`, keeping meaning, conditions, palette and layout, then
+finalize again. When `next` says to stop and a requested PPTX was not produced,
+first export the HTML draft as described in **Export and runtime** in `SKILL.md`. Report
+`partial` only once that yields a valid PPTX, and `blocked` if that export
+fails. Otherwise retain HTML/PPTX as an explicitly degraded editable draft; do not report the deck as fully completed or mark
+visual quality passed. Report execution outcome as `partial`, never `blocked`,
+with the failed visual check non-advisory and the affected pages as known
+limitations, and describe the artifact as a degraded draft in the final response. Finalization returns `ok: false` and a nonzero exit status
+for these confirmed defects even when it preserved usable files.
+Missing optional inspection alone never requests
+this correction. Do not start an unbounded review/repair loop or repair beyond
+what `next` allows.
+An actual frozen-palette mismatch is a design-contract failure, not an optional
+visual review: report the concrete component/property from QA without replacing
+the accepted colors or patching the compiler. Missing image understanding alone
+does not block this deterministic color check or ordinary delivery.
+`ok: true` does not imply warning-free. Never describe degraded output as clean.
+When `delivery_status` is `degraded`, report the execution outcome as `partial`,
+identify the named degraded stages, and keep the artifact as a draft. Do not mark
+failed checks advisory merely to submit `completed`, or repeat finalization just
+to make the status pass. Report the remaining issue and finish.
 
-3. Placeholder scan:
-   - Check for `lorem`, `ipsum`, `todo`, `placeholder`, `xxxx`, and template instructions.
-   - Treat hits in notes, masters, and layouts as warnings unless the user asked to edit them.
-   - Reject empty or failed files for required blocking QA. A 0-byte
-     JSON/TXT/MD report is not a pass; rerun the check, replace it with a real
-     report, or mark that blocking check `BLOCKED`. A missing/empty source
-     advisory is a limitation, not an HTML blocker.
+## Optional rendered inspection
 
-4. Render:
+Render for visual judgment only at the user's request or when a specific
+suspected defect needs visual confirmation. A preview or general file check
+alone does not request a judgment. Use the actual exported slides for PPTX
+review. Compare source and output only when relevant to the issue. Review
+the requested or affected pages once. After a material correction recheck
+only the pages that could have changed.
+
    - Run `"$BOX_AGENT_PYTHON" scripts/render_pptx.py output.pptx --out rendered`.
    - Do not pre-check `soffice` and skip this command. The render script owns renderer discovery, Quick Look fallback, and missing-LibreOffice messaging.
    - If this command fails due to dependency/runtime missing, treat render as blocked and continue: `Rendering: BLOCKED`.

@@ -548,7 +548,8 @@ def test_right_anchored_card_number_has_font_metric_room(tmp_path: Path) -> None
 
 
 @pytest.mark.parametrize("require_pptx", [False, True])
-def test_finalizer_delivers_the_requested_format(tmp_path: Path, require_pptx: bool) -> None:
+def test_finalizer_delivers_the_requested_format(tmp_path: Path, require_pptx: bool, monkeypatch) -> None:
+    monkeypatch.setenv("BOX_AGENT_PYTHON", sys.executable)
     deck = json.loads((SCRIPTS_DIR.parent / "examples/controlled-deck/deck.json").read_text())
     deck["slides"] = deck["slides"][:2]
     deck_path = tmp_path / "deck.json"
@@ -565,6 +566,11 @@ def test_finalizer_delivers_the_requested_format(tmp_path: Path, require_pptx: b
     if require_pptx:
         assert pptx_path.is_file(), receipt
         assert receipt["pptx"] == str(pptx_path)
+        review = receipt["pptx_review"]
+        assert review["package"] == "valid" and review["slide_count"] == 2
+        assert review["number_review"]["status"] == "no_conflicts"
+        assert deck["slides"][0]["props"]["title"] in "".join(review["pages"][0]["text"])
+        assert json.loads((tmp_path / "qa/finalization.json").read_text())["pptx_review"] == review
         assert receipt["preview_source"] == "html"
         assert len(receipt["source_previews"]) == 2
         assert all(Path(image).is_file() for image in receipt["source_previews"])
@@ -575,6 +581,7 @@ def test_finalizer_delivers_the_requested_format(tmp_path: Path, require_pptx: b
             assert len(presentation.findall("p:sldIdLst/p:sldId", ns)) == 2
     else:
         assert not pptx_path.exists()
+        assert receipt.get("pptx_review") is None
         assert receipt["source_previews"] == [] and receipt["preview_source"] is None
 
     from box_agent.tools.engine.artifact_results import _detect_tool_artifacts, _snapshot_workspace_signatures
@@ -585,7 +592,7 @@ def test_finalizer_delivers_the_requested_format(tmp_path: Path, require_pptx: b
     )
 
 
-@pytest.mark.parametrize("export_failure", ["exit", "missing", "invalid"])
+@pytest.mark.parametrize("export_failure", ["exit", "missing", "invalid", "corrupt"])
 def test_finalizer_preserves_html_and_previous_pptx_when_export_fails(
     tmp_path: Path, export_failure: str,
 ) -> None:
@@ -602,6 +609,11 @@ const cp = require('child_process');
 const run = cp.spawnSync;
 cp.spawnSync = (command, args, options) => {
   if (require('path').basename(args[0]) === 'html_to_editable_pptx.js') {
+    if (process.env.TEST_EXPORT_FAILURE === 'corrupt') {
+      const data = "corrupt zip with a consistent receipt";
+      require('fs').writeFileSync(args[2], data);
+      return {status: 0, stdout: JSON.stringify({pptx: args[2], bytes: data.length, slideCount: 1}), stderr: ''};
+    }
     if (process.env.TEST_EXPORT_FAILURE === 'invalid') require('fs').writeFileSync(args[2], 'not a pptx');
     return {status: process.env.TEST_EXPORT_FAILURE === 'exit' ? 7 : 0,
             stdout: '', stderr: 'simulated export failure'};
@@ -615,7 +627,8 @@ cp.spawnSync = (command, args, options) => {
         [str(NODE), str(FINALIZE_SCRIPT_PATH), str(deck_path), "--out", str(html_path),
          "--require-pptx", "--pptx", str(pptx_path)],
         capture_output=True, text=True,
-        env={**os.environ, "NODE_OPTIONS": f"--require={preload}", "TEST_EXPORT_FAILURE": export_failure},
+        env={**os.environ, "NODE_OPTIONS": f"--require={preload}", "TEST_EXPORT_FAILURE": export_failure,
+             "BOX_AGENT_PYTHON": sys.executable},
     )
     skip_unavailable_pptx_runtime(result)
     assert result.returncode != 0
@@ -1401,3 +1414,66 @@ def test_export_preserves_leading_html_break_in_text_and_table_cells(tmp_path: P
         assert len(para.findall("a:br", ns)) == expected_breaks, children
         if expected_breaks:
             assert children[:4] == ["pPr", "r", "br", "r"], children
+
+
+def test_finalizer_keeps_late_findings_when_page_text_is_large(tmp_path, monkeypatch):
+    from pptx import Presentation
+    from pptx.util import Inches
+
+    # The converter claims a normal two-slide delivery. Only inspecting the
+    # output reveals that the notes have moved and the last page has a gap.
+    sample = Presentation()
+    first = sample.slides.add_slide(sample.slide_layouts[6])
+    first.shapes.add_textbox(0, 0, Inches(5), Inches(1)).text = "Body " * 4000
+    first.notes_slide.notes_text_frame.text = "Review on 8月9日"
+    last = sample.slides.add_slide(sample.slide_layouts[6])
+    last.shapes.add_textbox(0, 0, Inches(5), Inches(1)).text = "Placeholder"
+    exported = tmp_path / "sample.pptx"
+    sample.save(exported)
+    source = tmp_path / "meeting minutes.md"
+    source.write_text("8月9日决定是否继续。", encoding="utf-8")
+    deck = json.loads((SCRIPTS_DIR.parent / "examples/controlled-deck/deck.json").read_text())
+    deck["slides"] = deck["slides"][:2]
+    deck["slides"][1]["notes"] = "Review on 8月9日"
+    deck_path = tmp_path / "deck.json"
+    deck_path.write_text(json.dumps(deck))
+    stub = tmp_path / "converter.cjs"
+    stub.write_text("""
+const fs = require("fs"), cp = require("child_process"), run = cp.spawnSync;
+cp.spawnSync = (cmd, args, opts) => {
+  if (!args[0].endsWith("html_to_editable_pptx.js")) return run(cmd, args, opts);
+  fs.copyFileSync(process.env.TEST_SAMPLE, args[2]);
+  return {status: 0, stdout: JSON.stringify({pptx: args[2], bytes: fs.statSync(args[2]).size, slideCount: 2})};
+};
+""")
+    monkeypatch.setenv("BOX_AGENT_PYTHON", sys.executable)
+    monkeypatch.setenv("TEST_SAMPLE", str(exported))
+    monkeypatch.setenv("NODE_OPTIONS", f"--require={stub}")
+    result = _run_node(FINALIZE_SCRIPT_PATH, str(deck_path), "--out", str(tmp_path / "deck.html"),
+                       "--require-pptx", "--source", str(source), "--numeric-dates")
+    assert result.returncode == 0, result.stderr
+    receipt = json.loads(result.stdout.splitlines()[-1])
+    assert Path(receipt["pptx"]).read_bytes() == exported.read_bytes()
+    review = receipt["pptx_review"]
+    assert review["omitted_pages"] == 2 and "pages" not in review
+    assert "8月9日" in review["number_review"]["fact_review"]
+    assert {item["issue"] for item in review["findings"] if item["page"] == 2} == {
+        "possible placeholder", "speaker notes differ from the source slide",
+    }
+    full = json.loads(Path(review["pages_in"]).read_text())["pptx_review"]
+    assert full["pages"][1]["text"] == ["Placeholder"]
+    assert len(full["pages"][0]["text"][0]) > 16000
+
+
+def test_finalizer_reports_unavailable_check_without_abandoning_the_export(tmp_path, monkeypatch):
+    source = tmp_path / "deck.json"
+    scaffold = _run_node(INSPECT_SCRIPT_PATH, "cards-grid-v1", "--no-images", "--out", str(source))
+    assert scaffold.returncode == 0, scaffold.stderr
+    monkeypatch.setenv("BOX_AGENT_PYTHON", str(tmp_path / "missing-python"))
+    result = _run_node(FINALIZE_SCRIPT_PATH, str(source), "--out", str(tmp_path / "deck.html"), "--require-pptx")
+    assert result.returncode == 0, result.stderr
+    receipt = json.loads(result.stdout.splitlines()[-1])
+    assert receipt["pptx_review"]["package"] == "unverified"
+    assert "pptx_review" in receipt["degraded_stages"]
+    assert receipt["delivery_status"] == "degraded" and receipt["next"]
+    assert Path(receipt["html"]).is_file() and zipfile.is_zipfile(receipt["pptx"])

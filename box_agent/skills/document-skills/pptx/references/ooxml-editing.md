@@ -43,10 +43,10 @@ Text usually lives in `a:t` nodes inside slide XML. Replace only exact target te
 
 After repacking:
 
-1. Run `scripts/validate_pptx_package.py`.
-2. Open or render with LibreOffice when available.
-3. Extract text and compare expected slide order.
-4. Inspect rendered images for visual regressions when rendering is available.
-   If not available, report visual verification as blocked.
+1. Run `scripts/validate_pptx_package.py output.pptx --json` once. Compare
+   the returned content and page order, including notes and unchanged pages.
+2. Inspect rendered slides only for a requested visual review or a specific
+   suspected defect. Limit checks to the requested or affected pages.
+   If unavailable, report that inspection as unverified.
 
 If PowerPoint repairs the file on open, the package is not healthy even if a zip check passes.

@@ -2,6 +2,7 @@
 import json
 import os
 import re
+import sys
 
 import pytest
 from PIL import Image
@@ -122,6 +123,12 @@ console.log(JSON.stringify({plan,error}));
 def test_finalizer_defers_export_during_repairs_but_keeps_terminal_draft_delivery(
     tmp_path, bad_quality, correction_used, previous_failure, export_expected,
 ):
+    from pptx import Presentation
+
+    export = tmp_path / 'controlled-export.pptx'
+    sample = Presentation()
+    sample.slides.add_slide(sample.slide_layouts[5]).shapes.title.text = 'Test'
+    sample.save(export)
     deck_path, _ = render_case(tmp_path, ['cards-grid-v1'])
     qa = tmp_path / 'qa'
     qa.mkdir(exist_ok=True)
@@ -147,7 +154,7 @@ cp.spawnSync=function(command,args,options){
  }
  if(args[0].endsWith('html_to_editable_pptx.js')){
   fs.writeFileSync(path.join(path.dirname(args[1]),'export-called.txt'),'called');
-  fs.writeFileSync(args[2],'controlled-export');
+  fs.copyFileSync(process.env.PPT_TEST_EXPORT,args[2]);
   return {status:0,stdout:JSON.stringify({pptx:args[2],bytes:fs.statSync(args[2]).size,slideCount:1}),stderr:''};
  }
  return original.call(this,command,args,options);
@@ -158,11 +165,14 @@ cp.spawnSync=function(command,args,options){
     result = _run('finalize_controlled_deck.js', str(deck_path), '--out',
                   str(tmp_path / 'index.html'), '--require-pptx',
                   env={**os.environ, 'NODE_OPTIONS': f'--require={preload}',
+                       'BOX_AGENT_PYTHON': sys.executable, 'PPT_TEST_EXPORT': str(export),
                        'PPT_TEST_BAD_QUALITY': '1' if bad_quality else '0'})
     report = json.loads(result.stdout.strip().splitlines()[-1])
     assert (tmp_path / 'export-called.txt').exists() is export_expected
     assert report['pptx'] == (str(pptx) if export_expected else None)
-    assert pptx.read_bytes() == (b'controlled-export' if export_expected else b'previous delivery')
+    assert pptx.read_bytes() == (export.read_bytes() if export_expected else b'previous delivery')
+    if export_expected:
+        assert report['pptx_review']['package'] == 'valid'
     assert report.get('pptx_export_deferred', False) is (not export_expected)
     assert report['ok'] is (not bad_quality)
     assert result.returncode == (1 if bad_quality else 0)

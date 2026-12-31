@@ -19,6 +19,19 @@ Explicit HTML-only or outline-only requests need no PPTX. A request for a finish
 pages, not just an outline, unless it says “只要大纲/内容方案” or “不要生成页面”. Existing PPTX/template edits
 preserve the original file structure; `python-pptx` must not create a new deck.
 
+## Default path for a new presentation
+
+Start with the outline, prepare the design, accept and fill the resulting deck.
+Use the controlled finalizer once for the requested formats. This applies also
+when the user wants the HTML source alongside the PPTX. Do not start a custom
+HTML implementation or read alternate export guides for a normal new deck.
+
+A request to check the exported file means verifying the actual file and its
+content against the source. Use the finalizer's `pptx_review` for this. Skip
+rendering and image inspection unless the user requests visual review or a
+specific suspected defect needs visual confirmation. A preview is a separate
+output. Recheck changed or affected pages only.
+
 ## Direct outline for a supplied page list
 
 For a new deck with an ordered page list and enough supplied material to start
@@ -456,44 +469,11 @@ prevent delivery of the files already available.
 
 #### Finish delivery after design failure
 
-If acceptance returns `correction_failed` with `retained_plan`, the correction
-failed but the original accepted plan remains valid. Keep its palette, subject
-identity and page count; apply that retained plan if needed and finalize the
-existing deck. Do not switch to neutral recovery HTML or restart design. Report
-any remaining confirmed visual defects as a degraded draft with partial outcome.
-Do not enter a manual CSS debugging loop after this terminal result. Export the
-retained artifact and report the affected pages and failed checks.
-
-`degraded` / `terminal` ends design retries, not outstanding format delivery.
-Read `qa/design_delivery.json`; keep its actual `primary_artifact` HTML unchanged.
-For HTML-only requests, deliver that file with the report. When PPTX is required,
-run the existing exporter on that same file, using its absolute path in place of
-`<PRIMARY_ARTIFACT>`:
-
-```bash
-"$BOX_AGENT_NODE" scripts/check_html_export_env.js
-"$BOX_AGENT_NODE" scripts/html_to_editable_pptx.js '<PRIMARY_ARTIFACT>' output.pptx
-"$BOX_AGENT_PYTHON" scripts/validate_pptx_package.py output.pptx
-```
-
-Use the source arguments and fact review under **Export and runtime** below.
-
-Then extract text and check actual page count/order, required content and picture
-objects. Explain the design/content limitations and any page-count difference
-from the request; fallback pagination can add pages to retain supplied content.
-Claim independently replaceable images only for actual picture objects, not
-shapes or artwork baked into a page background. Package validity alone does not
-prove those content/editability requirements.
-
-An actual export error should be repaired within the existing dependency/export
-rules and retried. If it remains blocked, deliver the existing HTML and report
-the missing PPTX as incomplete. Failed design validation does not authorize a
-fresh HTML implementation, a new python-pptx deck or a switch to the escape route.
-
-Stopping authoring still permits exporting the existing `primary_artifact`.
-If PPTX was requested, use the existing-HTML export command below without
-rerunning finalization or changing the deck. Deliver the available files and
-explain the limitations from `qa/design_delivery.json`.
+For `correction_failed` with `retained_plan`, keep that accepted plan and
+finalize the existing deck. For terminal degraded HTML, keep the current
+`primary_artifact` from `qa/design_delivery.json`. Follow **Export and runtime**
+below if PPTX is requested. Report the actual files, any pagination change and
+unresolved defects. Do not restart authoring or change the requested format.
 
 ### 4. Scaffold the validated plan once
 
@@ -694,83 +674,44 @@ the page title/message/bullets as well; speaker notes do not replace it.
 
 ### 6. Finalize and deliver
 
+For PPTX and its editable HTML source, run the single finalizer directly.
+
 ```bash
-"$BOX_AGENT_NODE" scripts/finalize_controlled_deck.js deck.json --out index.html
+"$BOX_AGENT_NODE" scripts/finalize_controlled_deck.js deck.json --out index.html --require-pptx --pptx output.pptx
 ```
 
-This is the single normal finalization command. Core schema/design-contract and
-render failures block. Outline binding drift blocks by default. Only an explicit
-`BOX_AGENT_ALLOW_DEGRADED_OUTLINE_BINDING=1` permits that semantic-only draft.
-Image, optional inspection and source findings are recorded as advisories.
-Run the finalizer directly, without a pipeline, `tail`, or a trailing diagnostic
-command that masks its exit status. Hard stage failures also write a machine-readable
-`qa/finalization.json` with `stage`, `blocking_issues`, and `next`; stdout progress
-lines are not a JSON document. Use the final JSON result, not shell success alone.
-Check `numeric_gaps` even after a successful export. Compare each flagged figure
-with the user's page requirements and the visible chart or table. Restore any
-required columns on that page and recheck the export. Keep intentional summaries
-and equivalent unit conversions. If required data is still missing, identify the
-affected page and report partial delivery.
-On any nonzero finalization result, use its named reports. If it names
-`qa/render_quality.json`, read that report before
-classifying other advisories. Its `ok: false`, non-advisory issues and the
-finalizer's `blocking_issues` are confirmed visual failures. A local
-`text.status: fit` only describes text sizing and does not clear container
-overflow warnings; package validity and successful image generation also do
-not clear these failures. Follow the report's `next` action, not a guessed
-explanation for the exit status.
-If finalization returns `correction_required: true`, confirmed unreadable text,
-text overflow or truncated diagram text is a repair request. If the named
-issue can be resolved by wording alone within the existing editable fields, apply
-one content-patch pass without changing meaning, conditions, palette or layout,
-then finalize again. Otherwise use `render_quality.affected_pages` and its concrete
-issues with the existing
-`design_plan.js correct` page-bound correction, accept and apply once.
-Before finalizing this correction, read each changed layout's field contract with
-`"$BOX_AGENT_NODE" scripts/inspect_layout.js LAYOUT_ID` (read-only; do not scaffold
-again). Against the original outline, accepted `content_bindings` and
-`subject_expression`, refill the affected content fields and remove template copy.
-Check all material arguments, relationships and conditions, including nonempty
-migrated fields; a structurally valid mapping does not prove content completeness.
-Apply the content patch with `apply_deck_patch.js`, then finalize once. This
-migration is part of the same correction, not another repair or review round.
-Preserve the accepted palette, theme and all unaffected pages.
-If the correction was already used or the defect persists, keep repairing with
-wording only while the finalizer allows it: its `next` names the round and pages,
-and `repair_progress` tracks the confirmed defect count (at most 3 rounds, each
-must reduce the count). Shorten or rephrase only the affected text with
-`apply_deck_patch.js`, keeping meaning, conditions, palette and layout, then
-finalize again. When `next` says to stop and a requested PPTX was not produced,
-first export the existing HTML draft with the existing-HTML route below; report
-`partial` only once that yields a valid PPTX, and `blocked` if that export
-fails. Otherwise retain HTML/PPTX as an explicitly degraded editable draft; do not report the deck as fully completed or mark
-visual quality passed. Report execution outcome as `partial`, never `blocked`,
-with the failed visual check non-advisory and the affected pages as known
-limitations, and describe the artifact as a degraded draft in the final response. Finalization returns `ok: false` and a nonzero exit status
-for these confirmed defects even when it preserved usable files.
-Missing optional inspection alone never requests
-this correction. Do not start an unbounded review/repair loop or repair beyond
-what `next` allows.
-An actual frozen-palette mismatch is a design-contract failure, not an optional
-visual review: report the concrete component/property from QA without replacing
-the accepted colors or patching the compiler. Missing image understanding alone
-does not block this deterministic color check or ordinary delivery.
-`ok: true` does not imply warning-free. Never describe degraded output as clean.
-When `delivery_status` is `degraded`, report the execution outcome as `partial`,
-identify the named degraded stages, and keep the artifact as a draft. Do not mark
-failed checks advisory merely to submit `completed`, or repeat finalization just
-to make the status pass. Report the remaining issue and finish.
-A design-plan deck does not require a second semantic reviewer; the report records
-that post-content model review was not performed. Program QA still runs normally.
-For a requested PPT/PPTX, add `--require-pptx --pptx output.pptx` to this command.
-While another bounded repair is required, the finalizer defers conversion and
-returns `pptx: null` with `pptx_export_deferred: true`; it keeps any previous
-PPTX untouched. Follow `next` and finalize the repaired HTML. Conversion runs
-when quality passes or the remaining repairs end in a final degraded draft.
-It exports and checks the current deck before reporting the PPTX path. Without
-these flags it delivers HTML only. An export failure keeps the HTML, returns a
-nonzero exit status and reports `delivery_status: partial`; it is not a completed
-PPTX delivery, even if a previous `.pptx` exists.
+Use the requested filenames. For HTML only, omit both PPTX flags. For PPTX,
+add `--source PATH` for each relevant text/Markdown source and `--numeric-dates`
+when the user requests slash dates. Pass paths to the original material.
+
+Use the last JSON result or `qa/finalization.json`. Progress lines are not JSON.
+Do not pipe or mask the exit status. A nonzero result identifies the failed
+stage and the next action. The program checks the entire deck on each export.
+
+- Compare the actual `pptx_review.pages` in order with the brief and original
+  evidence. Check titles, editable text (including tables), requested figures,
+  chart labels and cached values, picture counts and linked notes. The chart
+  cache is raw data, not a guarantee of display format. Compare units too.
+  If `pages_in` is present, read the full pages there. Use the reported
+  findings and `number_review`, including paired `fact_review` passages.
+- Reconcile `numeric_gaps` with the requested page contents. Keep intentional
+  summaries and equivalent units. Resolve contradictions across the source,
+  slide, chart, notes and final reply. A clean structural result alone cannot
+  establish factual correctness. State any unresolved or unverified requirement.
+- Use these results directly. Do not repeat package checks, text extraction,
+  reviewer delegation or exports to reconfirm unchanged evidence. If needed,
+  correct the source, finalize once for that change, then check the affected
+  pages and any dependent claims. Preserve unaffected content.
+- For confirmed overflow, truncation or unreadable text, use `render_quality`,
+  `repair_progress` and `next`. Read **Repairing confirmed defects** in
+  `references/qa.md` only for that branch. Minor spacing or text-slack warnings
+  alone do not require changes. Never repeat an ineffective repair.
+- Check `delivery_status`, not just `ok`. Preserve the current HTML if PPTX is
+  deferred or fails. A null `pptx` is not a delivery, even if an older file
+  exists. Use **Export and runtime** for a retained HTML draft when indicated.
+  Report remaining defects and degraded output as partial. Do not claim
+  unperformed checks or a complete delivery when a requested file is missing.
+
 The CLI exporter carries each slide's speaker notes from the current HTML
 model into that slide's PPTX notes. It also appends embedded research facts to
 the first slide's notes as a deck-level source list. This preserves references, not
@@ -798,7 +739,7 @@ validate the package, and inspect visually only when requested or needed. Read
 escape route when controlled layouts cannot express the requirement and the user
 accepts the tradeoff. Read `references/pptxgenjs.md` or `references/html-first.md`
 then. This authorization applies to the requested alternative, not to a failed
-design acceptance; use the existing HTML delivery procedure above for that case.
+design acceptance; use **Export and runtime** for the retained HTML in that case.
 Do not change route for convenience. Direct PPTX line geometry must use
 nonnegative width/height.
 
@@ -869,33 +810,31 @@ decode and geometry checks remain program checks, independent of model vision.
 
 ## Export and runtime
 
-For every saved PPTX, run `scripts/validate_pptx_package.py output.pptx`.
-Pass `--source PATH` for each relevant original text with dates or ordered rates,
-and `--numeric-dates` when the user requests slash dates. The check reads text,
-native tables and linked notes in slide order. Review the paired passages in
-`fact_review` even when the numbers pass.
+The controlled finalizer already checks its own PPTX. For a saved PPTX
+from a different route (including an existing file edit), run the same check
+once and use the JSON evidence as above.
 
-HTML-only generation needs no export-host preflight. Normal PPTX delivery uses
-the finalization command above. For an existing or degraded HTML draft, run
-`scripts/check_html_export_env.js`, then `scripts/html_to_editable_pptx.js
-<primary_artifact> output.pptx` and validate the resulting file as above.
-Do not ask the user to request
-PPTX again, or restart authoring to export a usable draft. Read `references/runtime-office-raccoon.md`,
-`references/dependency-policy.md`, and `references/shell-safety.md` when needed.
-Use managed `BOX_AGENT_NODE`, `BOX_AGENT_PYTHON`, `BOX_AGENT_NPM` executables and
-managed package resolution, not bare require.resolve probes or system installs.
-A blocked export does not suppress an existing editable HTML deliverable.
+```bash
+"$BOX_AGENT_PYTHON" scripts/validate_pptx_package.py output.pptx --json
+```
+
+Use the same `--source` and `--numeric-dates` arguments when applicable.
+An invalid package must be repaired. A numeric review or unavailable check
+requires attention to that finding, not a new presentation. If the normal
+result was unverified, complete only the missing checks where possible.
+
+For existing or degraded HTML, run `scripts/check_html_export_env.js` and
+`scripts/html_to_editable_pptx.js <primary_artifact> output.pptx` on that
+same file, then check it as above. Keep a usable HTML file if PPTX export
+fails. HTML-only delivery needs no PPTX preflight. Use managed runtimes
+and consult `references/runtime-office-raccoon.md`, `references/dependency-policy.md`
+and `references/shell-safety.md` only if needed.
 
 The controlled canvas remains exactly 1920px × 1080px. Do not pass --width/--height;
 nonstandard exports require matching explicit --canvas WxH on the relevant tools.
-Every created/modified PPTX needs package validation, text extraction, placeholder
-scan, and page count/order checks. Use `"$BOX_AGENT_PYTHON" scripts/extract_text.py
-output.pptx` for text extraction: it includes native table cells and grouped
-text. Checking only `shape.text` misses table content. Before requesting a
-missing-text design correction, confirm the omission with this complete
-extraction or a rendered slide. Missing optional render dependencies do not
-block HTML. For maintenance, use `references/presentation-system.md` and the
-all-theme/all-layout matrix; it is not a routine authoring stage.
+For a missing or incomplete text check, use `scripts/extract_text.py` on the
+actual PPTX. Treat background art and editable picture objects separately.
+The all-theme/all-layout matrix is for maintenance only.
 
 ### 4.2 Visual inspection is optional
 
@@ -936,55 +875,28 @@ Do not start font investigations, repeated crops or a browser/server just to
 provide this preview. After the required content/format checks pass, deliver the
 files and disclose any unverified optional checks.
 
-**Trigger visual inspection only when:**
-1. The user explicitly requests visual quality inspection or layout review of the deck; a preview request alone does not qualify.
-2. A blocker-class issue is already suspected from structural QA (e.g. text-extract shows truncated content) and visual confirmation is needed to locate the failure.
-
-**When visual inspection runs:**
-1. One pass only. Classify findings per §4.1.
-2. Fix blockers, accept cosmetics, report.
-3. Do **not** re-render after the fix to verify cosmetics. Re-render only if the fix targeted a blocker.
-4. Do **not** trigger a second visual pass to "double-check" your own judgment.
-
-Rendering for the user's own preview (so they can open the PNGs) is fine and does not count as visual QA — just generate the images, do not narrate findings or self-critique.
+Inspect rendered pages only for an explicit visual review or to locate a
+suspected blocking defect. Follow the user's requested scope. Otherwise
+inspect just the suspect pages once. Revisit only affected pages after a
+material fix. A global layout change can affect the entire deck. Do not
+recheck cosmetics or repeat a judgment without new evidence.
 
 ### 4.3 Optional whole-deck overview
 
-At final delivery, prefer one contact sheet showing every slide in order, if
-current screenshots and the local renderer are available. This is a user preview,
-not an additional visual QA gate. Never block delivery on this preview.
-Use a four-column thumbnail grid in reading order (left to right, then top to
-bottom): 12 slides form 4 columns by 3 rows. Fewer than four slides use one row;
-an incomplete last row is fine. This is only a quick look at the overall style
-and composition, not a detailed slide review.
-
-Reuse screenshots from the final HTML export when available; identify them as
-HTML previews, not screenshots of the exported PowerPoint. Otherwise use an
-available browser to capture the final HTML slides, or an already usable PPTX
-renderer (`scripts/render_pptx.py <deck.pptx> --out qa/overview-slides --format png`).
-For browser capture, screenshot each slide element separately, preserving its
-aspect ratio and excluding editor toolbars, navigation, and surrounding page
-chrome. Do not use a full-page scrolling screenshot or a single tall strip of
-the entire deck as the overview. Do not change the actual deck layout to make
-the contact sheet.
-Do not install dependencies just for this optional preview. If capture is
-unavailable or fails, skip it without retries or asking the user to fix their
-machine. Missing preview alone does not make the deck incomplete.
-
-Use only current full-slide PNGs in a dedicated directory; check that their
-count and numeric order match the final deck. Never use generated asset images,
-stale screenshots, or a single Quick Look thumbnail as an all-slide overview.
-If any slide is missing, omit the overview. Combine a complete set with:
+For a requested overview reuse the current source previews and identify
+them as HTML. Never block delivery on this preview. Do not install dependencies
+just for this optional preview. If any slide is missing, omit the overview.
+When capture is needed, screenshot each slide element separately.
+Do not use a full-page scrolling screenshot. Preserve slide proportions.
+Use a dedicated folder of current, ordered PNGs. On a four-column grid,
+12 slides form 4 columns by 3 rows.
 
 ```bash
-"$BOX_AGENT_NODE" scripts/make_contact_sheet.js qa/overview-slides --out qa/deck-overview.png --cols 4 --thumb-width 480
+"$BOX_AGENT_NODE" scripts/make_contact_sheet.js qa/overview-slides --out qa/deck-overview.png --cols 4 --thumb-width 480 --publish-artifact
 ```
 
-If stitching fails or the dependency is missing, skip the preview. The helper's
-vision-review prompt/status belongs to opt-in visual QA; it does not require a
-reviewer or prevent delivery of this user preview. Embed only the successfully
-created contact sheet once, before the generation-details section. Do not
-embed individual slide screenshots by default.
+Embed only the successfully created contact sheet once. Skip unavailable
+optional previews without retries or additional review.
 
 ## 6. Final Response Format
 

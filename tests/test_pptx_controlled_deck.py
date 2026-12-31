@@ -16252,6 +16252,14 @@ def test_contact_sheet_reports_optional_unverified_review_without_blocking(tmp_p
     assert "must not block" in data["visualInspectionStatus"]
     assert "cannot read images" in Path(data["prompt"]).read_text()
 
+    public = tmp_path / "preview" / "overview.png"
+    preview = _run("make_contact_sheet.js", str(images), "--out", str(public), "--publish-artifact")
+    assert preview.returncode == 0, preview.stderr
+    receipt = json.loads(preview.stdout.splitlines()[-1])
+    assert public.is_file() and receipt["contactSheet"] == str(public)
+    assert "prompt" not in receipt and "visualInspectionStatus" not in receipt
+    assert not (public.parent / "vision-review-prompt.txt").exists()
+
 
 def test_open_composition_editor_refits_new_copy_and_preserves_saved_layout(tmp_path):
     deck = {"schema_version": 1, "title": "编辑开放构图", "theme_id": "sketch-whiteboard", "slides": [{"id": "closing", "layout_id": "closing-next-steps-v1", "props": {"eyebrow": "下一步", "title": "项目推进安排", "subtitle": "", "composition": "open", "actions": [{"label": "安排复盘", "detail": ""}], "contact": ""}}]}

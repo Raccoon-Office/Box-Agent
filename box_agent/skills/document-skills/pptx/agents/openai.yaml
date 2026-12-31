@@ -11,7 +11,7 @@ visual_quality_policy:
   default_visual_inspection: optional; follow SKILL.md section 4.2 triggers
   require_image_content_inspection: only when generated or source images are visually reviewed
   require_contact_sheet: only when rendered visual inspection is triggered
-  compare_source_previews_to_pptx_render: only for PPTX export or an explicit comparison request
+  compare_source_previews_to_pptx_render: only on explicit request or to locate a specific suspected export defect
   if_no_image_viewer_report: skip optional visual inspection and report the limitation; do not block otherwise valid HTML
 controlled_deck_policy:
   outline_first: every new controlled deck must write outline.json and pass validate_outline.js --report qa/outline_check.json before theme/layout selection; a complete user page list becomes a lightweight direct mapping

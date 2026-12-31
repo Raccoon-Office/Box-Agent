@@ -160,8 +160,9 @@ has DOM layout APIs.
 
 ## QA Requirements
 
-Run the same required package/text QA as other PPTX outputs. Rendered visual
-inspection follows the opt-in triggers in `SKILL.md` §4.2.
+Reuse the controlled finalizer's `pptx_review`. For direct exports check the
+actual file once using the standalone JSON command in `SKILL.md`. Render for
+visual inspection only when requested or to confirm a specific suspected defect.
 
 Additional editable-export checks:
 
@@ -173,9 +174,8 @@ Additional editable-export checks:
   runtime is unavailable, set `Rendering: BLOCKED`.
 - Check especially for text reflow, missing gradients, missing images,
   incorrect SVG conversion, wrong z-order, and shifted card/chart positions.
-- If render shows issues, fix `deck.json` and re-render `index.html` for a
-  controlled deck; fix `deck.html` directly only on the legacy route. Then
-  rerun `html_to_editable_pptx.js`.
+- Correct material defects in the source. Finalize the controlled deck or
+  re-export the legacy HTML. Recheck only the affected pages.
 
 Do not claim full fidelity from `dom-to-pptx` without rendered slide images.
 If runtime is blocked, report `Rendering: BLOCKED` and keep the limitation explicit.

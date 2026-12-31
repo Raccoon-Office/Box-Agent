@@ -15,14 +15,14 @@ let failureContext = null;
 function usage() {
   console.error(
     "Usage: finalize_controlled_deck.js deck.json --out index.html " +
-    "[--manifest assets/generated/manifest.json] [--require-pptx [--pptx output.pptx]]"
+    "[--manifest assets/generated/manifest.json] [--require-pptx [--pptx output.pptx] [--source PATH]... [--numeric-dates]]"
   );
   process.exit(2);
 }
 
 function parseArgs(argv) {
   if (!argv[0] || argv[0] === "--help" || argv[0] === "-h") usage();
-  const opts = { deck: argv[0], out: null, manifest: null, requirePptx: false, pptx: null };
+  const opts = { deck: argv[0], out: null, manifest: null, requirePptx: false, pptx: null, sources: [] };
   for (let index = 1; index < argv.length; index += 1) {
     const arg = argv[index];
     const value = argv[index + 1];
@@ -37,11 +37,16 @@ function parseArgs(argv) {
     } else if (arg === "--pptx" && value) {
       opts.pptx = value;
       index += 1;
+    } else if (arg === "--source" && value && !value.startsWith("--")) {
+      opts.sources.push(resolveArtifactPath(value));
+      index += 1;
+    } else if (arg === "--numeric-dates") {
+      opts.numericDates = true;
     } else {
       usage();
     }
   }
-  if (!opts.out || (opts.pptx && !opts.requirePptx)) usage();
+  if (!opts.out || (!opts.requirePptx && (opts.pptx || opts.sources.length || opts.numericDates))) usage();
   return opts;
 }
 
@@ -414,7 +419,43 @@ function runPostRenderStage(stage, scriptName, args, reportPath, strict = false)
   return normalized;
 }
 
-function exportRequiredPptx(htmlPath, pptxPath, slideCount, reportDir) {
+function checkPptx(candidate, slides, opts) {
+  const python = process.env.BOX_AGENT_PYTHON;
+  if (!python) return { package: "unverified", reason: "Managed Python unavailable" };
+  const result = spawnSync(python, [
+    path.join(__dirname, "validate_pptx_package.py"), candidate, "--json",
+    ...opts.sources.flatMap(source => ["--source", source]),
+    ...(opts.numericDates ? ["--numeric-dates"] : []),
+  ], { encoding: "utf8", timeout: 30000, maxBuffer: 16 * 1024 * 1024 });
+  if (result.error || ![0, 1].includes(result.status)) {
+    return { package: "unverified", reason: result.error?.message || tail(result.stderr) || "PPTX checker failed" };
+  }
+  let review;
+  try {
+    review = JSON.parse(result.stdout);
+  } catch {
+    return { package: "unverified", reason: tail(result.stderr) || "Missing PPTX report" };
+  }
+  if (review?.package === "invalid") throw new Error(review.errors.join("; "));
+  if (review?.package !== "valid" || !Array.isArray(review.pages) ||
+      !Array.isArray(review.findings) || !review.number_review?.status) {
+    return { package: "unverified", reason: "Incomplete PPTX report" };
+  }
+  if (review.slide_count !== slides.length || review.pages.length !== slides.length) {
+    throw new Error("PPTX page count differs from the current deck");
+  }
+  const compact = text => text.replace(/\s+/g, "");
+  slides.forEach((slide, index) => {
+    const expected = compact(slide.notes || "");
+    if (expected && !compact(review.pages[index].notes.join("")).includes(expected)) {
+      review.findings.push({ page: index + 1, issue: "speaker notes differ from the source slide" });
+    }
+  });
+  return review;
+}
+
+function exportRequiredPptx(htmlPath, pptxPath, slides, reportDir, opts) {
+  const slideCount = slides.length;
   let temporaryDir;
   try {
     fs.mkdirSync(path.dirname(pptxPath), { recursive: true });
@@ -436,6 +477,7 @@ function exportRequiredPptx(htmlPath, pptxPath, slideCount, reportDir) {
     if (receipt.pptx !== candidate || receipt.bytes !== fs.statSync(candidate).size || receipt.slideCount !== slideCount) {
       throw new Error("Exported PPTX file size or page count does not match the current deck");
     }
+    const review = checkPptx(candidate, slides, opts);
     // Export into a fresh sibling directory: an old delivery is never mistaken
     // for this run's output, and stays intact if conversion or validation fails.
     fs.renameSync(candidate, pptxPath);
@@ -452,7 +494,7 @@ function exportRequiredPptx(htmlPath, pptxPath, slideCount, reportDir) {
     } catch (_error) {
       // Optional previews cannot withhold a successfully exported PPTX.
     }
-    return { error: null, previews };
+    return { error: null, previews, review };
   } catch (error) {
     const message = error.message || String(error);
     console.error(`FINALIZE_STOP stage=pptx ${message}`);
@@ -473,6 +515,10 @@ function main() {
   if (pptxPath) {
     assertDistinctArtifactPaths(deckPath, pptxPath, "PPTX output");
     assertDistinctArtifactPaths(outputPath, pptxPath, "PPTX output");
+    for (const source of opts.sources) {
+      assertDistinctArtifactPaths(source, outputPath, "HTML output");
+      assertDistinctArtifactPaths(source, pptxPath, "PPTX output");
+    }
   }
   const artifactRoot = path.dirname(deckPath);
   const manifestPath = opts.manifest
@@ -594,9 +640,12 @@ function main() {
   // Once repairs stop, still export the final draft with its known limitations.
   const exportDeferred = Boolean(pptxPath && !quality.ok && (!used || repairProgress?.repair_allowed));
   const exported = pptxPath && !exportDeferred
-    ? exportRequiredPptx(outputPath, pptxPath, deck.slides.length, reportDir)
+    ? exportRequiredPptx(outputPath, pptxPath, deck.slides, reportDir, opts)
     : { error: null, previews: [] };
   const exportError = exported.error;
+  const review = exported.review;
+  const unverified = review && (review.package !== "valid" || review.number_review.status === "unverified");
+  const needsReview = unverified || review?.number_review.status === "review" || review?.findings.length > 0;
   const pptxPending = Boolean(exportError || exportDeferred);
   const qualityNext = correctionNext(quality, used, repairProgress, { pptxPending })
     || (correction === "failed" && !pptxPending
@@ -623,6 +672,7 @@ function main() {
       ? "runtime_probe" : null,
     imageLayoutReport?.advisory === true ? "image_layout_contract" : null,
     !quality.ok ? "render_quality" : null,
+    unverified ? "pptx_review" : null,
   ].filter(Boolean);
   const blockingImageIssues = Array.isArray(imageReport.blockingIssues)
     ? imageReport.blockingIssues
@@ -634,6 +684,9 @@ function main() {
   const { publishArtifact } = require("./artifact_delivery.js");
   publishArtifact(outputPath);
   if (pptxPath && !pptxPending) publishArtifact(pptxPath);
+  const reviewNext = needsReview
+    ? "Check the named pptx_review findings against the source. Correct confirmed errors only."
+    : null;
   const payload = {
     ok: !exportError && quality.ok,
     stage: exportError ? "pptx" : !quality.ok ? "render_quality" : "complete",
@@ -641,27 +694,34 @@ function main() {
     deck: deckPath,
     html: outputPath,
     pptx: pptxPending ? null : pptxPath,
+    pptx_review: review,
     pptx_export_deferred: exportDeferred,
     requested_format: opts.requirePptx ? "pptx" : "html",
     source_previews: exported.previews,
     preview_source: exported.previews.length ? "html" : null,
     media_bindings: mediaBindings,
     qa_reports: Object.values(reports),
-    warnings: warningCount,
+    warnings: warningCount + (review?.findings?.length || 0) + (review?.number_review?.status === "review" ? 1 : 0),
     degraded,
     degraded_stages: degradedStages,
     render_quality: quality,
     correction_required: !quality.ok && !used,
     repair_progress: repairProgress,
     numeric_gaps: numericGaps,
-    next: qualityNext || (!exportError && numericGaps.length
+    next: qualityNext || reviewNext || (!exportError && numericGaps.length
       ? "Check numeric_gaps against the requested page contents. Restore missing data on its assigned page. Keep intentional summaries."
       : null),
     blocking_issues: [...quality.issues.map(issue => `Page ${issue.page}: ${issue.detail}`),
       ...blockingImageIssues, ...(exportError ? [`PPTX export failed: ${exportError}`] : [])],
     delivery_status: deliveryStatus,
   };
-  writeJson(path.join(reportDir, "finalization.json"), payload);
+  const finalReport = path.join(reportDir, "finalization.json");
+  writeJson(finalReport, payload);
+  // Limit only the console copy. Keep findings for every page and complete evidence on disk.
+  if (review?.pages && JSON.stringify(review.pages).length > 8000) {
+    const { pages, ...summary } = review;
+    payload.pptx_review = { ...summary, pages_in: finalReport, omitted_pages: pages.length };
+  }
   console.log(JSON.stringify(payload));
   if (exportError || !quality.ok) process.exitCode = 1;
 }

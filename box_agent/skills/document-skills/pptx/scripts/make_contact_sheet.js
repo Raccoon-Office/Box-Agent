@@ -150,6 +150,12 @@ async function main() {
 
   fs.mkdirSync(path.dirname(outPath), { recursive: true });
   fs.writeFileSync(outPath, canvas.toBuffer("image/png"));
+  const sheet = { contactSheet: outPath, imageDir, images, count: images.length };
+  if (opts.publishArtifact) {
+    require("./artifact_delivery.js").publishArtifact(outPath);
+    console.log(JSON.stringify(sheet));
+    return;
+  }
   const promptPath = path.join(path.dirname(outPath), "vision-review-prompt.txt");
   fs.writeFileSync(
     promptPath,
@@ -167,15 +173,11 @@ async function main() {
       "",
     ].join("\n")
   );
-  if (opts.publishArtifact) require("./artifact_delivery.js").publishArtifact(outPath);
   console.log(
     JSON.stringify(
       {
-        contactSheet: outPath,
+        ...sheet,
         prompt: promptPath,
-        imageDir,
-        images,
-        count: images.length,
         visualInspectionStatus: "UNVERIFIED: contact sheet created; optional visual review must not block delivery",
       },
       null,
