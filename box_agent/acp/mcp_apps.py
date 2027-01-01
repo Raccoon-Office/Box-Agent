@@ -43,6 +43,10 @@ SNAPSHOT_EVENT = "mcp-app/snapshot"
 INTERACTION_EVENT = "mcp-app/interaction"
 
 
+def _retry_expired() -> dict:
+    return {"isError": True, "content": [{"type": "text", "text": "retry_expired"}]}
+
+
 def _error(code: str) -> RequestError:
     return RequestError(-32000, code, {"code": code})
 
@@ -756,9 +760,10 @@ class McpAppsACP:
                 return {"isError": True, "content": [{"type": "text", "text": "retry_declined"}]}
             if params.get("variantRetryApproved") is True and arguments.get("action") == "retry":
                 turn = getattr(state, "variant_turn", None)
-                retry = turn.retry_index(snapshot, arguments) if turn is not None else None
-                if retry is None:
-                    return {"isError": True, "content": [{"type": "text", "text": "retry_expired"}]}
+                index = turn.retry_index(snapshot, arguments) if turn is not None else None
+                if index is None:
+                    return _retry_expired()
+                retry = turn, index
             operation = self._execute(session_id, state, snapshot, binding, interaction_id, interaction, name,
                                       target.name, arguments, lambda: self._allowed_connectors(state, params), retry=retry)
         interaction.task = asyncio.create_task(operation, name="mcp-app-interaction")
@@ -930,10 +935,25 @@ class McpAppsACP:
             if _saved_snapshot(state, snapshot["toolCallId"]) is None:
                 raise _error("MCP_APP_SNAPSHOT_UNAVAILABLE")
             result = _bounded_copy(result, MAX_SNAPSHOT_BYTES)
-            await run_session_write(session_log, checkpoint, "completed", result=result)
-            variants = getattr(state, "variant_turn", None)
-            if variants is not None and not result.get("isError"):
-                variants.control(snapshot, result, retry=retry)
+            if retry is not None and not result.get("isError"):
+                turn, index = retry
+                if state.variant_turn is turn and not turn.closed:
+                    # Keep the durable receipt before dispatching billable work. The
+                    # same interaction joins this task until its final outcome is saved.
+                    await run_session_write(session_log, checkpoint, "completed", result=result)
+                if state.variant_turn is not turn or not turn.control(snapshot, result, retry=index):
+                    result = _retry_expired()
+                    # A turn may end while the queued receipt is being flushed.
+                    # Replay must return the final outcome even if notification is slow.
+                    try:
+                        await run_session_write(session_log, checkpoint, "completed", result=result)
+                    finally:
+                        await turn.expire_retry(index)
+            else:
+                await run_session_write(session_log, checkpoint, "completed", result=result)
+                variants = getattr(state, "variant_turn", None)
+                if variants is not None and not result.get("isError"):
+                    variants.control(snapshot, result)
             try:
                 self.observations.observe(session_id, snapshot["toolCallId"], name, arguments, result,
                                           started_at=observation_started_at)

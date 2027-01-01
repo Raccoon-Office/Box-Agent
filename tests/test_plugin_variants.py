@@ -332,3 +332,90 @@ async def test_candidate_stream_keeps_request_scope_and_provider_isolation(url, 
         assert request.headers["X-RACCOON-Call-Kind"] == "subagent_step"
     else:
         assert not any(key.startswith(("x-raccoon-", "x-client-")) for key in request.headers)
+
+
+@pytest.mark.parametrize("restored", [False, True])
+async def test_history_skips_local_refusals_without_using_a_turn(restored):
+    prior = Message(role="user", content="allowed")
+    refused = Message(role="user", content="blocked", input_facts={
+        "blocks": [{"type": "text", "text": "private input"}],
+        "policy": {"local_reply": "declined"},
+    })
+    if restored:
+        refused = Message.model_validate_json(refused.model_dump_json())
+    reply = Message(role="assistant", content="declined", source="runtime", runtime_kind="local_reply")
+    current = Message(role="user", content="new")
+    agent = SimpleNamespace(messages=[prior, refused, reply, current],
+                            tools={"sub_agent": SubAgentTool(llm=None, parent_tools={})})
+    state = SimpleNamespace(agent=agent)
+    async with variant_scope(state, settings(contextTurns=1), ("compare",), "one", AsyncMock(),
+                             current_input=current):
+        assert state.variant_turn.history == "user: allowed"
+
+
+@pytest.mark.parametrize("phase", ["live", "during_call", "during_receipt", "replaced"])
+async def test_retry_receipt_matches_dispatch_even_if_turn_ends(monkeypatch, phase):
+    from unittest.mock import Mock
+    from box_agent.acp import mcp_apps
+    from box_agent.tools import mcp_loader
+
+    turn = VariantTurn(settings(), "one", None, None)
+    turn._run = AsyncMock()
+    turn._deliver = AsyncMock(return_value=True)
+    turn.launch(local_tool(), "scope", {"id": turn.run_id, "keys": ["B", "A"], "tasks": ["one", "two"]})
+    await asyncio.gather(*turn.tasks)
+    turn._run.reset_mock()
+    card = dict(snapshot(turn.run_id), serverName="compare")
+    events = [{"type": "tool/call", "data": {"callId": "card"}},
+              {"type": mcp_apps.SNAPSHOT_EVENT, "data": card}]
+    log = SimpleNamespace(
+        append=lambda kind, data, **_: events.append({"type": kind, "data": data}),
+        flush=lambda: None, _active_events=lambda: events,
+        events_of_type=lambda kind: [e for e in events if e["type"] == kind],
+    )
+    state = SimpleNamespace(agent=SimpleNamespace(session_log=log, active_tool_run_context=object()),
+                            variant_turn=turn)
+    monkeypatch.setattr(mcp_loader, "resolve_mcp_app_tool", lambda *a, **kw: SimpleNamespace(name="action"))
+    host = object.__new__(mcp_apps.McpAppsACP)
+    host.sessions = {"s": state}
+    host.observations = Mock()
+    host._interactions = {}
+    binding = SimpleNamespace(server_identity="original", generation=1)
+    args = {"action": "retry", "id": turn.run_id, "keys": ["B"]}
+    params = dict(interactionId="retry", name="action", arguments=args, variantRetryApproved=True)
+    result = {"_meta": {VARIANTS: {"id": turn.run_id, "retry": 0}},
+              "structuredContent": {"rows": [{"key": "B", "state": "queued"}]}}
+
+    async def end_turn():
+        state.variant_turn = None
+        await turn.close()
+
+    async def invoke(*_):
+        if phase == "during_call":
+            await end_turn()
+        elif phase == "replaced":
+            state.variant_turn = Mock()
+        return result, args, 0
+
+    host._invoke = AsyncMock(side_effect=invoke)
+    write = mcp_apps.run_session_write
+
+    async def checkpoint(store, operation, status, **kwargs):
+        if phase == "during_receipt" and status == "completed" and state.variant_turn is turn:
+            await end_turn()
+        return await write(store, operation, status, **kwargs)
+
+    monkeypatch.setattr(mcp_apps, "run_session_write", checkpoint)
+    response = await host._call("s", state, card, binding, params)
+    assert await host._call("s", state, card, binding, params) == response
+    host._invoke.assert_awaited_once()
+    if phase == "replaced":
+        state.variant_turn.control.assert_not_called()
+    if phase == "live":
+        await asyncio.gather(*turn.tasks)
+        assert response == result
+        turn._run.assert_awaited_once_with(turn.tool, "scope", 0, "one")
+    else:
+        assert response["isError"] and response["content"][0]["text"] == "retry_expired"
+        turn._run.assert_not_awaited()
+        turn._deliver.assert_awaited_once_with(turn.tool, "scope", 0, state="cancelled", error="cancelled")

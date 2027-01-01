@@ -323,13 +323,19 @@ class VariantTurn:
             if (type(request.get("retry")) is int and request["retry"] == retry
                     and self.tasks[retry].done()):
                 self.tasks[retry] = self._start(retry)
-            return
+                return True
+            return False
         indexes = request.get("cancel")
         if not isinstance(indexes, list):
             return
         for i in indexes[:6]:
             if _integer(i, 0, len(self.tasks) - 1) and not self.tasks[i].done():
                 self.tasks[i].cancel()
+
+    async def expire_retry(self, index):
+        # The plugin already put this row in its queue. Only notify the original connection.
+        if self.tasks[index].done():
+            await self._deliver(self.tool, self.scope, index, state="cancelled", error="cancelled")
 
     async def close(self):
         self.closed = True
@@ -374,6 +380,8 @@ async def variant_scope(state, plan, selected, turn_id, resolve, *, current_inpu
         for message in messages:
             if (message.role not in ("user", "assistant") or message.source != "user"
                     or message.runtime_kind or message.tool_calls or message.compaction_node):
+                continue
+            if message.role == "user" and not message.is_user_request:
                 continue
             content = message.content
             if message.role == "user" and message.input_facts:
