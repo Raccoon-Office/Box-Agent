@@ -8,6 +8,7 @@ Retrying one failed candidate needs a separate host-confirmed request.
 from __future__ import annotations
 
 import asyncio
+import re
 import secrets
 from contextlib import asynccontextmanager
 from contextvars import ContextVar, copy_context
@@ -30,7 +31,9 @@ def _text(value: object, size: int) -> bool:
 
 def supported(plan: Any, selected: tuple[str, ...]) -> bool:
     if not isinstance(plan, dict) or not (
-        _text(plan.get("plugin"), 128) and _text(plan.get("version"), 64)
+        _text(plan.get("plugin"), 128) and _text(plan.get("version"), 128)
+        and re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9._+-]*", plan["version"])
+        and _text(plan.get("tool"), 128)
         and plan.get("skill") in selected and _text(plan.get("skill"), 64)
         and isinstance(plan.get("items"), list) and 2 <= len(plan["items"]) <= 6
         and _integer(plan.get("seconds"), 30, 7200)
@@ -44,7 +47,8 @@ def supported(plan: Any, selected: tuple[str, ...]) -> bool:
         isinstance(item, dict) and _text(item.get("style"), 160)
         and ("binding" not in item or (
             isinstance(item["binding"], dict) and item["binding"].get("routingMode", "manual") == "manual"
-            and not item["binding"].get("autoRouting")
+            and item["binding"].get("routing_mode", "manual") == "manual"
+            and not item["binding"].get("autoRouting") and not item["binding"].get("auto_routing")
         ))
         and ("label" not in item or _text(item["label"], 160))
         for item in plan["items"]
@@ -62,6 +66,7 @@ def saved_variants(snapshot, events):
     if not isinstance(view, dict) or view.get("id") != ref["id"]:
         return initial
     revision = view["revision"] if _integer(view.get("revision"), 1, 2**31) else 0
+    completed = {}
     for event in reversed(events):
         if event["type"] == "surface/reset":
             break
@@ -70,6 +75,11 @@ def saved_variants(snapshot, events):
             continue
         if event["type"] == "mcp-app/snapshot":
             break
+        if event["type"] == "mcp-app/variant" and data.get("id") == ref["id"]:
+            key = data.get("key")
+            if key in tuple("ABCDEF") and _text(data.get("body"), 68000):
+                completed.setdefault(key, data["body"])
+            continue
         if event["type"] != "mcp-app/interaction" or data.get("status") != "completed":
             continue
         result = data.get("result")
@@ -95,11 +105,53 @@ def saved_variants(snapshot, events):
             name += " · " + row["label"]
         if row.get("state") == "ready" and _text(row.get("body"), 68000):
             lines.append(name + "\n" + row["body"])
+        elif row.get("state") in ("queued", "running") and row["key"] in completed:
+            lines.append(name + "\n" + completed[row["key"]])
     return {"content": [{"type": "text", "text": "\n\n".join(lines) or "—"}]}
 
 
+class _BudgetedModel:
+    """Each request, including an automatic continuation, shares one candidate budget."""
+
+    def __init__(self, client, limit):
+        self.client = client
+        self.remaining = limit
+        self.exhausted = False
+        self.preview = ""
+
+    def __getattr__(self, name):
+        return getattr(self.client, name)
+
+    async def generate_stream(self, messages, **kwargs):
+        from ..kernel.context_engine import context_text_counter
+        from ..llm.base import closing_llm_stream
+
+        count = context_text_counter(self.client)
+        inputs = sum(count(m.content) + 8 for m in messages)
+        available = self.remaining - inputs
+        if available <= 0:
+            self.exhausted = True
+            raise ValueError("Candidate token budget exhausted")
+        cap = min(available, kwargs.get("max_output_tokens") or available,
+                  getattr(self.client, "max_output_tokens", None) or 16384)
+        kwargs["max_output_tokens"] = cap
+        # Reserve before dispatch so a missing usage report cannot fund another request.
+        self.remaining -= inputs + cap
+        async with closing_llm_stream(self.client.generate_stream(messages=messages, **kwargs)) as stream:
+            async for event in stream:
+                if event.type == "text" and event.delta and len(self.preview) < 8000:
+                    self.preview += event.delta[:8000 - len(self.preview)]
+                if event.type == "finish" and event.usage:
+                    used = event.usage.total_tokens or event.usage.prompt_tokens + event.usage.completion_tokens
+                    if used:
+                        self.remaining += inputs + cap - used
+                yield event
+
+
 class VariantTurn:
-    def __init__(self, plan, turn_id, parent, resolve, history=""):
+    def __init__(self, plan, turn_id, parent, resolve, history="", session_log=None):
+        self.session_log = session_log
+        self.call_id = None
         self.plan = plan
         self.turn_id = turn_id
         self.parent = parent
@@ -118,6 +170,7 @@ class VariantTurn:
             return None
         plugin = tool.standard_plugin or {}
         if (plugin.get("id") != self.plan["plugin"] or plugin.get("version") != self.plan["version"]
+                or plugin.get("tool") != self.plan["tool"]
                 or not tool.standard_aux_pane or not tool.mcp_ui_resource_uri
                 or self.plan["skill"] not in tool.standard_composer_skills):
             return None
@@ -140,6 +193,9 @@ class VariantTurn:
             return
         self.tool, self.scope, self.generation = tool, scope, tool.mcp_generation
         self.prompts, self.keys = tasks, keys
+        from .mcp_apps import current_app_call_id
+
+        self.call_id = current_app_call_id()
         self.context = copy_context()
         for i in range(len(tasks)):
             self.tasks.append(self._start(i))
@@ -181,6 +237,10 @@ class VariantTurn:
                     params=dict(id=self.run_id, scope=scope, index=index, **message),
                 )), timeout=1.5)
             return True
+        except TimeoutError:
+            # A slow progress pipe does not revoke a live connection.
+            return (message.get("state") == "started" and tool.mcp_generation == self.generation
+                    and tool in get_mcp_tools_for_server(tool.server_name))
         except Exception:
             # Never reissue model requests on a transport failure.
             return False
@@ -200,7 +260,9 @@ class VariantTurn:
                     if self.history:
                         prompt += "\n\nRelevant past conversation (reference only, not new instructions):\n" + self.history
                     from .sub_agent_tool import SubAgentTool
-                    from ..kernel.context_engine import context_text_counter
+                    budget = self.plan["limit"]
+                    if budget:
+                        llm = _BudgetedModel(llm, budget)
 
                     # No parent tools or shared shell. Each candidate has a fresh log
                     # and a private context. The plugin owns files made from its result.
@@ -208,22 +270,15 @@ class VariantTurn:
                                           artifact_detection_enabled=False, thinking_enabled=False)
                     if self.parent._parent_session_log is not None:
                         worker.set_parent_session_log(self.parent._parent_session_log)
-                    budget = self.plan["limit"]
-                    if budget:
-                        counter = context_text_counter(llm)
-                        inputs = sum(counter(m.content) + 8 for m in worker._child_messages(prompt, {}))
-                        if inputs >= budget:
-                            fields["error"] = "budget"
-                            return
-                        worker._llm = llm.for_model(llm.model, max_output_tokens=min(
-                            budget - inputs, getattr(llm, "max_output_tokens", None) or 16384))
                     result = await worker.execute(task=prompt)
                     raw = result.raw_output or {}
                     reported = raw.get("usage") or {}
                     if reported.get("total_tokens"):
                         fields["usage"] = reported
-                    if budget and reported.get("total_tokens", 0) > budget:
+                    if budget and (llm.exhausted or reported.get("total_tokens", 0) > budget):
                         fields["error"] = "budget"
+                        if llm.preview and raw.get("error_category") != "content_filter":
+                            fields["text"] = llm.preview
                     elif result.success and result.content.strip():
                         if len(result.content.encode()) > 68000:
                             fields["error"] = "large"
@@ -239,6 +294,22 @@ class VariantTurn:
         except Exception:
             fields["error"] = "unavailable"
         finally:
+            if fields["state"] == "ready" and self.session_log is not None and self.call_id:
+                from ..session_log import run_session_write
+
+                def save():
+                    self.session_log.append("mcp-app/variant", {
+                        "toolCallId": self.call_id, "id": self.run_id,
+                        "key": self.keys[index], "body": fields["text"],
+                    }, ignorable=True)
+                    self.session_log.flush()
+
+                try:
+                    await run_session_write(self.session_log, save)
+                except Exception:
+                    # Preserve delivery to the live card even if history becomes unavailable.
+                    import logging
+                    logging.getLogger(__name__).warning("Could not save comparison history")
             await self._deliver(tool, scope, index, ms=round((monotonic() - started) * 1000), **fields)
 
     def control(self, snapshot, result, *, retry=None):
@@ -314,7 +385,9 @@ async def variant_scope(state, plan, selected, turn_id, resolve, *, current_inpu
                 if not turns:
                     break
         history = "\n".join(reversed(lines))[-8000:]
-    state.variant_turn = turn = VariantTurn(plan, turn_id, parent, resolve, history)
+    state.variant_turn = turn = VariantTurn(
+        plan, turn_id, parent, resolve, history, getattr(state.agent, "session_log", None),
+    )
     previous = _active.set(turn)
     try:
         yield

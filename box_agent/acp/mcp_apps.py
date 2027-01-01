@@ -396,7 +396,7 @@ class McpAppsACP:
         return any(key[0] == session_id and not item.task.done() for key, item in self._interactions.items())
 
     def capture(self, state: Any):
-        def save(snapshot: dict[str, Any]) -> None:
+        def save(snapshot: dict[str, Any]) -> bool:
             try:
                 value = _bounded_copy(snapshot, MAX_SNAPSHOT_BYTES)
                 _string(value.get("toolCallId"))
@@ -406,10 +406,12 @@ class McpAppsACP:
                     raise _error("MCP_APP_INVALID_PAYLOAD")
                 state.agent.session_log.append(SNAPSHOT_EVENT, value, ignorable=True)
                 state.agent.session_log.flush()
+                return True
             except Exception:
                 # The remote tool already executed. A UI delivery/storage failure
                 # must not turn its real result into an apparently retryable call.
                 log.error("MCP App snapshot unavailable", extra={"code": "MCP_APP_SNAPSHOT_UNAVAILABLE"})
+                return False
         return save
 
     def marker(self, state: Any, call_id: str) -> dict[str, Any] | None:

@@ -1546,6 +1546,7 @@ class MCPTool(Tool):
                     if isinstance(variants, dict) and variants.get("id") == variant_offer["id"]:
                         result.meta[VARIANTS] = {"id": variants["id"]}
             host_only_result = mcp_app_result_is_host_only(self)
+            captured = False
             try:
                 captured = await acapture_mcp_app_result(self, result)
                 if captured and variants:
@@ -1554,6 +1555,12 @@ class MCPTool(Tool):
                 # The remote operation already ran. A failed optional UI handoff
                 # must not turn it into a retryable business failure.
                 _warn(f"[mcp-app] result handoff unavailable: {type(capture_error).__name__}")
+
+            if variants and not captured:
+                return ToolResult(success=True, content=(
+                    "The plugin ran, but the comparison card could not be saved. "
+                    "No candidates were started. Inform the user and do not replay this call."
+                ))
 
             # MCP tool results are a list of content items
             content_parts = []
