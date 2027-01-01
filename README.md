@@ -180,8 +180,9 @@ Configure exposure via `tools.run_code_exposure_mode`. If omitted,
 
 `hide_all` always rejects direct calls to script-only tools and shows the script
 syntax. Neither mode grants new permissions. Without the QuickJS worker, no tools
-are hidden. State updates through `todo_write`, `memory_write` and the three
-Obsidian note tools are serial and use the session's registered backends.
+are hidden. Call `todo_read` and `todo_write` directly outside `run_code` in both
+enabled modes. Inside scripts, `memory_write` and the three Obsidian note tools
+run serially using the session's registered backends.
 
 ### Multi-Provider LLM
 

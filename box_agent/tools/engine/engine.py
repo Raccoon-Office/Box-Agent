@@ -1030,6 +1030,9 @@ class DefaultToolEngine:
                     text_resolution = await self._result_text_hook(call, control.step, result, executed=call.executed)
             except asyncio.CancelledError:
                 if not preserve_result_on_cancel or not context.is_cancelled():
+                    if child_scope is not None and call.executed:
+                        # The writer committed, but the hook never cleared the result for delivery.
+                        child_scope.collect_file_changes(result.raw_output)
                     raise
                 hooks_interrupted = True
         if not skip_result_hooks and hooks_interrupted:

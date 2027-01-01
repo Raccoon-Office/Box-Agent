@@ -22,6 +22,7 @@ from ..file.email_tool import ReadEmailTool
 from ..file.jsonl_tool import JsonlQueryTool
 from ..file.read_tool import MissingFileResult, ReadTool
 from ..file.validate_table_tool import ValidateTableTool
+from ..file_change_receipts import committed_file_changes
 from ..file_tools import AppendTool, EditTool, SearchFilesTool, WriteTool
 from ..image_inspection_tool import ImageInspectionTool
 from ..jupyter_tool import SandboxStatusTool
@@ -218,6 +219,15 @@ class ChildToolScope:
     _readers: set[asyncio.Task[Any]] = field(default_factory=set)
     script_timeout: asyncio.Timeout | None = None
 
+    def collect_file_changes(self, raw: dict[str, Any] | None) -> list[str]:
+        """Keep only producer receipts, independently of text and media delivery."""
+        paths = []
+        for change in committed_file_changes(raw):
+            self.file_changes.append({k: change[k] for k in ("path", "before_sha256", "after_sha256")
+                                      if k in change})
+            paths.append(change["path"])
+        return paths
+
     def collect_result(self, reply: ChildReply, result: ToolResult, arguments: dict[str, Any], *,
                        modified: bool) -> None:
         """Retain completed effects even if a filter withholds their details."""
@@ -230,14 +240,8 @@ class ChildToolScope:
             return
         if result.success and result.image_context_eligible and result.image_content:
             self.native_images.append((result.image_source or "tool", result.image_content))
-        reply.write_paths = []
-        if isinstance(changes, list):
-            for change in changes:
-                if isinstance(change, dict) and isinstance(change.get("path"), str):
-                    self.file_changes.append({k: change[k] for k in ("path", "before_sha256", "after_sha256")
-                                              if k in change})
-                    reply.write_paths.append(change["path"])
-        elif reply.write_completed:
+        reply.write_paths = self.collect_file_changes(raw)
+        if not isinstance(changes, list) and reply.write_completed:
             path = raw.get("path") if result.state_changed else arguments.get("path")
             if isinstance(path, str):
                 reply.write_paths.append(path)

@@ -140,7 +140,8 @@ JavaScript 累计执行时间上限为 60 秒。
 
 `hide_all` 模式下，`run_code` 的说明会列出本轮转入脚本的工具，并始终拒绝直接调用这些工具、提示脚本写法。
 两种启用模式均沿用原权限。缺少 QuickJS 时不会隐藏工具。
-`todo_write`、`memory_write` 和三个 Obsidian 笔记工具复用当前会话的后端，串行执行。
+两种启用模式下，`todo_read` 和 `todo_write` 都只能在 `run_code` 脚本外直接调用。
+脚本内的 `memory_write` 和三个 Obsidian 笔记工具复用当前会话的后端，串行执行。
 
 ### 多 LLM 提供商
 

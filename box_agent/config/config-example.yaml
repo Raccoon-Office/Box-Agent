@@ -182,6 +182,10 @@ tools:
   # Basic tool switches
   enable_file_tools: true # File read/write/append/edit tools (ReadTool, WriteTool, AppendTool, EditTool)
   enable_bash: true # Bash command execution tool
+  enable_run_code: false # Optional QuickJS worker (run-code extra). True selects coexist when no mode is set.
+  # An explicit mode overrides enable_run_code. Default: off.
+  # off keeps direct tools, coexist adds run_code, hide_all routes eligible tools through run_code.
+  # run_code_exposure_mode: "off"
   # Optional trusted Codex ACP executable. Only read from the active user profile.
   # codex_acp_path: "/absolute/path/to/codex-acp"
   bash_default_timeout_seconds: 300 # Seconds before a foreground command moves to the background

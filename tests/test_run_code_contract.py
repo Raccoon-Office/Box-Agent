@@ -3,6 +3,7 @@
 import asyncio
 import base64
 import json
+from hashlib import sha256
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -18,7 +19,7 @@ from box_agent.tools import mcp_loader
 from box_agent.tools.base import Tool, ToolInvocationContext, ToolResult
 from box_agent.tools.engine.engine import DefaultToolEngine
 from box_agent.tools.engine.nested import SHORTCUTS
-from box_agent.tools.file_tools import WriteTool
+from box_agent.tools.file_tools import AppendTool, WriteTool
 from box_agent.tools.image_generation_tool import GenerateImageTool
 from box_agent.tools.image_inspection_tool import ImageInspectionTool
 from box_agent.tools.file_change_receipts import committed_file_changes
@@ -392,6 +393,43 @@ try {
     else:
         assert reply.success and reply.content.strip() == "model diagnostic"
     assert "host secret" not in str(reply) and "host detail" not in str(reply)
+
+
+@requires_quickjs
+async def test_timeout_during_append_result_hook_keeps_only_committed_receipt(tmp_path):
+    path = tmp_path / "notes.txt"
+    path.write_bytes(b"A")
+    writer = AppendTool(str(tmp_path), allow_full_access=False)
+    invoke = writer._invoke_validated
+
+    async def append(*args, **kwargs):
+        result = await invoke(*args, **kwargs)
+        return result.model_copy(update={"content": "private result", "image_content": [image_block()]})
+
+    writer._invoke_validated = append
+    entered = asyncio.Event()
+
+    async def after(ctx):
+        if ctx.payload["tool_name"] == "append_file":
+            entered.set()
+            await asyncio.Event().wait()
+        return ResultTextDecision.keep()
+
+    replies = []
+    reply = await run(tmp_path, 'console.log(await tools.append_file({path:"notes.txt", content:"B"}))',
+                      tools={writer.name: writer, "run_code": RunCodeTool()}, timeout=1, model_replies=replies,
+                      specs=(HookSpec("filter", ("tool.after_execution",), "result_text", after),))
+    assert entered.is_set() and not reply.success and "timed out" in reply.error
+    assert path.read_bytes() == b"AB"
+    assert reply.raw_output["calls"][0]["status"] == "unconfirmed"
+    assert reply.raw_output["file_changes_version"] == 2
+    assert reply.raw_output["file_changes"] == [{
+        "path": "notes.txt", "before_sha256": sha256(b"A").hexdigest(), "after_sha256": sha256(b"AB").hexdigest(),
+    }]
+    assert not reply.image_content and "private result" not in str((replies, reply.raw_output, reply.error))
+    handoff = SubAgentHandoff()
+    handoff.observe(reply)
+    assert handoff.artifacts == {"notes.txt": sha256(b"AB").hexdigest()}
 
 
 @requires_quickjs
