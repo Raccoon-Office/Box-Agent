@@ -12,10 +12,10 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
-from .base import EventEmittingTool, ToolInvocationContext, ToolInvocationRejected, ToolResult
+from .base import EventEmittingTool, ToolInterruptionReceipt, ToolInvocationContext, ToolInvocationRejected, ToolResult
 from .engine.contracts import PreparedTools, ToolDefinitionView
 from .engine.nested import (
-    DEFAULT_SHORTCUT, FILE_BODY_FIELDS, SHORTCUTS, ChildReply, ChildToolScope, available_shortcuts,
+    DEFAULT_SHORTCUT, FILE_BODY_FIELDS, SHORTCUTS, ChildReply, ChildToolScope, available_shortcuts, child_status,
     script_call_signature, script_method, script_route,
 )
 from .process_cleanup import await_cleanup, start_cleanup
@@ -636,18 +636,15 @@ async def _dispatch_child(
         record["write_completed"] = True
         if result.write_paths:
             record["paths"] = result.write_paths
+    record["status"] = child_status(result)
     if not result.success:
-        record["status"] = "failed"
         if isinstance(result, ChildReply) and result.result_kind == "bash":
             # Preserve the native failed receipt even when the script handles the exit code.
             return None, result.program_data
         if isinstance(result, ChildReply) and result.error_kind == "business":
             reason = json.dumps((result.error or "")[:200], ensure_ascii=False)
             notes[index] = f"{label} failed: {reason}"
-            missing = result.result_kind == "missing_file"
-            if missing:
-                record["status"] = "missing"
-            return ("FileNotFoundError" if missing else "ToolError"), result.error or tool
+            return ("FileNotFoundError" if record["status"] == "missing" else "ToolError"), result.error or tool
         message = f"Child {index} ({record['name']}): {result.error}"
         if (result.error or "").startswith("CHILD_TOOL_UNAVAILABLE:"):
             hint = None
@@ -658,7 +655,6 @@ async def _dispatch_child(
             else:
                 message += " Changing arguments cannot enable this tool. Use an available alternative."
         raise _ChildStopped(message, result.permission_request)
-    record["status"] = "ok"
     # Host-only pagination notices. Never pass the UI payload to the script.
     raw = result.raw_output if isinstance(result, ChildReply) and result.raw_output else {}
     if raw.get("has_more") is True or raw.get("truncated") is True:
@@ -854,7 +850,8 @@ class RunCodeTool(EventEmittingTool):
                     dispatch.script_timeout = timer
                     progress.file_changes = dispatch.file_changes
                 # QuickJS excludes async host waits from its own execution timer.
-                return await self._run(code, dispatch, _JS_TIMEOUT_SECONDS, progress, notes)
+                return await self._run(code, dispatch, _JS_TIMEOUT_SECONDS, progress, notes,
+                                       context.interruption_receipt if context else None)
         except asyncio.TimeoutError:
             return progress.failure("run_code timed out", keep_output=True)
         except _ChildStopped as exc:
@@ -866,6 +863,7 @@ class RunCodeTool(EventEmittingTool):
 
     async def _run(
         self, code: str, dispatch: _Dispatch | None, js_timeout: int, progress: _ChildProgress, notes: dict[int, str],
+        receipt: ToolInterruptionReceipt | None,
     ) -> ToolResult:
         prepared: PreparedTools | None = None
         if isinstance(dispatch, ChildToolScope):
@@ -878,7 +876,12 @@ class RunCodeTool(EventEmittingTool):
         # eval_async runs CPU-bound JS synchronously and JS can catch cancellation.
         # Keep the deadline and real tool tasks outside that event loop.
         async with _worker_process() as process:
-            return await self._drive(process, code, js_timeout, names, prepared, dispatch, progress, notes)
+            try:
+                return await self._drive(process, code, js_timeout, names, prepared, dispatch, progress, notes)
+            finally:
+                # Children have settled. Publish only host receipts before cancellable worker cleanup.
+                if receipt is not None and progress.calls:
+                    receipt.result = ToolResult(success=False, raw_output=progress.receipt())
 
     async def _drive(
         self, process: asyncio.subprocess.Process, code: str, js_timeout: int, names: set[str],

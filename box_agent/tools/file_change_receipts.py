@@ -24,6 +24,10 @@ MAX_CHECKPOINT_FILE_BYTES = 50 * 1024 * 1024
 _CHECKPOINT_IGNORED_SEGMENTS = frozenset({'.box-agent', '.box-agent-scratch'})
 _CHECKPOINT_IGNORED_ROOT_SEGMENTS = frozenset({'.box-agent-staging'})
 
+_active_write_context: ContextVar[ToolInvocationContext | None] = ContextVar(
+    "write_file_context", default=None
+)
+
 
 @dataclass(frozen=True, slots=True)
 class FileWriteInvocationContext(ToolInvocationContext):
@@ -451,6 +455,13 @@ def file_change_result(result: ToolResult, workspace_dir: str | Path, target: Pa
     raw.update(file_changes_version=2, file_changes=[{
         'path': relative, 'before_sha256': before, 'after_sha256': after,
     }])
+    # Direct writers can be interrupted while returning from the commit thread.
+    # Batch writers own their separate receipt until all rollback decisions settle.
+    context = _active_write_context.get()
+    if context is not None and context.interruption_receipt is not None:
+        context.interruption_receipt.result = ToolResult(
+            success=True, raw_output={"file_changes_version": 2, "file_changes": raw["file_changes"]},
+        )
     return result.model_copy(update={'raw_output': raw})
 
 
@@ -573,6 +584,8 @@ async def persist_file_change(workspace_dir: str, target: Path | None,
 class FileChangeReceiptMixin:
     """Coordinate direct file tools without holding locks during script/model I/O."""
 
+    uses_invocation_context = True
+
     def _direct_file_target(self, arguments: dict) -> Path:
         from .file_tools import _resolve_from_active_root
         target = _resolve_from_active_root(arguments['path'], workspace_dir=self.workspace_dir,
@@ -593,4 +606,8 @@ class FileChangeReceiptMixin:
                     if error := context.validate_write_target(target):
                         return error
                 check_tool_cancellation()
-                return await super()._invoke_validated(arguments, context=context)
+                token = _active_write_context.set(context)
+                try:
+                    return await super()._invoke_validated(arguments, context=context)
+                finally:
+                    _active_write_context.reset(token)

@@ -54,7 +54,7 @@ from ..jobs import (
 from ..process_cleanup import await_cleanup, start_cleanup
 from ..todo_tool import TodoReview
 from ..execution_result_tool import EXECUTION_RESULT_TOOL_NAME, ExecutionReview, ReportExecutionResultTool
-from ..file_change_receipts import persist_file_change
+from ..file_change_receipts import committed_file_changes, persist_file_change
 from ..delegated_budget import DelegatedBudget, bind_budgets, current_budgets
 from ..local_tool_exposure import PLANNING_TOOL_NAMES
 from ..sub_agent_capabilities import DELEGATION_TOOLS, MAX_DELEGATION_DEPTH, active_delegation, delegation_depth
@@ -768,7 +768,7 @@ class DefaultToolEngine:
         # reads and hosted searches; admission still demotes interactive calls.
         call.parallel = self._concurrency_safe(call)
         start = self._start_call(call, prepared, control, summary, search)
-        async with scope.schedule(call, start):
+        async with scope.schedule(call, start, self._can_join):
             if (call.allowed and self._options.artifact_detection_enabled
                     and self._context.workspace_dir and _needs_workspace_diff(call)):
                 call.before_files = await _discover_files(
@@ -776,20 +776,34 @@ class DefaultToolEngine:
                 )
             result = ToolResult(success=False, error="Child invocation interrupted")
             request = self._request(call, prepared)
+            receipt = ToolInterruptionReceipt()
             # Script calls belong to this agent. Keep inherited quotas, reserving
             # this agent's delegation budget for the sub-agents it starts.
             with bind_budgets(self._ancestor_budgets):
-                async with aclosing(self._scheduler.invoke_serial(request)) as records:
-                    async for record in records:
-                        if isinstance(record, ToolInvocationCompleted):
-                            result = record.result
-                # Keep retries in the original budget and scheduling scope. Only the
-                # parent emits public progress, including during a child retry.
-                async for _ in self._finish_call(
-                    call, result, prepared, control, summary, search, set(), child_scope=scope,
-                    child_request=request, child_record=child_record, deliveries=deliveries,
-                ):
-                    pass
+                try:
+                    async with aclosing(self._scheduler.invoke_serial(request, receipt=receipt)) as records:
+                        async for record in records:
+                            if isinstance(record, ToolInvocationCompleted):
+                                result = record.result
+                    # Keep retries in the original budget and scheduling scope. Only the
+                    # parent emits public progress, including during a child retry.
+                    async for _ in self._finish_call(
+                        call, result, prepared, control, summary, search, set(), child_scope=scope,
+                        child_request=request, child_record=child_record, child_receipt=receipt, deliveries=deliveries,
+                    ):
+                        pass
+                except asyncio.CancelledError:
+                    if child_record is not None:
+                        if call.execution_result is None and receipt.result is not None:
+                            # The producer committed before the scheduler could yield its result.
+                            paths = scope.collect_file_changes(receipt.result.raw_output)
+                            if paths or receipt.result.state_changed:
+                                child_record["write_completed"] = True
+                        if call.child_result is not None:
+                            from .nested import child_status
+
+                            child_record["status"] = child_status(call.child_result)
+                    raise
         assert call.child_result is not None
         return call.child_result
 
@@ -894,6 +908,7 @@ class DefaultToolEngine:
         *, skip_result_hooks: bool = False, preserve_result_on_cancel: bool = False,
         child_scope: ChildToolScope | None = None, child_request: ToolInvocationRequest | None = None,
         child_record: dict[str, Any] | None = None,
+        child_receipt: ToolInterruptionReceipt | None = None,
         deliveries: list[str] | None = None,
     ) -> AsyncIterator[AgentEvent]:
         context = self._context
@@ -921,7 +936,8 @@ class DefaultToolEngine:
                             invocation_context=self._invocation_context(call),
                             on_invoke=lambda: setattr(call, "invoked", True),
                             admission_check=retry_offer_error if call.routed or getattr(self._tool_exposure, "stable_prefix", False) else None,
-                        )
+                        ),
+                        receipt=child_receipt,
                     ),
                     on_retry=None if child_request is not None else lambda retry: self._log_result(call, retry),
                 )) as records:
@@ -955,10 +971,12 @@ class DefaultToolEngine:
             and (result.raw_output or {}).get("code") not in {"INVALID_TOOL_SCHEMA", "INVALID_TOOL_ARGUMENTS"}
         )
         deferred = (result.raw_output or {}).get("code") in {"BACKGROUND_JOB_STARTED", "BACKGROUND_JOB_PROMOTED"}
-        # Record the registered job before cancellable hooks. The script still receives only filtered data.
-        if (child_record is not None and call.executed and deferred and isinstance(call.target, BashTool)
-                and isinstance(result, BashOutputResult) and result.bash_id):
-            child_record["job_id"] = result.bash_id
+        # Preserve execution facts before cancellable hooks. Paths and text still require delivery.
+        if child_record is not None and call.executed:
+            if result.state_changed or any(committed_file_changes(result.raw_output)):
+                child_record["write_completed"] = True
+            if deferred and isinstance(call.target, BashTool) and isinstance(result, BashOutputResult) and result.bash_id:
+                child_record["job_id"] = result.bash_id
         # Delegated reads can fail validation before on_invoke. Count retries
         # without marking a rejected read as executed or charging its parent.
         if (call.executed and not deferred) or (
@@ -1142,7 +1160,6 @@ class DefaultToolEngine:
         # Dedupe and bind without suspending between reading and updating seen keys.
         prepared = prepare_tool_result(data)
         reply = child_reply(call, data.result, data.visible_content, data.visible_error, prepared=prepared)
-        call.child_result = reply
 
         # Only approved values can cross into the script.
         modified = prepared.modified or suppressed or call.execution_result is None or (
@@ -1183,7 +1200,11 @@ class DefaultToolEngine:
                     self._log_result(replace(call, arguments=diagnostic), filtered)
                 except Exception:
                     _log.warning("Child tool result logging failed for %s", call.call_id)
-            return finish_tool_result(audit, prepared)
+            outcome = finish_tool_result(audit, prepared)
+            # run_session_io settles this worker even when its await is cancelled.
+            # Only a completed audit confirms a child, never a pending hook or archive.
+            call.child_result = reply
+            return outcome
 
         # The session logger and correction observer are stateful. Serialize
         # only those writers, never tool execution, result hooks or archives.

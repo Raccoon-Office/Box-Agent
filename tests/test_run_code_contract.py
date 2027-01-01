@@ -3,6 +3,7 @@
 import asyncio
 import base64
 import json
+import time
 from hashlib import sha256
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -19,7 +20,7 @@ from box_agent.tools import mcp_loader
 from box_agent.tools.base import Tool, ToolInvocationContext, ToolResult
 from box_agent.tools.engine.engine import DefaultToolEngine
 from box_agent.tools.engine.nested import SHORTCUTS
-from box_agent.tools.file_tools import AppendTool, WriteTool
+from box_agent.tools.file_tools import AppendTool, EditTool, WriteTool
 from box_agent.tools.image_generation_tool import GenerateImageTool
 from box_agent.tools.image_inspection_tool import ImageInspectionTool
 from box_agent.tools.file_change_receipts import committed_file_changes
@@ -230,6 +231,48 @@ return rows.map(row => row.records);
 
 
 @requires_quickjs
+async def test_image_generation_peers_overlap_but_wait_for_readers_on_both_sides(tmp_path, monkeypatch):
+    from tests.test_image_inspection_tool import FakeVisionLLM, _ONE_PIXEL_PNG
+
+    (tmp_path / "before.png").write_bytes(_ONE_PIXEL_PNG)
+    inspected = []
+    started = 0
+    both = asyncio.Event()
+
+    async def generate(request):
+        nonlocal started
+        assert inspected == ["before.png"]
+        started += 1
+        if started == 2:
+            both.set()
+        await asyncio.wait_for(both.wait(), 2)
+        return httpx.Response(200, json={"data": [{"b64_json": base64.b64encode(_ONE_PIXEL_PNG).decode()}]})
+
+    patch_async_client(monkeypatch, generate)
+    generator = GenerateImageTool(workspace_dir=str(tmp_path), allow_full_access=False,
+                                  endpoint="https://image.example.test/v1/images/generations", api_key="fixture")
+    reader = ImageInspectionTool(FakeVisionLLM(), str(tmp_path), allow_full_access=False, native_supported=True)
+    inspect = reader._invoke_validated
+
+    async def read(args, *, context):
+        result = await inspect(args, context=context)
+        inspected.extend(args["image_paths"])
+        return result
+
+    monkeypatch.setattr(reader, "_invoke_validated", read)
+    reply = await run(tmp_path, """
+await Promise.all([
+  tools.inspect_images({image_paths:["before.png"], question:"inspect"}),
+  tools.generate_image({prompt:"tree", output_path:"tree.png"}),
+  tools.generate_image({prompt:"lake", output_path:"lake.png"}),
+  tools.inspect_images({image_paths:["tree.png","lake.png"], question:"inspect"})
+]);
+""", tools={t.name: t for t in (generator, reader, RunCodeTool())}, max_parallel_tools=4)
+    assert reply.success, reply.error
+    assert both.is_set() and inspected == ["before.png", "tree.png", "lake.png"]
+
+
+@requires_quickjs
 @pytest.mark.parametrize("publish", [False, True])
 async def test_generated_path_from_model_context_and_native_file_receipt(tmp_path, monkeypatch, publish):
     patch_async_client(monkeypatch, lambda request: httpx.Response(
@@ -396,7 +439,67 @@ try {
 
 
 @requires_quickjs
-async def test_timeout_during_append_result_hook_keeps_only_committed_receipt(tmp_path):
+@pytest.mark.parametrize("tool_name", ["apply_patch", "edit_file", "append_file", "write_file"])
+async def test_timeout_after_file_commit_keeps_verified_changes_once(tmp_path, monkeypatch, tool_name):
+    from box_agent.tools import attachment_versions, file_tools
+    from box_agent.tools.background_delegation import _WriteScopedTool
+    from box_agent.tools.file import apply_patch_tool
+    from tests.test_apply_patch import batch, selected_reader
+
+    path = tmp_path / "a.txt"
+    path.write_text("old\n")
+    expected = ["a.txt"]
+    if tool_name == "apply_patch":
+        (tmp_path / "b.txt").write_text("old\n")
+        (tmp_path / "alias.txt").hardlink_to(path)
+        tool = apply_patch_tool.ApplyPatchTool(str(tmp_path), allow_full_access=False)
+        reader, _ = selected_reader(tool, tmp_path, full=False)
+        assert (await reader.invoke({"path": path.name})).success
+        owner, operation = apply_patch_tool, "_release_links"
+        args = batch("a.txt", "b.txt")
+        expected = ["a.txt", "b.txt"]
+    elif tool_name == "edit_file":
+        tool = EditTool(str(tmp_path), allow_full_access=False)
+        owner, operation = tool, "_commit_edit"
+        args = {"path": "a.txt", "old_str": "old", "new_str": "new"}
+    elif tool_name == "append_file":
+        tool = _WriteScopedTool(AppendTool(str(tmp_path), allow_full_access=False), str(tmp_path), (path.name,))
+        owner, operation = file_tools, "_replace_child_file"
+        args = {"path": "a.txt", "content": "new\n"}
+    else:
+        tool = WriteTool(str(tmp_path), allow_full_access=False)
+        owner, operation = attachment_versions, "record_unrestricted_write"
+        args = {"path": "a.txt", "content": "new\n"}
+    original = getattr(owner, operation)
+
+    def slow_return(*args, **kwargs):
+        result = original(*args, **kwargs)
+        time.sleep(1.1)  # The file is committed, but the I/O worker has not returned.
+        return result
+
+    monkeypatch.setattr(owner, operation, slow_return)
+    replies = []
+    token = file_tools.child_file_versions.set({} if tool_name == "append_file" else None)
+    try:
+        if tool_name == "append_file":
+            file_tools.record_child_write(path)
+        reply = await run(tmp_path, f"await tools.{tool_name}({json.dumps(args)})", timeout=1,
+                          tools={tool_name: tool, "run_code": RunCodeTool()}, model_replies=replies)
+    finally:
+        file_tools.child_file_versions.reset(token)
+    assert not reply.success and "timed out" in reply.error
+    contents = "old\nnew\n" if tool_name == "append_file" else "new\n"
+    assert all((tmp_path / name).read_text() == contents for name in expected)
+    assert [change["path"] for change in committed_file_changes(reply.raw_output)] == expected
+    for change in committed_file_changes(reply.raw_output):
+        assert change["after_sha256"] == sha256((tmp_path / change["path"]).read_bytes()).hexdigest()
+    assert reply.raw_output["calls"] == [{"name": tool_name, "status": "unconfirmed", "write_completed": True}]
+    assert f"Completed writes before failure: 1 {tool_name}" in replies[0]
+
+
+@requires_quickjs
+@pytest.mark.parametrize("hook", ["tool.after_execution", "tool.finished"])
+async def test_timeout_during_append_result_hook_keeps_only_committed_receipt(tmp_path, hook):
     path = tmp_path / "notes.txt"
     path.write_bytes(b"A")
     writer = AppendTool(str(tmp_path), allow_full_access=False)
@@ -413,20 +516,27 @@ async def test_timeout_during_append_result_hook_keeps_only_committed_receipt(tm
         if ctx.payload["tool_name"] == "append_file":
             entered.set()
             await asyncio.Event().wait()
-        return ResultTextDecision.keep()
+        if hook == "tool.after_execution":
+            return ResultTextDecision.keep()
 
+    kind = "result_text" if hook == "tool.after_execution" else "observer"
     replies = []
     reply = await run(tmp_path, 'console.log(await tools.append_file({path:"notes.txt", content:"B"}))',
                       tools={writer.name: writer, "run_code": RunCodeTool()}, timeout=1, model_replies=replies,
-                      specs=(HookSpec("filter", ("tool.after_execution",), "result_text", after),))
+                      specs=(HookSpec("filter", (hook,), kind, after),))
     assert entered.is_set() and not reply.success and "timed out" in reply.error
     assert path.read_bytes() == b"AB"
-    assert reply.raw_output["calls"][0]["status"] == "unconfirmed"
+    call, = reply.raw_output["calls"]
+    assert call["status"] == ("unconfirmed" if hook == "tool.after_execution" else "ok")
+    assert call["write_completed"] and "paths" not in call
+    assert "Completed writes before failure: 1 append_file" in replies[0]
     assert reply.raw_output["file_changes_version"] == 2
     assert reply.raw_output["file_changes"] == [{
         "path": "notes.txt", "before_sha256": sha256(b"A").hexdigest(), "after_sha256": sha256(b"AB").hexdigest(),
     }]
-    assert not reply.image_content and "private result" not in str((replies, reply.raw_output, reply.error))
+    # Only the observer runs after native media have cleared the result filter.
+    assert bool(reply.image_content) is (hook == "tool.finished")
+    assert "private result" not in str((replies, reply.raw_output, reply.error))
     handoff = SubAgentHandoff()
     handoff.observe(reply)
     assert handoff.artifacts == {"notes.txt": sha256(b"AB").hexdigest()}

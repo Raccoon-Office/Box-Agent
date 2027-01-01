@@ -2816,6 +2816,59 @@ await tools.read_file({path: "second"});
     assert [data["success"] for _, data in audit.traces] == ([True, False] if expected == 2 else [True])
 
 
+@requires_quickjs
+async def test_timeout_during_audit_keeps_finalized_failure(tmp_path, monkeypatch, audit):
+    import time
+
+    reader = ReadTool(str(tmp_path), False)
+    trace = result_pipeline.emit_session_trace
+
+    def pause_after_trace(event, **kwargs):
+        trace(event, **kwargs)
+        if event == "tool.response" and kwargs["data"]["tool_name"] == "read_file":
+            time.sleep(1.1)
+
+    monkeypatch.setattr(result_pipeline, "emit_session_trace", pause_after_trace)
+    monkeypatch.setattr(reader, "_invoke_validated", AsyncMock(return_value=ToolResult(
+        success=False, error_kind="business", error="page failed",
+    )))
+    result = await run(tmp_path, 'await tools.read_file({path:"page"})', timeout=1,
+                       tools={reader.name: reader, "run_code": RunCodeTool()}, specs=(audit.hook,))
+    assert not result.success and "timed out" in result.error
+    assert len(audit.traces) == len(audit.logs) == len(audit.observed) == 1
+    assert not audit.traces[0][1]["success"] and not audit.finished
+    assert result.raw_output["calls"] == [{"name": "read_file", "status": "failed"}]
+
+
+@requires_quickjs
+async def test_cancellation_during_worker_cleanup_keeps_finalized_children(tmp_path, monkeypatch, audit):
+    from box_agent.tools.memory_tool import MemoryWriteTool
+
+    cancel = asyncio.Event()
+    cleanup = run_code.await_cleanup
+
+    async def pause_after_reap(*args, **kwargs):
+        await cleanup(*args, **kwargs)
+        cancel.set()
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(run_code, "await_cleanup", pause_after_reap)
+    memory = Mock()
+    memory.read_context.return_value = "saved"
+    tools = {t.name: t for t in (RunCodeTool(), MemoryWriteTool(memory), ReadTool(str(tmp_path), False))}
+    result = await asyncio.wait_for(run(tmp_path, """
+await tools.memory_write({content:"once", category:"context", topic:"project"});
+await tools.read_file({path:"missing.md"});
+""", tools=tools, specs=(audit.hook,), is_cancelled=cancel.is_set), 5)
+    assert cancel.is_set() and not result.success and "cancel" in result.error.lower()
+    assert [data["success"] for _, data in audit.traces] == [True, False]
+    assert result.raw_output["successful_child_calls"] == 1
+    written, failed = result.raw_output["calls"]
+    assert written["status"] == "ok" and written["write_completed"]
+    assert failed["status"] == "missing" and not failed.get("write_completed")
+    memory.append_context.assert_called_once_with("once", topic="project")
+
+
 def test_tool_logger_adds_parent_only_to_child_results(monkeypatch):
     from box_agent.logger import AgentLogger
 
@@ -3295,6 +3348,61 @@ throw Error("boom");
     assert not result.success and "1 memory_write 'memory.md'" in result.error
     assert not result.raw_output["calls"][1].get("write_completed")
     backend.write_core_memory.assert_awaited_with("memory.md", content="two")
+
+
+@requires_quickjs
+async def test_memory_write_keeps_only_commit_marker_when_result_hook_times_out(tmp_path):
+    from box_agent.tools.memory_tool import MemsenseMemoryMutationTool
+
+    backend = SimpleNamespace(core_tool_paths=["user.md", "memory.md"], log_failure=Mock(),
+                              write_core_memory=AsyncMock(return_value={
+                                  "path": "memory.md", "operation": "write", "exists": True,
+                              }))
+    waiting = asyncio.Event()
+
+    async def after(ctx):
+        if ctx.payload.get("parent_tool_call_id"):
+            waiting.set()
+            await asyncio.Event().wait()
+        return ResultTextDecision.keep()
+
+    tools = {"run_code": RunCodeTool(), "memory_write": MemsenseMemoryMutationTool(backend, "write")}
+    result = await run(tmp_path, 'await tools.memory_write({content:"private",path:"memory.md"})',
+                       tools=tools, timeout=2,
+                       specs=(HookSpec("filter", ("tool.after_execution",), "result_text", after),))
+    assert waiting.is_set() and not result.success and "timed out" in result.error
+    backend.write_core_memory.assert_awaited_once_with("memory.md", content="private")
+    assert "Completed writes before failure: 1 memory_write" in result.error
+    assert result.raw_output["calls"] == [{"name": "memory_write", "status": "unconfirmed", "write_completed": True}]
+    assert "memory.md" not in result.error and "private" not in result.error
+
+
+@requires_quickjs
+@pytest.mark.parametrize("daily", [False, True])
+@pytest.mark.parametrize("committed", [False, True], ids=["during-write", "during-open"])
+async def test_obsidian_timeout_marks_only_confirmed_writes(tmp_path, daily, committed):
+    from box_agent.tools.obsidian_tool import ObsidianDailyNoteTool, ObsidianUpdateNoteTool
+
+    calls = []
+
+    async def invoke(args):
+        calls.append(args[0])
+        if committed and len(calls) == 1:
+            return ToolResult(success=True, content="private")
+        await asyncio.Event().wait()
+
+    tool = (ObsidianDailyNoteTool if daily else ObsidianUpdateNoteTool)(client=SimpleNamespace(run=invoke))
+    args = 'action:"prepend"' if daily else 'path:"log.md",mode:"append"'
+    result = await run(tmp_path, f'await tools.{tool.name}({{{args},content:"once"}})',
+                       tools={tool.name: tool, "run_code": RunCodeTool()}, timeout=2)
+    steps = ["daily:prepend", "daily"] if daily else ["append", "open"]
+    assert calls == (steps if committed else steps[:1])
+    assert not result.success and "timed out" in result.error
+    call, = result.raw_output["calls"]
+    assert call["status"] == "unconfirmed" and "paths" not in call
+    assert bool(call.get("write_completed")) == committed
+    assert ("Completed writes before failure" in result.error) == committed
+    assert "log.md" not in result.error and "private" not in result.error
 
 
 @requires_quickjs

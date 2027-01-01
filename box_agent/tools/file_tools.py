@@ -26,6 +26,7 @@ from ..model_history import is_model_history_placeholder
 from ..session_log import run_session_io
 from .file_change_receipts import (
     FileChangeReceiptMixin,
+    _active_write_context,
     abefore_write,
     acapture_before_bytes,
     file_change_result,
@@ -745,11 +746,6 @@ class _CommittedTextWrite:
     result: ToolResult
 
 
-_active_write_context: ContextVar[ToolInvocationContext | None] = ContextVar(
-    "write_file_context", default=None
-)
-
-
 class _WriteCompletionCheck:
     """Require writes attempted in this run to reach an atomic commit or explicit cancel."""
 
@@ -796,7 +792,6 @@ class WriteTool(FileChangeReceiptMixin, Tool):
     """Atomically write a UTF-8 file in one call or ordered chunks."""
 
     aliases = ("write",)
-    uses_invocation_context = True
 
     async def create_completion_gate(self, context: CompletionContext) -> _WriteCompletionCheck:
         return _WriteCompletionCheck(self)
@@ -816,11 +811,7 @@ class WriteTool(FileChangeReceiptMixin, Tool):
             if context is not None and isinstance(context.completion_gate, _WriteCompletionCheck)
             else None
         )
-        token = _active_write_context.set(context)
-        try:
-            result = await super()._invoke_validated(arguments, context=context)
-        finally:
-            _active_write_context.reset(token)
+        result = await super()._invoke_validated(arguments, context=context)
         if gate is not None:
             gate.observe(result)
         return result
@@ -1321,10 +1312,6 @@ class WriteTool(FileChangeReceiptMixin, Tool):
             created = True
         self._pending.pop(state.target, None)
         record_child_write(state.target)
-        from .attachment_versions import record_unrestricted_write
-        await asyncio.to_thread(record_unrestricted_write, self, state.target, digest)
-        if self._perm:
-            await asyncio.to_thread(self._perm.record_attachment_write, state.target, digest)
         result = ToolResult(
             success=True,
             content=(
@@ -1345,6 +1332,10 @@ class WriteTool(FileChangeReceiptMixin, Tool):
             },
         )
         result = file_change_result(result, self.workspace_dir.resolve(), state.target, before, digest)
+        from .attachment_versions import record_unrestricted_write
+        await asyncio.to_thread(record_unrestricted_write, self, state.target, digest)
+        if self._perm:
+            await asyncio.to_thread(self._perm.record_attachment_write, state.target, digest)
         final_chunk_index = state.next_index - 1
         self._committed[state.target] = _CommittedTextWrite(
             final_chunk_index=final_chunk_index,
@@ -1742,25 +1733,33 @@ class AppendTool(FileChangeReceiptMixin, Tool):
                 return ToolResult(success=False, error=error)
             check_tool_cancellation()
             expected = original + content.replace("\n", os.linesep).encode("utf-8")
-            if child_file_versions.get() is not None:
-                if error := await run_session_io(_replace_child_file, file_path.resolve(), expected):
-                    return error
-            else:
-                with file_path.open("a", encoding="utf-8") as f:
-                    f.write(content)
-            digest = hashlib.sha256(expected).hexdigest()
-            from .attachment_versions import record_unrestricted_write
-            await asyncio.to_thread(record_unrestricted_write, self, file_path, digest)
-            if self._perm:
-                await asyncio.to_thread(self._perm.record_attachment_write, file_path, digest)
-            result = ToolResult(
-                success=True,
-                content=f"Successfully appended to {file_path}",
-                raw_output={"type": "artifact", "path": str(file_path)},
-            )
-            return file_change_result(result, self.workspace_dir.resolve(), file_path,
-                                      hashlib.sha256(original).hexdigest() if existed else None,
-                                      hashlib.sha256(expected).hexdigest(), verify_current=True)
+
+            def commit() -> ToolResult:
+                from .attachment_versions import record_unrestricted_write
+
+                # Keep replacement, verification and receipt in the same owned I/O operation.
+                check_tool_cancellation()
+                if child_file_versions.get() is not None:
+                    if error := _replace_child_file(file_path.resolve(), expected):
+                        return error
+                else:
+                    with file_path.open("a", encoding="utf-8") as f:
+                        f.write(content)
+                digest = hashlib.sha256(expected).hexdigest()
+                result = ToolResult(
+                    success=True,
+                    content=f"Successfully appended to {file_path}",
+                    raw_output={"type": "artifact", "path": str(file_path)},
+                )
+                result = file_change_result(result, self.workspace_dir.resolve(), file_path,
+                                            hashlib.sha256(original).hexdigest() if existed else None,
+                                            digest, verify_current=True)
+                record_unrestricted_write(self, file_path, digest)
+                if self._perm:
+                    self._perm.record_attachment_write(file_path, digest)
+                return result
+
+            return await run_session_io(commit)
         except ToolInvocationRejected:
             raise
         except Exception as e:

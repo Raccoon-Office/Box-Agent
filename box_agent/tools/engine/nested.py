@@ -216,7 +216,7 @@ class ChildToolScope:
     audit: asyncio.Lock = field(default_factory=asyncio.Lock)
     _approval: asyncio.Lock = field(default_factory=asyncio.Lock)
     _admission: asyncio.Lock = field(default_factory=asyncio.Lock)
-    _readers: set[asyncio.Task[Any]] = field(default_factory=set)
+    _readers: dict[asyncio.Task[Any], ToolCallRecord] = field(default_factory=dict)
     script_timeout: asyncio.Timeout | None = None
 
     def collect_file_changes(self, raw: dict[str, Any] | None) -> list[str]:
@@ -264,7 +264,10 @@ class ChildToolScope:
                 timer.reschedule(loop.time() + remaining)
 
     @asynccontextmanager
-    async def schedule(self, call: ToolCallRecord, start: AsyncIterator[Any]) -> AsyncIterator[None]:
+    async def schedule(
+        self, call: ToolCallRecord, start: AsyncIterator[Any],
+        can_join: Callable[[ToolCallRecord, ToolCallRecord], bool],
+    ) -> AsyncIterator[None]:
         """Order admissions and exclusive calls, leaving only tool I/O concurrent."""
         async with self._admission:
             # Admission is ordered. Sibling result hooks do not need this lock.
@@ -274,21 +277,22 @@ class ChildToolScope:
                 # Deliver a rejection immediately, even while earlier calls are running.
                 yield
                 return
+            # Use the same batch boundary as direct calls, before acquiring any slots.
+            if self._readers and not can_join(next(iter(self._readers.values())), call):
+                await asyncio.wait(self._readers)
             if not call.parallel:
-                if self._readers:
-                    await asyncio.wait(self._readers)
                 yield
                 return
             task = asyncio.current_task()
             assert task is not None
-            self._readers.add(task)
+            self._readers[task] = call
         try:
             # Match native scheduling: waiting for a tool must not occupy a global slot.
             quota = self.tool_slots.get(call.name) or nullcontext()
             async with quota, self.slots:
                 yield
         finally:
-            self._readers.remove(task)
+            del self._readers[task]
 
     async def __call__(self, name: str, arguments: dict[str, Any],
                        record: dict[str, Any] | None = None) -> ToolResult:
@@ -324,6 +328,14 @@ class ChildReply(ToolResult):
     result_kind: str
     write_completed: bool = False
     write_paths: list[str] | None = None
+
+
+def child_status(result: ToolResult) -> str:
+    if result.success:
+        return "ok"
+    if isinstance(result, ChildReply) and result.result_kind == "missing_file":
+        return "missing"
+    return "failed"
 
 
 def child_reply(
