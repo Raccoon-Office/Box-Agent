@@ -253,21 +253,21 @@ def enabled_desktop_skills(directory: Path) -> list[Path]:
     return files
 
 
-def projected_skill_files(directory: Path) -> list[Path]:
-    """Discover regular SKILL.md files without descending through links or junctions."""
+def projected_skill_files(directory: Path) -> dict[Path, str | None]:
+    """Map skill files to their registered names. Unmanaged files use their own frontmatter."""
     if directory != standard_plugin_resource("skills"):
-        return []
+        return {}
     if directory.name == "packages":
         # Only the declared skill entries are public. A package may also contain
         # templates, nested examples, disabled versions and private data files.
         rows, _ = enabled_installations(directory.parent)
-        return [
-            directory / row["id"] / "root" / skill["path"] / "SKILL.md"
+        return {
+            directory / row["id"] / "root" / skill["path"] / "SKILL.md": skill["name"]
             for row in rows
             for skill in row["plan"]["skills"]
-        ]
+        }
     pending = [directory]
-    files = []
+    files = {}
     while pending:
         try:
             with os.scandir(pending.pop()) as entries:
@@ -278,7 +278,7 @@ def projected_skill_files(directory: Path) -> list[Path]:
                     if stat.S_ISDIR(info.st_mode):
                         pending.append(Path(entry.path))
                     elif entry.name == "SKILL.md" and stat.S_ISREG(info.st_mode):
-                        files.append(Path(entry.path))
+                        files[Path(entry.path)] = None
         except OSError:
             continue
     return files

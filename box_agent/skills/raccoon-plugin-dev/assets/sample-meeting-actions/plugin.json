@@ -6,9 +6,22 @@
   "extensions": {
     "com.raccoon": {
       "displayName": "会议待办",
-      "slots": [
-        {"type": "composer_toggle", "skill": "sample-meeting-actions", "title": "提取会议待办"}
-      ]
+      "ui": {
+        "version": 1,
+        "entries": [
+          {
+            "placement": "menu",
+            "skill": "sample-meeting-actions",
+            "title": {
+              "zh": "提取会议待办",
+              "zh-TW": "提取會議待辦",
+              "en": "Extract action items",
+              "ja": "会議のタスクを抽出"
+            },
+            "icon": "ListChecks"
+          }
+        ]
+      }
     }
   }
 }

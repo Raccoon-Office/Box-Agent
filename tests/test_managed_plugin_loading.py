@@ -68,6 +68,24 @@ def config(home, *, mcp=False):
                   tools=ToolsConfig(enable_bash=False, enable_mcp=mcp, enable_skills=True))
 
 
+async def test_managed_skill_keeps_registered_name_and_loads_edited_body(home):
+    row = install(home, ECHO.parent / "standard-view", activate=True)
+    name = next(s["skill"] for s in row["plan"]["slots"] if s["type"] == "composer_toggle")
+    path = home / "plugins/packages" / row["id"] / "root/skills" / name / "SKILL.md"
+    path.write_text("---\nname: edited-name\ndescription: Edited\n---\nEdited body", encoding="utf-8")
+    _, loader, _, _ = await initialize_base_tools(config(home), output=lambda *_: None)
+    assert loader.list_skills() == [name]
+    assert loader.get_skill(name).content == "Edited body"
+
+    path.write_text("---\nname: second-name\ndescription: Reload\n---\nUpdated body", encoding="utf-8")
+    await loader.areload()
+    assert loader.list_skills() == [name]
+    assert loader.get_skill(name).content == "Updated body"
+    disable(home, row)
+    await loader.areload()
+    assert loader.get_skill(name) is None
+
+
 async def test_same_acp_instance_tracks_activation_and_withdrawal(home, monkeypatch):
     from box_agent.acp import BoxACPAgent
     from tests.test_acp import DoneLLM, DummyConn
@@ -118,7 +136,7 @@ async def test_same_acp_instance_tracks_activation_and_withdrawal(home, monkeypa
             raise PermissionError
 
         with monkeypatch.context() as patch:
-            patch.setattr(installed, "_verify", busy)
+            patch.setattr(installed, "_program_root", busy)
             failed = await agent.ext_method("mcp/reconcile", change)
             assert failed["success"] is False
             assert list(mcp_loader.get_mcp_tools_for_server(name)) == [first]
@@ -295,22 +313,21 @@ async def test_incomplete_program_copy_never_launches_or_blocks_withdrawal(home,
     definition = resolve_mcp_sources(sources(home)).servers["standard-echo"]
     loop = asyncio.get_running_loop()
     copied, release = asyncio.Event(), threading.Event()
-    tree = installed._tree
+    copy_program = installed._copy_program
     programs = []
 
-    def stall(root, snapshot, destination=None):
-        digest = tree(root, snapshot, destination)
-        if destination is not None:
+    def stall(root, destination):
+        copy_program(root, destination)
+        if root.name == "root":
             programs.append(destination)
             loop.call_soon_threadsafe(copied.set)
             assert release.wait(5)
-        return digest
 
     async def launch():
         async with installed_stdio(definition):
             pytest.fail("a cancelled or revoked launch reached stdio")
 
-    monkeypatch.setattr(installed, "_tree", stall)
+    monkeypatch.setattr(installed, "_copy_program", stall)
     pending = asyncio.create_task(launch())
     try:
         await asyncio.wait_for(copied.wait(), 3)

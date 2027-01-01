@@ -2,14 +2,101 @@
   "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
   "name": "sample-bar-chart",
   "version": "1.0.0",
-  "description": "将一组非负数画成条形图，可在右侧面板切换数值和占比。",
+  "description": "将一组非负数画成条形图，可在图中切换数值和占比。",
   "extensions": {
     "com.raccoon": {
       "displayName": "随手画图",
-      "slots": [
-        {"type": "composer_toggle", "skill": "sample-bar-chart", "title": "画条形图"},
-        {"type": "aux_pane", "tool": "show_bar_chart", "title": "条形图"}
-      ]
+      "ui": {
+        "version": 1,
+        "entries": [
+          {
+            "placement": [
+              "menu",
+              "toolbar"
+            ],
+            "skill": "sample-bar-chart",
+            "title": {
+              "zh": "画条形图",
+              "zh-TW": "畫長條圖",
+              "en": "Draw a bar chart",
+              "ja": "棒グラフを描く"
+            },
+            "order": -15,
+            "icon": "Columns2",
+            "dialog": {
+              "type": "form",
+              "title": {
+                "zh": "条形图设置",
+                "zh-TW": "長條圖設定",
+                "en": "Bar chart settings",
+                "ja": "棒グラフの設定"
+              },
+              "fields": [
+                {
+                  "type": "select",
+                  "key": "sort",
+                  "label": {
+                    "zh": "排列顺序",
+                    "zh-TW": "排列順序",
+                    "en": "Order",
+                    "ja": "並び順"
+                  },
+                  "options": [
+                    {
+                      "value": "input",
+                      "label": {
+                        "zh": "按输入顺序",
+                        "zh-TW": "依輸入順序",
+                        "en": "As entered",
+                        "ja": "入力順"
+                      }
+                    },
+                    {
+                      "value": "descending",
+                      "label": {
+                        "zh": "从大到小",
+                        "zh-TW": "從大到小",
+                        "en": "Largest first",
+                        "ja": "値の大きい順"
+                      }
+                    }
+                  ],
+                  "default": "input"
+                }
+              ]
+            }
+          },
+          {
+            "placement": "header",
+            "icon": "Info",
+            "order": -10,
+            "title": {
+              "zh": "绘图说明",
+              "zh-TW": "繪圖說明",
+              "en": "Chart guide",
+              "ja": "グラフの使い方"
+            },
+            "content": {
+              "zh": "给出 1 至 12 项名称和非负数，例如“周一 12，周二 8”。出图后可在图中切换数值和占比。",
+              "zh-TW": "提供 1 至 12 個名稱與非負數，例如「週一 12，週二 8」。圖表可切換數值與占比。",
+              "en": "Send 1 to 12 labels with nonnegative numbers, such as “Mon 12, Tue 8”. Switch between values and percentages in the chart.",
+              "ja": "「月曜 12、火曜 8」のように、項目名と 0 以上の数値を 1〜12 組送ります。グラフで数値と割合を切り替えられます。"
+            }
+          },
+          {
+            "placement": "panel",
+            "order": -5,
+            "icon": "ChartNoAxesCombined",
+            "tool": "show_bar_chart",
+            "title": {
+              "zh": "条形图",
+              "zh-TW": "長條圖",
+              "en": "Bar chart",
+              "ja": "棒グラフ"
+            }
+          }
+        ]
+      }
     }
   }
 }

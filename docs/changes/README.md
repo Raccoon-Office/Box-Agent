@@ -6,6 +6,12 @@ must compare with the current target branch: compatibility, migration,
 security, release, rollback, and follow-up constraints. It is not a changelog
 of every commit.
 
+## 2026-12-31 — Local plugin UI entries
+
+- [Native entries](../integration/mcp-apps.md#本机标准插件的统一入口) extend the local header and standard package contracts. Matching Lab and Agent builds accept one `com.raccoon.ui` v1 manifest for four positions. Menu and toolbar controls bind a skill once. A header and a live tool result remain independently accessible.
+- [Projection](../../box_agent/plugins/standard_package.py) uses existing grants. Unknown UI versions fall back to legacy declarations. Native local UI does not extend cloud or imported permissions. Verify projection, installation and template behavior with `test_portable_plugins.py`, `test_plugin_tutorial.py` and the Lab paired tests.
+- Roll out the paired builds before distributing UI-only packages. When rolling back use the previous manifest and plugin version. This work has no release or merge revision yet.
+
 ## 2026-12-30 — ACP display update negotiation
 
 Standard clients can interpret a display-only tool update as a failed tool.
@@ -902,6 +908,7 @@ decision, read those entries together.
 | Execution receipts | `report_execution_result`, `ExecutionReview` | Offer the report directly and keep outcome-specific evidence and correction limits. | Extends [execution receipts](#2026-12-22--execution-receipts). | [Native execution reports](#2026-12-29--native-execution-reports) |
 | Cloud standard plugins v1 | `standard_plugin_cloud.py`, `standardPluginCloud`, `standardCloudFailure` | Launch from a verified copy; match the activation before reporting readiness or failure. | Extends user resources; paired rollout and withdrawal required. | [Cloud projection v1](../integration/acp-sdk-0.12.md#云端标准插件-v1), [rollout](#standard-plugin-import-and-live-updates) |
 | Local plugin progress | `plugin_progress.py`, `required_tools`, `com.raccoon/viewResources` | Explicit one-way child updates and optional per-result resource lists. | Extends saved App panels without changing existing tools. | [Progress and per-card reads](#2026-12-20--local-plugin-progress-and-per-card-reads) |
+| Local plugin UI | `com.raccoon.ui`, `header_declaration` | One skill grant for multiple controls, distinct guide and result. | Preserve legacy manifests and cloud behavior. | [Local UI](#2026-12-31--local-plugin-ui-entries) |
 | Standard plugin Apps | `aux_pane`, `preferredDisplayMode`, `mcp_apps.py` | Preserve the optional panel hint per saved call; never infer access. | Extends composer projection; requires paired host support. | [App panels](#standard-plugin-app-panels) |
 | Windows ACP console interrupts | `run_acp_server`, `bash_tool.py`, `jupyter_tool.py` | Pipe-hosted Windows ACP ignores console Ctrl+C/Break via Win32 `SetConsoleCtrlHandler` + `SIG_IGN`; shell and kernel children get their own hidden console (`CREATE_NO_WINDOW`). | Runtime-only; no host contract change. | [Console interrupts](#windows-acp-console-interrupts) |
 | Session reasoning and hosted thinking | `llm/reasoning.py`, `model_profiles.py`, `reasoning_effort`, `raccoon_thinking_level`, `raccoonThinkingModels` | PR #257 adds isolated native effort and capability-gated hosted preferences; utilities retain disabled policy and unmanaged entries retain native routing. | Companion record precedes implementation; coordinates host/backend/runtime adoption and rollback, without changing existing data. | [PR #257 contract and rollout](#five-level-session-reasoning-and-unified-hosted-thinking-pr-257) |

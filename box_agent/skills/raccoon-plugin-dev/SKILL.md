@@ -1,8 +1,8 @@
 ---
 name: raccoon-plugin-dev
 displayName: 小浣熊插件开发
-version: "1.0.1"
-description: 带你把想法做成可安装的小浣熊插件，提供会议待办、会话指标和交互条形图三个模板。适用于制作、修改、验证和排查小浣熊的输入框技能、会话标题栏与右侧面板插件。
+version: "1.1.0"
+description: 制作、修改、验证和排查小浣熊本机插件。按需求选择或组合「＋」菜单、输入框底栏、会话标题栏和右侧结果面板，生成可安装的示例、设置表单和交付包。
 ---
 
 # 小浣熊插件开发
@@ -15,31 +15,35 @@ description: 带你把想法做成可安装的小浣熊插件，提供会议待�
 
 已有具体需求就用一句话说明做完能看到什么，接着动手。用户让你选时默认做会话指标。用户要直接交付、修改、排查或审查时沿用目标和已有工程，先读原文件，只做他需要的部分。
 
-## 选一个起点
+## 选入口和模板
 
-| 需求 | 模板与试法 |
+先按用户的使用场景选择位置，已指定的位置照做。低频操作放「＋」菜单 `menu`，常用操作放底栏 `toolbar`。两处都需要时给同一技能写 `["menu", "toolbar"]`，共用选择状态和设置。常驻说明或指标放标题栏 `header`。可点击的工具结果用 `panel`，需要同包服务真正返回 MCP App 视图。一个插件可同时有四处入口。
+
+新建或改造插件时先读[统一入口协议](references/plugin-format.md)。新清单只写 `extensions["com.raccoon"].ui`。旧包保持可用，改造时将保留的入口一起迁移。先核对客户端和 Agent 是否支持新协议，旧环境的迁移方式见协议末尾。
+
+| 模板 | 默认位置与试法 |
 | --- | --- |
-| 让模型按步骤处理内容 | `actions` · [会议待办](assets/sample-meeting-actions/plugin.json)。选「提取会议待办」，发送“周五前小李提交预算，另找人核对合同”。应有两行，第二行负责人和日期都待确认。仅有建议时不生成任务。 |
-| 在会话里看简短信息 | `stats` · [会话指标](assets/sample-session-stats/plugin.json)。在本机会话标题栏打开「本机插件 → 会话指标」，查看右侧读数。完成一轮后再看一次，缺数据应显示“—”。「说明会话指标」只解释算法。 |
-| 需要可点击的交互界面 | `chart` · [随手画图](assets/sample-bar-chart/plugin.json)。选「画条形图」发送“周一 12，周二 8”，点「占比」应看到 60% 和 40%。全零时显示“—”。 |
+| [会议待办](assets/sample-meeting-actions/plugin.json) · actions | 在「＋」选「提取会议待办」，发送“周五前小李提交预算，另找人核对合同”。应有两行，第二行负责人和日期待确认。仅有建议时不生成任务。 |
+| [会话指标](assets/sample-session-stats/plugin.json) · stats | 标题栏「本机插件 → 会话指标」显示当前模型和读数。完成一轮后再看一次，缺数据应显示“—”。底栏「说明会话指标」可解释计算方式。 |
+| [随手画图](assets/sample-bar-chart/plugin.json) · chart | 四个位置一起试。在「＋」选「画条形图」并设置从大到小，再从底栏重开，检查设置只保留一份。发送“周二 8，周一 12”，图中周一在前，切到占比得到 60% 和 40%。宽窗口的「本机插件」菜单中「绘图说明」和「条形图」可分别打开。 |
 
-在工作区用 Python 3 运行所选的一条命令。最后一个目录名会同步成为插件和技能标识，请换成适合用户的新名称。按脚本输出的实际路径读写，技能目录也会一起改名。直接试用原样示例可在命令末尾加 `--zip`，同时生成分享包。
+在工作区用 Python 3 运行符合需求的一条。目录名同步成为插件和技能标识，按输出路径编辑生成的副本。不传 `--placements` 会采用模板默认组合，传入后只保留指定位置。可加 `--zip` 同时生成未修改的示例包。
 
 ```sh
-python scripts/create_plugin.py actions meeting-actions
-python scripts/create_plugin.py stats session-stats
-python scripts/create_plugin.py chart weekly-chart
+python scripts/create_plugin.py actions meeting-actions --placements menu toolbar
+python scripts/create_plugin.py stats session-stats --placements header
+python scripts/create_plugin.py chart weekly-chart --placements menu toolbar header panel --zip
 ```
 
 没有 Python 时，复制对应的 `assets/sample-meeting-actions`、`assets/sample-session-stats` 或 `assets/sample-bar-chart` 到独立工作目录，只在副本中把 `SKILL.template.md` 改成 `SKILL.md`。图表服务仍需要 Python 3。保留原有工程和安装目录，不覆盖同名文件。
 
-按需求改副本。列表名称、按钮和标题栏看 `plugin.json`，处理步骤改 `skills/<技能名>/SKILL.md`。技能名只能用小写英文和数字，单词间可用单个短横线，最多 64 字符。技能目录、技能的 `name`、输入框入口的 `skill` 必须一致。插件标识可以不同，更新时保留原标识。自定义入口、工具或面板前读[插件格式与入口](references/plugin-format.md)。
+按需求改副本。列表名称、按钮和标题栏看 `plugin.json`，处理步骤改 `skills/<技能名>/SKILL.md`。技能名只能用小写英文和数字，单词间可用单个短横线，最多 64 字符。技能目录、技能的 `name`、输入框入口的 `skill` 必须一致。插件标识可以与技能名不同。切换位置只改清单，修改已安装的插件时保留标识并提升版本。
 
 ## 交付前实际验证
 
-1. **检查文件。** 根目录应直接包含 `plugin.json`，至少有一个能识别的技能或服务。标题栏本身不能单独安装。只有明确知道客户端配套检查器路径时才运行 `box-agent-acp --inspect-standard-plugin "<插件目录>" --with-diagnostics`，对照预期检查 `skills`、`mcpServers`、`slots` 和 `warnings`。即使退出成功也可能漏掉资源。此命令不检查标题栏，也不连接服务查工具。不要仅凭命令同名就调用环境中的其他版本。路径不明或检查器自身加载失败时，直接核对清单、技能和入口引用，继续下列专项检查。
-2. **按入口检查。** 标题栏运行 `python scripts/check_header.py session-stats`。对于本次从图表模板生成且已核对代码的副本，运行 `python scripts/check_chart.py weekly-chart`，实际启动服务、调用绘图工具、读取页面。把示例路径换成真实目录。改了示例数据要求时，可以追加 `--input sample.json` 提供符合新要求的绘图参数。不要执行来源不明的代码。自定义服务按其实际参数验证。
+1. **检查文件。** 对新清单运行 `python scripts/check_entries.py weekly-chart`，将示例目录改成实际插件根目录。修复位置、技能名、重复绑定、排序或表单错误。根目录应直接包含 `plugin.json`，至少有一个能识别的技能或服务。标题栏本身不能单独安装。只有明确知道客户端配套检查器路径时才运行 `box-agent-acp --inspect-standard-plugin "<插件目录>" --with-diagnostics`，对照预期检查 `skills`、`mcpServers`、`slots` 和 `warnings`。即使退出成功也可能漏掉资源。此命令不检查标题栏，也不连接服务查工具。不要仅凭命令同名就调用环境中的其他版本。路径不明或检查器自身加载失败时，直接核对清单、技能和入口引用，继续下列专项检查。
+2. **按入口检查。** 同一插件配置多个入口时逐一验证。标题栏运行 `python scripts/check_header.py session-stats`。对于本次从图表模板生成且已核对代码的副本，运行 `python scripts/check_chart.py weekly-chart`，实际启动服务、调用绘图工具、读取页面。把示例路径换成真实目录。改了示例数据要求时，可以追加 `--input sample.json` 提供符合新要求的绘图参数。不要执行来源不明的代码。自定义服务按其实际参数验证。
 3. **交付可编辑目录和 ZIP。** 修改后按最终文件重新打包，解压复查，别沿用改动前的 ZIP。保留原文件布局时，用 `python scripts/create_plugin.py chart weekly-chart --pack weekly-chart-v2.zip`，按需替换模板、目录和包名。脚本只收录模板原有文件，新增或改名后需按实际清单打包。只放运行必需的文件，排除密钥、环境配置、缓存、用户数据和安装记录。给出可打开的路径、一组试用输入和一个边界情况。说明已验证到哪一步，未试用时不声称客户端可用。教学时再给一个小练习，例如把按钮改成“整理行动项”。
-4. **在本机试用。** ZIP 先解压。请用户先核对来源、插件标识和已有同名扩展，再到「能力中心 → 插件 → 从文件夹安装」，选直接含 `plugin.json` 的目录。新版选定完整目录就会安装、自动启用并替换同标识扩展，通常没有第二次确认。若提示缺依赖或只能安装部分能力，说明影响，由用户选择。若旧版明确提示先停用或安装后未启用，再按提示操作。刷新状态，确认已启用后到本机新任务试上表的操作。找不到按钮时说明当前版本或配置的限制，保留插件供支持的客户端使用。
+4. **在本机试用。** ZIP 先解压。先核对来源、插件标识和已有同名扩展，再到「能力中心 → 插件 → 从文件夹安装」，选直接含 `plugin.json` 的目录。新版选定完整目录就会安装、自动启用并替换同标识扩展，通常没有第二次确认。若提示缺依赖或只能安装部分能力，说明影响，由用户选择。若旧版明确提示先停用或安装后未启用，再按提示操作。刷新状态，确认已启用后到本机新任务试上表的操作。找不到按钮时说明当前版本或配置的限制，保留插件供支持的客户端使用。
 
 同一 Agent 目录下各账号共用本机插件和开关。修改开发副本后需要重新安装，卸载保留插件数据。不要代替用户授权、直接修改安装记录或把本机结果当作云端验证。
