@@ -708,7 +708,7 @@ class DefaultToolEngine:
                 invocation = replace(invocation, invoke_child_tool=ChildToolScope(
                     call.call_id, prepared, partial(self._invoke_child_tool, control, search, summary, deliveries),
                     asyncio.Semaphore(max(1, self._options.max_parallel_tools)),
-                    asyncio.Semaphore(self._options.web_search_concurrency),
+                    {name: asyncio.Semaphore(limit) for name, limit in self._options.tool_concurrency_limits.items()},
                     web_results=call.child_web_results, artifacts=call.child_artifacts,
                     native_images=call.child_images,
                 ))

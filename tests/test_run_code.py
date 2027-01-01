@@ -779,6 +779,43 @@ async def test_mcp_name_does_not_authorize_unrelated_search_service(tmp_path, at
 
 
 @requires_quickjs
+@pytest.mark.parametrize("first", ["inspect_images", "read_video"])
+async def test_script_media_waiters_leave_global_slots_for_the_other_tool(tmp_path, monkeypatch, first):
+    from tests.test_image_inspection_tool import FakeVisionLLM
+    from tests.test_video_tool import make_tool
+
+    image = ImageInspectionTool(FakeVisionLLM(), str(tmp_path))
+    video = make_tool(tmp_path)
+    active = set()
+    overlap = asyncio.Event()
+
+    def inspect(name):
+        async def invoke(arguments, *, context):
+            assert name not in active
+            active.add(name)
+            try:
+                if len(active) == 2:
+                    overlap.set()
+                await asyncio.wait_for(overlap.wait(), 3)
+                return ToolResult(success=True, content="reviewed")
+            finally:
+                active.remove(name)
+        return invoke
+
+    for tool in (image, video):
+        monkeypatch.setattr(tool, "_invoke_validated", inspect(tool.name))
+    images = ['tools.inspect_images({image_paths:["a.png"],question:"image %d"})' % i for i in range(2)]
+    videos = ['tools.read_video({path:"clip.mp4",instruction:"video %d"})' % i for i in range(2)]
+    calls = images + videos if first == image.name else videos + images
+    result = await run(tmp_path, "await Promise.all([" + ",".join(calls) + "])",
+                       tools={image.name: image, video.name: video, "run_code": RunCodeTool()},
+                       max_parallel_tools=2, tool_limits=ToolLimitsConfig(
+                           inspect_images={"concurrency": 1}, read_video={"concurrency": 1}))
+    assert result.success and overlap.is_set(), result.error
+    assert result.raw_output["successful_child_calls"] == 4
+
+
+@requires_quickjs
 async def test_native_media_reaches_next_request_without_proxy_or_script_pixels(tmp_path):
     from tests.test_image_context import RecordingLLM, image_blocks, make_agent, request_text, run as run_agent
     from tests.test_image_inspection_tool import FakeVisionLLM, _ONE_PIXEL_PNG
@@ -1901,6 +1938,103 @@ async def test_incomplete_output_is_visible_on_runtime_error(tmp_path):
     assert not result.success and "boom" in result.error
     assert "1 read_file ok" in result.error and "Partial output (incomplete):\ncompleted" in result.error
     assert len(replies) == 1 and "Partial output (incomplete):\ncompleted" in replies[0]
+
+
+def test_rolling_output_never_grows_past_one_mib_and_keeps_the_newest_bytes():
+    buffer = bytearray()
+    total = run_code._append_output(buffer, 0, "begin")
+    for i in range(4096):
+        total = run_code._append_output(buffer, total, str(i).ljust(16383, "."))
+        assert len(buffer) <= 1024 * 1024
+    text = run_code._render_output(buffer, total)
+    assert "begin0" in text and "middle omitted" in text and "2048." not in text
+    assert text.endswith("4094".ljust(16383, ".") + "4095".ljust(16383, "."))
+
+
+@requires_quickjs
+async def test_output_budget_preserves_exact_utf8_boundary_and_bounds_one_large_return():
+    tool = RunCodeTool()
+    exact = await tool.execute(code='console.log("A"); return "文".repeat(349524) + "BC"')
+    assert exact.success and exact.content == "A\n" + "文" * 349524 + "BC"
+    large = await tool.execute(code='return "start" + "文".repeat(400000) + "finish"')
+    assert large.success and len(large.content.encode()) <= 1024 * 1024
+    assert "start文" in large.content and large.content.endswith("文finish")
+    assert "omitted" in large.content and "�" not in large.content
+
+
+@requires_quickjs
+async def test_output_overflow_keeps_running_and_preserves_write_receipt(tmp_path, write_tools):
+    result = await run(tmp_path, """
+console.log("begin");
+for (let i = 0; i < 256; i++) console.log("x".repeat(8192));
+await tools.append_file({path: "once.txt", content: "once"});
+return "finished";
+""", tools=write_tools)
+    assert result.success, result.error
+    assert (tmp_path / "once.txt").read_text() == "once"
+    assert [change["path"] for change in result.raw_output["file_changes"]] == ["once.txt"]
+    assert "exceeded 1 MiB" in result.content and "begin" in result.content and "finished" in result.content
+    saved = Path(result.content.split("Full output saved to: ", 1)[1].splitlines()[0]).read_bytes()
+    assert len(saved) == 1024 * 1024 and b"middle omitted" in saved
+    assert b"begin\n" in saved and saved.endswith(b"finished")
+
+
+@requires_quickjs
+async def test_single_large_log_and_error_still_report_the_failure():
+    result = await RunCodeTool().execute(code="""
+console.log("first", "x".repeat(1200000), "last");
+throw Error("boom" + "y".repeat(1200000) + "end");
+""")
+    assert not result.success and "boom" in result.error and "end" in result.error
+    assert "first" in result.error and "last" in result.error and "omitted" in result.error
+    assert len(result.error.encode()) < 1100 * 1024
+
+
+@requires_quickjs
+async def test_rolling_output_cannot_replace_confirmed_text_during_a_pending_call():
+    async def dispatch(name, args):
+        if args["path"] == "pending":
+            await asyncio.Event().wait()
+        return ToolResult(success=True, content="approved")
+
+    result = await RunCodeTool(exposure_mode="hide_all").invoke(
+        {"timeout": 1, "code": """
+console.log(await tools.read_file({path:"first"}));
+const pending = tools.read_file({path:"pending"}).then(() => {});
+await tools.read_file({path:"barrier"});
+console.log("unconfirmed text", "x".repeat(1200000), "private tail");
+await pending;
+"""}, context=ToolInvocationContext(invoke_child_tool=dispatch),
+    )
+    assert not result.success and "timed out" in result.error
+    assert [c["status"] for c in result.raw_output["calls"]] == ["ok", "unconfirmed", "ok"]
+    assert "approved" in result.error and "private tail" not in result.error
+    assert "unconfirmed text" not in result.error
+
+
+@requires_quickjs
+async def test_worker_chunks_json_escapes_and_closes_after_an_oversized_return():
+    async with run_code._worker_process() as process:
+        code = r'console.log("\u0000".repeat(50000)); return "文".repeat(400000)'
+        process.stdin.write(json.dumps([[], code, 5]).encode() + b"\n")
+        await process.stdin.drain()
+        chunks = []
+        async with asyncio.timeout(5):
+            async for frame in run_code._worker_frames(process.stdout):
+                assert len(frame) <= 128 * 1024
+                kind, text = json.loads(frame)
+                chunks.append(text)
+                if kind == "done":
+                    break
+        assert "".join(chunks) == "\0" * 50000 + "\n" + "文" * 400000
+    assert process.returncode is not None
+
+
+async def test_oversized_output_frame_is_rejected_before_json_parsing():
+    stream = asyncio.StreamReader(limit=run_code._OUTPUT_FRAME_BYTES)
+    stream.feed_data(b'["log", "' + b"x" * run_code._OUTPUT_FRAME_BYTES)
+    with pytest.raises(run_code._ChildStopped, match="output frame too large"):
+        await asyncio.wait_for(anext(run_code._worker_frames(stream)), 1)
 
 
 @requires_quickjs

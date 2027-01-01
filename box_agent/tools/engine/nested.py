@@ -208,7 +208,7 @@ class ChildToolScope:
     prepared: PreparedTools
     dispatch: Callable[[ChildToolScope, str, dict[str, Any]], Awaitable[ToolResult]]
     slots: asyncio.Semaphore
-    search_slots: asyncio.Semaphore
+    tool_slots: dict[str, asyncio.Semaphore]
     web_results: list[dict[str, Any]]
     artifacts: dict[str, ArtifactEvent] = field(default_factory=dict)
     file_changes: list[dict[str, Any]] = field(default_factory=list)
@@ -283,8 +283,9 @@ class ChildToolScope:
             assert task is not None
             self._readers.add(task)
         try:
-            search = self.search_slots if call.name == "web_search" else nullcontext()
-            async with search, self.slots:
+            # Match native scheduling: waiting for a tool must not occupy a global slot.
+            quota = self.tool_slots.get(call.name) or nullcontext()
+            async with quota, self.slots:
                 yield
         finally:
             self._readers.remove(task)

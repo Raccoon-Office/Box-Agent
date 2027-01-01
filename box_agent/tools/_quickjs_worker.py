@@ -100,6 +100,20 @@ def send(*items: object) -> None:
     _output.flush()
 
 
+def send_output(kind: str, text: str) -> None:
+    # Even six-byte JSON escapes fit the host's 128 KiB frame limit. A
+    # terminal return can use ordinary log frames for all but its last chunk.
+    size = 16 * 1024
+    if kind == "error" and len(text) > size:
+        send("error", text[:size // 2] + "\n...[error text omitted]...\n" + text[-size // 2:])
+        return
+    start = 0
+    while len(text) - start > size:
+        send("log", text[start:start + size])
+        start += size
+    send(kind, text[start:])
+
+
 async def evaluate(names: list[str], code: str, js_timeout: int, replies: BinaryIO) -> str:
     loop = asyncio.get_running_loop()
     pending: dict[int, asyncio.Future] = {}
@@ -166,7 +180,7 @@ async def evaluate(names: list[str], code: str, js_timeout: int, replies: Binary
         return value
 
     with js.Runtime(memory_limit=64 * 1024 * 1024) as runtime, runtime.new_context() as ctx:
-        ctx.register("__log", lambda text: send("log", text))
+        ctx.register("__log", lambda text: send_output("log", text))
         ctx.register("__invoke", invoke)
         ctx.register("__finish", finish)
         try:
@@ -182,9 +196,9 @@ async def main() -> None:
     except js.TimeoutError:
         send("error", "run_code timed out during JavaScript execution")
     except Exception as exc:
-        send("error", f"{type(exc).__name__}: {exc}")
+        send_output("error", f"{type(exc).__name__}: {exc}")
     else:
-        send("done", result)
+        send_output("done", result)
 
 
 if __name__ == "__main__":

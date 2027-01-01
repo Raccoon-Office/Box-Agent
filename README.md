@@ -131,7 +131,10 @@ for (const path of ["a.md", "b.md", "c.md"]) {
 }
 ```
 
-Logs and the final JSON-serializable return value are delivered together through the standard tool output pipeline.
+Logs and the final JSON-serializable return value share a 1 MiB UTF-8 buffer.
+If it fills up, the script keeps running. Only the beginning and end, with an
+omission notice, reach the standard tool output pipeline. The middle cannot be recovered.
+Image and video calls use the same per-tool concurrency limits as direct calls.
 Integers outside JavaScript's safe range in structured tool results arrive as `BigInt`.
 Use literals like `9007199254740993n` or `BigInt("9007199254740993")` for exact integers.
 Tool arguments, logs and returns preserve them as JSON integers and reject unsafe integer `Number` values.

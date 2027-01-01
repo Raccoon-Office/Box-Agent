@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import io
 import json
 import re
 import sys
@@ -24,6 +23,11 @@ from .process_cleanup import await_cleanup, start_cleanup
 _WORKER = Path(__file__).with_name("_quickjs_worker.py")
 MAX_CALLS = 50
 _JS_TIMEOUT_SECONDS = 60
+_OUTPUT_BYTES = 1024 * 1024
+_OUTPUT_FRAME_BYTES = 128 * 1024
+_CALL_FRAME_BYTES = 128 * 1024 * 1024
+_TRUNCATED = b"run_code output exceeded 1 MiB. Only the beginning and end were retained.\n"
+_OMITTED = b"\n...[middle omitted]...\n"
 
 
 @dataclass(frozen=True)
@@ -447,12 +451,38 @@ def _strip_code_fence(code: str) -> str:
     return code
 
 
+def _append_output(buffer: bytearray, total: int, text: str) -> int:
+    """Keep the first half fixed and overwrite the second half as a ring."""
+    data = text.encode("utf-8")
+    if total + len(data) <= _OUTPUT_BYTES:
+        buffer.extend(data)
+    else:
+        # A single output frame is smaller than the ring, so it wraps at most once.
+        half = _OUTPUT_BYTES // 2
+        start = half + total % half
+        take = min(len(data), _OUTPUT_BYTES - start)
+        buffer[start:start + take] = data[:take]
+        buffer[half:half + len(data) - take] = data[take:]
+    return total + len(data)
+
+
+def _render_output(buffer: bytearray, total: int) -> str:
+    if total <= _OUTPUT_BYTES:
+        return buffer.decode("utf-8")
+    half = _OUTPUT_BYTES // 2
+    start = half + total % half
+    tail = buffer[start:] + buffer[half:start]
+    # Only the two boundaries next to the omission can split a UTF-8 character.
+    return (_TRUNCATED + buffer[:half - len(_TRUNCATED)] + _OMITTED + tail[len(_OMITTED):]).decode(
+        "utf-8", errors="ignore",
+    )
+
+
 @dataclass
 class _ChildProgress:
     calls: list[dict[str, Any]] = field(default_factory=list)
     file_changes: list[dict[str, Any]] = field(default_factory=list)
-    output: io.StringIO = field(default_factory=io.StringIO)
-    confirmed_length: int = 0
+    output: str = ""
 
     def receipt(self) -> dict[str, Any]:
         receipt: dict[str, Any] = {
@@ -479,14 +509,8 @@ class _ChildProgress:
             error = f"Completed writes before failure: {', '.join(writes)}.\n{error}"
         # Failed tool messages use the post-hook error channel. Never put guest output
         # in raw_output, which bypasses result-text filtering.
-        pending = any(c["status"] == "unconfirmed" for c in self.calls)
-        output = ""
-        if keep_output:
-            output = self.output.getvalue()
-            if pending:
-                output = output[:self.confirmed_length]
-        if output:
-            error += f"\nPartial output (incomplete):\n{output}"
+        if keep_output and self.output:
+            error += f"\nPartial output (incomplete):\n{self.output}"
         return ToolResult(success=False, error=error, raw_output=receipt)
 
 
@@ -646,12 +670,38 @@ async def _dispatch_child(
     return None, _child_value(result)
 
 
+async def _worker_frames(stdout: asyncio.StreamReader) -> AsyncIterator[bytes | bytearray]:
+    """Only tool arguments may span more than one output-sized read."""
+    partial = bytearray()
+    while True:
+        try:
+            line = await stdout.readuntil(b"\n")
+        except asyncio.IncompleteReadError:
+            return
+        except asyncio.LimitOverrunError as exc:
+            if len(partial) + exc.consumed > _CALL_FRAME_BYTES:
+                raise _ChildStopped("run_code tool call frame too large") from None
+            chunk = await stdout.readexactly(exc.consumed)
+            if not partial and not chunk.startswith(b'["call",'):
+                raise _ChildStopped("run_code output frame too large") from None
+            partial.extend(chunk)
+            continue
+        if partial:
+            if len(partial) + len(line) > _CALL_FRAME_BYTES:
+                raise _ChildStopped("run_code tool call frame too large")
+            partial.extend(line)
+            yield partial
+            partial = bytearray()
+        else:
+            yield line
+
+
 @asynccontextmanager
 async def _worker_process() -> AsyncIterator[asyncio.subprocess.Process]:
     """Keep ownership through cancellation during spawn, pipe I/O and teardown."""
     launch = asyncio.create_task(asyncio.create_subprocess_exec(
         sys.executable, "-I", str(_WORKER), stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
-        stderr=asyncio.subprocess.DEVNULL, limit=128 * 1024 * 1024,
+        stderr=asyncio.subprocess.DEVNULL, limit=_OUTPUT_FRAME_BYTES,
     ))
 
     completed = False
@@ -858,12 +908,13 @@ class RunCodeTool(EventEmittingTool):
             with suppress(BrokenPipeError, ConnectionResetError):
                 await send(key, error, value)
 
-        output_before_call = 0
+        output = bytearray()
+        total = output_before_call = 0
         try:
             await send(sorted(names), code, js_timeout)
             children = []
             async with asyncio.TaskGroup() as group:
-                while line := await process.stdout.readline():
+                async for line in _worker_frames(process.stdout):
                     kind, *data = json.loads(line)
                     if kind == "call":
                         key, name, payload = data
@@ -872,19 +923,19 @@ class RunCodeTool(EventEmittingTool):
                         if len(progress.calls) >= MAX_CALLS:
                             raise _ChildStopped("run_code child call limit reached")
                         # Preserve only output captured between settled calls if the next call times out.
-                        if (self.exposure_mode == "hide_all" and progress.output.tell() > output_before_call
+                        if (self.exposure_mode == "hide_all" and total > output_before_call
                                 and progress.calls and progress.calls[-1]["status"] == "ok"
                                 and all(child.done() for child in children)):
-                            progress.confirmed_length = progress.output.tell()
-                        output_before_call = progress.output.tell()
+                            progress.output = _render_output(output, total)
+                        output_before_call = total
                         record = {"name": name, "status": "unconfirmed"}
                         progress.calls.append(record)
                         task = group.create_task(respond(key, name, payload, record, len(progress.calls)))
                         children.append(task)
-                    elif kind == "log":
-                        progress.output.write(data[0])
-                    elif kind == "done":
-                        progress.output.write(data[0])
+                    elif kind in ("log", "done"):
+                        total = _append_output(output, total, data[0])
+                        if kind == "log":
+                            continue
                         for child in children:
                             if not child.done() and not child.cancelling():
                                 child.cancel()
@@ -894,8 +945,13 @@ class RunCodeTool(EventEmittingTool):
                 else:
                     raise _ChildStopped("QuickJS worker exited before completing the program")
             # Form the receipt after cancellation cleanup and all fatal checks.
-            return ToolResult(success=True, content=progress.output.getvalue(), raw_output=progress.receipt())
-        except ExceptionGroup as errors:
+            return ToolResult(success=True, content=_render_output(output, total), raw_output=progress.receipt())
+        except (asyncio.CancelledError, ExceptionGroup) as errors:
+            # Pending children can leave unapproved text in the rolling tail.
+            if not any(call["status"] == "unconfirmed" for call in progress.calls):
+                progress.output = _render_output(output, total)
+            if isinstance(errors, asyncio.CancelledError):
+                raise
             # TaskGroup has joined every child, including foreground Bash cleanup.
             error = next(
                 (exc for kind in (_ChildStopped, _ScriptError) for exc in errors.exceptions if isinstance(exc, kind)),
