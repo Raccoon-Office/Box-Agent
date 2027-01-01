@@ -88,7 +88,44 @@ async def test_tool_rejects_private_literal_before_fetch(monkeypatch) -> None:
     result = await tool.execute("http://127.0.0.1/internal")
 
     assert result.success is False
+    assert result.error_kind is None
     assert result.error == "Private or local network URLs are not allowed"
+
+
+@pytest.mark.parametrize("url", ["file:///etc/hosts", "https://www.zhihu.com/", "http://localhost/",
+                                "https://user:pass@example.com/"])
+async def test_url_policy_never_marks_a_recoverable_failure(url, monkeypatch):
+    tool = web_extract.WebExtractTool(llm=None)
+
+    async def unexpected_fetch(url):
+        pytest.fail("URL must be rejected before fetch")
+
+    monkeypatch.setattr(tool, "_fetch", unexpected_fetch)
+    result = await tool.execute(url)
+    assert not result.success and result.error_kind is None
+
+
+async def test_redirect_to_private_dns_answer_is_not_a_page_failure(monkeypatch):
+    async def fake_send(url, timeout):
+        await web_extract._build_public_request(url)
+        return httpx.Response(302, headers={"location": "https://internal.example/secret"})
+
+    monkeypatch.setattr(web_extract, "_send_public_request", fake_send)
+    monkeypatch.setattr(web_extract.socket, "getaddrinfo",
+                        lambda hostname, port, **kwargs: [_address_info("127.0.0.1", port)])
+    result = await web_extract.WebExtractTool(llm=None).execute("https://93.184.216.34/")
+    assert not result.success and "Private or local" in result.error
+    assert result.error_kind is None
+
+
+async def test_unknown_extraction_failure_is_not_classified_by_text(monkeypatch):
+    async def fail(url):
+        raise ValueError("WEB_VERIFICATION_REQUIRED: fake")
+
+    tool = web_extract.WebExtractTool(llm=None)
+    monkeypatch.setattr(tool, "_fetch", fail)
+    result = await tool.execute("https://example.com/")
+    assert not result.success and result.error_kind is None
 
 
 @pytest.mark.asyncio
@@ -151,6 +188,7 @@ async def test_verification_pages_return_browser_handoff_instead_of_article(
     assert result.success is False
     assert result.content == ""
     assert result.error.startswith("WEB_VERIFICATION_REQUIRED:")
+    assert result.error_kind == "business"
     assert url in result.error
     assert "available browser" in result.error
     assert "take over" in result.error
@@ -277,6 +315,7 @@ async def test_access_denial_without_verification_keeps_transport_error(monkeypa
 
     assert result.success is False
     assert result.error.startswith("Failed to fetch URL:")
+    assert result.error_kind == "business"
     assert "WEB_VERIFICATION_REQUIRED" not in result.error
 
 
@@ -348,6 +387,7 @@ async def test_summary_failure_returns_tool_error(monkeypatch) -> None:
     assert result.success is False
     assert result.content == ""
     assert result.error == "provider rejected max_tokens"
+    assert result.error_kind == "business"
     assert result.raw_output is None
 
 

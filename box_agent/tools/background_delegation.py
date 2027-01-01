@@ -329,7 +329,7 @@ class _WriteScopedTool(Tool):
 
     def __init__(self, tool: Tool, workspace_dir: str | None, scopes: tuple[str, ...]):
         self._tool = tool
-        self.uses_invocation_context = tool.name == "apply_patch"
+        self.uses_invocation_context = getattr(tool, "uses_invocation_context", False)
         root = getattr(tool, "relative_root_dir", None) or getattr(tool, "workspace_dir", None)
         base = Path(root or workspace_dir or ".").expanduser().resolve()
         self._roots = tuple((base / Path(scope).expanduser()).resolve() for scope in scopes)
@@ -337,6 +337,39 @@ class _WriteScopedTool(Tool):
     @property
     def name(self) -> str:
         return self._tool.name
+
+    @property
+    def allow_in_run_code(self) -> bool:
+        return self._tool.allow_in_run_code
+
+    @property
+    def script_description(self) -> str | None:
+        return self._tool.script_description
+
+    @property
+    def parallel_safe(self) -> bool:
+        return self._tool.parallel_safe
+
+    def is_concurrency_safe(self, arguments: dict[str, Any]) -> bool:
+        return self._tool.is_concurrency_safe(arguments)
+
+    @property
+    def may_require_user_input(self) -> bool:
+        return self._tool.may_require_user_input
+
+    def invocation_may_require_user_input(self, arguments: dict[str, Any]) -> bool:
+        return self._tool.invocation_may_require_user_input(arguments)
+
+    @property
+    def ends_turn_on_success(self) -> bool:
+        return self._tool.ends_turn_on_success
+
+    def ends_turn_after_success(self, result: ToolResult) -> bool:
+        return self._tool.ends_turn_after_success(result)
+
+    @property
+    def transient_followup_allowed(self) -> bool:
+        return self._tool.transient_followup_allowed
 
     @property
     def aliases(self) -> tuple[str, ...]:

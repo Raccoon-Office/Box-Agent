@@ -58,6 +58,7 @@ class ToolDefinitionView:
     _identity: tuple[Any, ...] = field(repr=False)
     _compaction_state_reader: Callable[[], tuple[str, str] | None] = field(repr=False)
     _deduplicate_within_batch: bool = field(default=False, repr=False)
+    script_description: str | None = field(default=None, repr=False)
 
     @classmethod
     def from_tool(cls, tool: Tool) -> ToolDefinitionView:
@@ -73,6 +74,7 @@ class ToolDefinitionView:
             _identity=_execution_identity(tool),
             _compaction_state_reader=tool.compaction_state,
             _deduplicate_within_batch=getattr(tool, "deduplicate_within_batch", False) is True,
+            script_description=getattr(tool, "script_description", None),
         )
 
     @property
@@ -115,16 +117,26 @@ class PreparedTools:
     routed_definitions: Mapping[str, ToolDefinitionView] = field(default_factory=dict, repr=False)
     route_refs: Mapping[str, str] = field(default_factory=dict, repr=False)
     route_visible: Callable[[str], bool] | None = field(default=None, repr=False)
+    # Script-only definitions remain part of the checked invocation snapshot,
+    # but never appear in the provider's definitions or its token estimate.
+    script_definitions: tuple[ToolDefinitionView, ...] = ()
+    script_routes: Mapping[str, str] = field(default_factory=dict)
     _definitions_by_name: Mapping[str, ToolDefinitionView] = field(init=False, repr=False)
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "definitions", tuple(self.definitions))
-        for name in ("targets", "call_names", "mcp_generations", "routed_targets", "routed_definitions", "route_refs"):
+        for name in ("targets", "call_names", "mcp_generations", "routed_targets", "routed_definitions",
+                     "route_refs", "script_routes"):
             object.__setattr__(self, name, MappingProxyType(dict(getattr(self, name))))
         object.__setattr__(
             self, "_definitions_by_name",
-            MappingProxyType({definition.name: definition for definition in self.definitions}),
+            MappingProxyType({d.name: d for d in (*self.script_definitions, *self.definitions)}),
         )
+
+    @property
+    def routes_by_name(self) -> bool:
+        """Use the discovery protocol pinned to this session, even before any hits."""
+        return self._tool_exposure is not None and self._tool_exposure.by_name
 
     @property
     def native_route_names(self) -> frozenset[str]:
@@ -158,7 +170,7 @@ class PreparedTools:
                 return result, True, self.validate_routed_call(name)
             return result, False, None
         args = result.function.arguments
-        if self._tool_exposure.by_name:
+        if self.routes_by_name:
             if (not isinstance(args, dict) or args.keys() != {"name", "arguments"}
                     or not isinstance(args["name"], str) or not args["name"].strip()
                     or not isinstance(args["arguments"], dict)):

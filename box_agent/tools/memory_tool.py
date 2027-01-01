@@ -41,6 +41,8 @@ class ExternalMemoryTool(Tool):
 class ExternalMemoryReadTool(ExternalMemoryTool):
     """按外部后端自身协议读取记忆资源。"""
 
+    parallel_safe = True
+
     def __init__(self, backend: Any) -> None:
         self._backend = backend
 
@@ -114,7 +116,10 @@ class MemsenseMemoryMutationTool(ExternalMemoryTool):
             method = (self._backend.write_core_memory if self._operation == "write" else
                       self._backend.edit_core_memory)
             data = await method(path, **arguments)
-            return ToolResult(success=True, content=json.dumps(data, ensure_ascii=False), raw_output=data)
+            return ToolResult(
+                success=True, content=json.dumps(data, ensure_ascii=False), raw_output=data,
+                state_changed=data.get("operation") == self._operation and data.get("exists") is True,
+            )
         except MemoryEditError as exc:
             return ToolResult(success=False, error=str(exc))
         except MemoryBackendError as exc:
@@ -127,6 +132,8 @@ class MemsenseMemoryMutationTool(ExternalMemoryTool):
 
 class ExternalMemorySearchTool(ExternalMemoryTool):
     """外部检索保留后端语义，不附加本地 topic 约束。"""
+
+    parallel_safe = True
 
     def __init__(self, backend: Any) -> None:
         self._backend = backend
@@ -297,6 +304,7 @@ class MemoryWriteTool(Tool):
 
             return ToolResult(
                 success=True,
+                state_changed=True,
                 content=f"Memory updated ({label}, {strategy}). Current {label} memory:\n{current}",
             )
         except Exception as e:
@@ -305,6 +313,8 @@ class MemoryWriteTool(Tool):
 
 class MemoryReadTool(Tool):
     """Tool for reading all long-term memory."""
+
+    parallel_safe = True
 
     def __init__(self, memory_manager):
         from box_agent.memory import MemoryManager
@@ -350,6 +360,8 @@ class MemoryReadTool(Tool):
 
 class MemorySearchTool(Tool):
     """Tool for searching context memory by keyword."""
+
+    parallel_safe = True
 
     def __init__(self, memory_manager):
         from box_agent.memory import MemoryManager
@@ -453,6 +465,8 @@ def _reject_preference_or_secret(lesson: str, symptom: str = "") -> str | None:
 
 class MemoryListCorrectionsTool(Tool):
     """List stored correction-memory entries."""
+
+    parallel_safe = True
 
     def __init__(self, memory_manager):
         from box_agent.memory import MemoryManager
@@ -652,6 +666,7 @@ class MemoryWriteCorrectionTool(Tool):
             return ToolResult(
                 success=True,
                 content=f"已记住这个解决办法，下次遇到相同情况会提前提醒。\n解决办法：{lesson.strip()}",
+                state_changed=True,
                 raw_output={"type": "memory_write_correction", "id": entry.id, "status": entry.status},
             )
         except Exception as e:
@@ -705,6 +720,7 @@ class MemorySupersedeCorrectionTool(Tool):
                 success=True,
                 content="这条解决办法已标记为不再适用。",
                 model_context=f"Correction superseded: id={entry.id} status={entry.status}",
+                state_changed=True,
                 raw_output={"type": "memory_supersede_correction", "id": entry.id, "status": entry.status},
             )
         except KeyError:
@@ -752,6 +768,7 @@ class MemoryDeleteCorrectionTool(Tool):
                 success=True,
                 content="已忘掉这条解决办法。",
                 model_context=f"Correction deleted: id={entry.id} status={entry.status}",
+                state_changed=True,
                 raw_output={"type": "memory_delete_correction", "id": entry.id, "status": entry.status},
             )
         except KeyError:

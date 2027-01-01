@@ -15,6 +15,7 @@ from .transport import MemoryProxyError
 class DesktopMemoryTool(ExternalMemoryTool):
     def __init__(self, backend, operation: str) -> None:
         self._backend, self.operation = backend, operation
+        self.parallel_safe = operation in {"read", "search", "managed_read", "experience_search"}
 
     @property
     def name(self) -> str:

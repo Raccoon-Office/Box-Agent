@@ -113,6 +113,80 @@ repeats a cell automatically. After an interruption, check for partial file
 changes and restore variables if the kernel was retired. See the
 [development guide](docs/DEVELOPMENT_GUIDE_CN.md#execute_code) for standalone setup.
 
+### Optional batch tool calls with `run_code`
+
+On Python 3.11+, set `tools.enable_run_code` to `true` and start with
+`uv run --extra run-code python -m box_agent.cli`. The tool is off by default.
+Scripts use JavaScript (ES2023) in QuickJS-NG WebAssembly via `quickjs-rs`.
+Each invocation runs in a fresh Python worker with a 64 MiB JS heap. No Node,
+`fs`, `fetch` or `process` is available. Pass one object per tool and await
+every call. For independent network operations, use `Promise.all` when every result is required. Use `Promise.allSettled`
+to keep individual errors alongside successful results. Chain dependent calls
+inside each async task so faster tasks can proceed independently.
+
+```js
+for (const path of ["a.md", "b.md", "c.md"]) {
+  const text = await tools.read_file({path});
+  console.log(path, text.split("\n").filter(line => line.includes("TODO")));
+}
+```
+
+Logs and the final JSON-serializable return value share a 1 MiB UTF-8 buffer.
+If it fills up, the script keeps running. Only the beginning and end, with an
+omission notice, reach the standard tool output pipeline. The middle cannot be recovered.
+Image and video calls use the same per-tool concurrency limits as direct calls.
+Integers outside JavaScript's safe range in structured tool results arrive as `BigInt`.
+Use literals like `9007199254740993n` or `BigInt("9007199254740993")` for exact integers.
+Tool arguments, logs and returns preserve them as JSON integers and reject unsafe integer `Number` values.
+Scripted `read_file` uses the same pages as direct calls and returns plain text without line numbers.
+Remove `with_meta` from older scripts. When a page is truncated, resume with `offset` or
+`byte_offset` at the position in the host notice. `glob` returns a list of paths for complete
+results and the native warning text for incomplete results.
+
+Discover MCP tools with `tool_search`
+outside the script and follow the returned invocation. For tools routed through
+`tools.call`, pass the exact discovered name in V3 (`await tools.call(name, args)`)
+or the returned `tool_ref` in V2 (`await tools.call(ref, args)`). In both cases,
+`args` is a JavaScript object matching `input_schema`. Child calls use the
+main loop's permissions, approvals, hooks and budgets. Approval resumes the
+pending call. A denial stops the script.
+
+When `max_tool_calls` is set, each `run_code` invocation and each tool it calls
+count toward the same limit as direct calls. Only sub-agents spend the parent's
+delegated budget, including when they use scripts.
+
+The `run_code` schema includes the initial tool signatures and examples.
+Later discoveries give the calling convention in `tool_search`'s `invocation`
+without changing that schema. Follow the returned instructions on the next step.
+For web searches, keep the selected hits' `reference_tag` values for citations.
+
+When available, `write_file`, `edit_file`, `append_file`, `apply_patch` and Bash
+calls run serially. Completed writes survive later failures. Check the receipt
+before retrying. `await tools.bash({command})` returns `stdout`, `stderr` and
+`exit_code`, including nonzero exits. A result hook can replace this with text.
+Use `run_in_background: true` for long commands. A foreground command can also
+move to the background if the Bash wait limit is reached before the script deadline.
+In either case, pass the returned `job_id` to `job_output` or `job_kill`.
+
+JavaScript execution has a 60-second limit.
+The overall `timeout` includes tool waits and defaults to 360 seconds, capped at 600.
+Waiting for permission approval pauses the overall timer.
+
+Configure exposure via `tools.run_code_exposure_mode`. If omitted,
+`tools.enable_run_code` retains its original behavior. An explicit mode overrides it.
+
+| Mode | Direct calls |
+| --- | --- |
+| `off` | Keep the normal tools without `run_code`. |
+| `coexist` | Add `run_code` and keep all direct tools. |
+| `hide_all` | Route available shortcuts and eligible discovered MCP tools through scripts. Keep discovery, control and other direct-only tools outside. |
+
+`hide_all` always rejects direct calls to script-only tools and shows the script
+syntax. Neither mode grants new permissions. Without the QuickJS worker, no tools
+are hidden. Call `todo_read` and `todo_write` directly outside `run_code` in both
+enabled modes. Inside scripts, `memory_write` and the three Obsidian note tools
+run serially using the session's registered backends.
+
 ### Multi-Provider LLM
 
 One config, any provider:

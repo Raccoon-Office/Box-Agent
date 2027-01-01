@@ -337,3 +337,106 @@ async def test_unix_group_kills_child_after_parent_exits(tmp_path):
         if not communicate.done():
             communicate.cancel()
         await asyncio.gather(communicate, return_exceptions=True)
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX subprocess stdin detachment")
+@pytest.mark.asyncio
+async def test_unix_spawn_detaches_stdin(tmp_path, monkeypatch):
+    tool = BashTool(workspace_dir=str(tmp_path), non_interactive=True)
+    spawn = AsyncMock()
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", spawn)
+    await tool._spawn_subprocess("echo ok")
+    assert spawn.call_args.kwargs["stdin"] == asyncio.subprocess.DEVNULL
+
+
+@pytest.mark.skipif(os.name == "nt", reason="Real POSIX stdin pipe isolation")
+@pytest.mark.asyncio
+async def test_unix_bash_does_not_steal_parent_stdin_pipe(tmp_path):
+    """Foreground and background Bash children must not consume a parent stdio RPC pipe."""
+    repo_root = Path(__file__).resolve().parents[1]
+    driver = tmp_path / "stdio_host_driver.py"
+    bg_marker = tmp_path / "bg_stdin.txt"
+    driver.write_text(
+        "import asyncio, json, pathlib, sys, time\n"
+        f"sys.path.insert(0, {str(repo_root)!r})\n"
+        "from box_agent.tools.bash_tool import BashTool\n"
+        "from box_agent.tools.jobs import BackgroundJobRegistry\n"
+        "\n"
+        "async def main():\n"
+        "    workspace = pathlib.Path(sys.argv[1])\n"
+        "    marker = pathlib.Path(sys.argv[2])\n"
+        "    registry = BackgroundJobRegistry(owner_id=str(workspace))\n"
+        "    tool = BashTool(workspace_dir=str(workspace), non_interactive=True, job_registry=registry)\n"
+        "    first = sys.stdin.readline().strip()\n"
+        "    print('READY_FOR_FG', flush=True)\n"
+        "    fg = await tool.execute(\n"
+        "        command=f'{sys.executable} -c \"import sys, time; time.sleep(0.15); print(repr(sys.stdin.readline()))\"',\n"
+        "    )\n"
+        "    bg_script = workspace / 'bg_reader.py'\n"
+        "    bg_script.write_text(\n"
+        "        'import pathlib, sys, time\\n'\n"
+        "        'time.sleep(0.15)\\n'\n"
+        "        'data = sys.stdin.readline()\\n'\n"
+        "        f'pathlib.Path({str(marker)!r}).write_text(repr(data), encoding=\"utf-8\")\\n',\n"
+        "        encoding='utf-8',\n"
+        "    )\n"
+        "    bg = await tool.execute(\n"
+        "        command=f'{sys.executable} {bg_script}',\n"
+        "        run_in_background=True,\n"
+        "    )\n"
+        "    print('READY_FOR_BG', flush=True)\n"
+        "    try:\n"
+        "        deadline = time.monotonic() + 5.0\n"
+        "        while not marker.exists() and time.monotonic() < deadline:\n"
+        "            await asyncio.sleep(0.02)\n"
+        "        second = sys.stdin.readline().strip()\n"
+        "        third = sys.stdin.readline().strip()\n"
+        "    finally:\n"
+        "        await registry.aclose()\n"
+        "    print(json.dumps({\n"
+        "        'fg_ok': fg.success,\n"
+        "        'fg_out': (fg.stdout or '').strip(),\n"
+        "        'bg_ok': bg.success,\n"
+        "        'bg_out': marker.read_text(encoding='utf-8') if marker.exists() else None,\n"
+        "        'lines': [first, second, third],\n"
+        "    }), flush=True)\n"
+        "\n"
+        "asyncio.run(main())\n",
+        encoding="utf-8",
+    )
+    proc = await asyncio.create_subprocess_exec(
+        sys.executable,
+        str(driver),
+        str(tmp_path),
+        str(bg_marker),
+        stdin=asyncio.subprocess.PIPE,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+    )
+    try:
+        assert proc.stdin is not None and proc.stdout is not None
+        proc.stdin.write(b"msg-1\n")
+        await proc.stdin.drain()
+        assert (await asyncio.wait_for(proc.stdout.readline(), timeout=10)).strip() == b"READY_FOR_FG"
+        # Deliver msg-2 while the foreground bash command is alive and reading stdin.
+        proc.stdin.write(b"msg-2\n")
+        await proc.stdin.drain()
+        assert (await asyncio.wait_for(proc.stdout.readline(), timeout=10)).strip() == b"READY_FOR_BG"
+        # Deliver msg-3 while the background bash command is alive and reading stdin.
+        proc.stdin.write(b"msg-3\n")
+        await proc.stdin.drain()
+        proc.stdin.close()
+        result_line = await asyncio.wait_for(proc.stdout.readline(), timeout=10)
+        await asyncio.wait_for(proc.wait(), timeout=10)
+    finally:
+        if proc.returncode is None:
+            proc.kill()
+            await proc.wait()
+    stderr = await proc.stderr.read() if proc.stderr is not None else b""
+    assert proc.returncode == 0, stderr.decode("utf-8", errors="replace")
+    result = json.loads(result_line.decode("utf-8"))
+    assert result["fg_ok"] is True
+    assert result["fg_out"] == "''"
+    assert result["bg_ok"] is True
+    assert result["bg_out"] == "''"
+    assert result["lines"] == ["msg-1", "msg-2", "msg-3"]

@@ -1056,6 +1056,9 @@ async def test_background_command():
 
     assert result.success
     assert result.bash_id is not None
+    assert result.model_dump()["bash_id"] == result.bash_id == result.raw_output["job_id"]
+    assert f"[bash_id]:\n{result.bash_id}" in result.content
+    assert result.program_data["job_id"] == result.bash_id and "bash_id" not in result.program_data
     assert "Background job started" in result.stdout
 
     bash_id = result.bash_id

@@ -128,7 +128,7 @@ def _removal_order(
             ordered.append(inline.popleft())
         ordered.append(image_id)
         source = ref.get("source")
-        if source == "image_inspect" and ref.get("toolName") in (None, "inspect_images"):
+        if source == "image_inspect" and ref.get("toolName") in (None, "inspect_images", "run_code"):
             # Older inspection occurrences may lack a tool name.
             priorities[image_id] = 0
         else:
@@ -301,11 +301,12 @@ class ImageContext:
                 ref = None
             failed = ref is None
             ref = ref or {}
-            ref.update(imageId=image_id, source=source, createdRound=self.model_round + 1,
+            origin = block.get("_image_source", source) if source == "mixed" else source
+            ref.update(imageId=image_id, source=origin, createdRound=self.model_round + 1,
                        messageId=message_id, eligible=eligible,
                        active=eligible and not failed, evicted=failed, delivered=False)
             ref["imageIndex"] = len(refs) + 1
-            if anchored or message.input_facts is not None:
+            if message.input_facts is not None or (anchored and (source != "mixed" or origin == "image_inspect")):
                 ref["anchored"] = True
             if "attachment_path" in block:
                 ref["attachmentPath"] = block["attachment_path"]
@@ -532,7 +533,7 @@ class ImageContext:
         seen = [
             ref for ref in candidates
             if ref["imageId"] in linked and ref.get("source") == "image_inspect"
-            and ref.get("toolName") == "inspect_images" and ref.get("delivered")
+            and ref.get("toolName") in ("inspect_images", "run_code") and ref.get("delivered")
             and type(ref.get("firstDeliveredRound")) is int
         ]
         recent = [ref for ref in seen if ref["firstDeliveredRound"] == self.model_round]

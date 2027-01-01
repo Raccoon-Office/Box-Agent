@@ -46,6 +46,23 @@ Verify with `tests/test_execution_result_prompt.py` and
 input tokens. Revert the exposure and history projection changes together
 to return to on-demand discovery.
 
+## 2026-12-28 — QuickJS tool contract
+
+- On `exp/run-code-quickjs`, QuickJS shares the tool contract from `56361128`.
+  Ordinary tools offered for the current step accept object arguments without a
+  shortcut entry. Discovery, permissions, completion gates and tool limits still
+  apply. Use `allow_in_run_code = False` for host-only operations.
+- Publish parameters through the native schema. Declare concurrency with
+  `parallel_safe`. Report durable non-file changes with `ToolResult.state_changed`
+  and workspace changes with the native file receipts.
+- Successful calls prefer `program_data`, then `model_context`, then display text.
+  A result filter can replace them with text alone. Eligible images go to the
+  session image context. Scripts receive metadata or text and never the image
+  blocks. Older scripts should omit explicit media strategies for automatic routing.
+- Verify with `tests/test_run_code.py` and `tests/test_run_code_contract.py`.
+  Live providers and packaged hosts require separate verification. Disable
+  `run_code` to return to direct tools without a session migration.
+
 ## 2026-12-28 — Delivery checks and spreadsheet workflow
 
 This replaces the experiment in [PR #572](https://github.com/Raccoon-Office/Box-Agent/pull/572).
@@ -898,6 +915,7 @@ decision, read those entries together.
 
 | Area | Affected paths or keywords | Current effective decision | Relationship | Details |
 | --- | --- | --- | --- | --- |
+| QuickJS tools | `run_code`, `ChildToolScope`, `ToolResult` | Preserve the native contract for script calls. | Extends `b16ad0b5`. | [Tool contract](#2026-12-28--quickjs-tool-contract) |
 | Tool concurrency | `is_concurrency_safe`, `tools/engine/` | Group compatible neighbors and commit in order. | Separates read concurrency from plugin offers. | [Concurrent tool groups](#2026-12-25--concurrent-tool-groups) |
 | Execution receipts | `report_execution_result`, `ExecutionReview` | Offer the report directly and keep outcome-specific evidence and correction limits. | Extends [execution receipts](#2026-12-22--execution-receipts). | [Native execution reports](#2026-12-29--native-execution-reports) |
 | Cloud standard plugins v1 | `standard_plugin_cloud.py`, `standardPluginCloud`, `standardCloudFailure` | Launch from a verified copy; match the activation before reporting readiness or failure. | Extends user resources; paired rollout and withdrawal required. | [Cloud projection v1](../integration/acp-sdk-0.12.md#云端标准插件-v1), [rollout](#standard-plugin-import-and-live-updates) |

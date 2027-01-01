@@ -2094,7 +2094,11 @@ async def test_promoted_bash_preserves_output_and_continues_writing(tmp_path):
                     "printf done > result.txt",
         )
         assert result.success and "BACKGROUND_JOB_PROMOTED" == result.raw_output["code"]
-        assert len(result.content) < 51000 and result.bash_id in result.content
+        assert len(result.content) < 51000 and f"[bash_id]:\n{result.bash_id}" in result.content
+        assert result.model_dump()["bash_id"] == result.bash_id == result.raw_output["job_id"]
+        assert result.program_data["job_id"] == result.bash_id and "bash_id" not in result.program_data
+        assert result.program_data["stdout"] in result.stdout
+        assert f"[bash_id]:\n{result.bash_id}" in result.persistence_content
         assert "0" * 80000 in result.persistence_content
         assert not (tmp_path / "result.txt").exists()
         (tmp_path / "go").touch()

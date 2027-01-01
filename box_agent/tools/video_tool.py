@@ -304,6 +304,7 @@ class ReadVideoTool(EventEmittingTool):
                     model_context = json.dumps(projected, ensure_ascii=False)
             return ToolResult(success=vision.success, content=text, error=error,
                               raw_output=result, model_context=model_context,
+                              program_data=result if vision.success else None,
                               image_content=vision.image_content,
                               image_source=vision.image_source,
                               image_context_eligible=vision.image_context_eligible)

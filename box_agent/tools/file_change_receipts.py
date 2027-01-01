@@ -10,7 +10,7 @@ import stat
 import sys
 import tempfile
 import threading
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -23,6 +23,10 @@ from ..user_paths import state_path
 MAX_CHECKPOINT_FILE_BYTES = 50 * 1024 * 1024
 _CHECKPOINT_IGNORED_SEGMENTS = frozenset({'.box-agent', '.box-agent-scratch'})
 _CHECKPOINT_IGNORED_ROOT_SEGMENTS = frozenset({'.box-agent-staging'})
+
+_active_write_context: ContextVar[ToolInvocationContext | None] = ContextVar(
+    "write_file_context", default=None
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -414,6 +418,24 @@ async def abefore_write(target: Path) -> str | None | object:
     return before
 
 
+def committed_file_changes(raw: dict[str, Any] | None) -> Iterator[dict[str, Any]]:
+    """Read v2 receipts independently of the outer tool's name or final status."""
+    if not isinstance(raw, dict) or raw.get("file_changes_version") != 2:
+        return
+    changes = raw.get("file_changes")
+    if not isinstance(changes, list):
+        return
+    for change in changes:
+        if not isinstance(change, dict):
+            continue
+        path = change.get("path")
+        if not isinstance(path, str) or not path or "\0" in path or ".." in Path(path).parts or Path(path).anchor:
+            continue
+        digest = change.get("after_sha256") or change.get("before_sha256")
+        if isinstance(digest, str) and len(digest) == 64 and all(c in "0123456789abcdef" for c in digest):
+            yield change
+
+
 def file_change_result(result: ToolResult, workspace_dir: str | Path, target: Path,
                        before: str | None, after: str, *, verify_current: bool = False) -> ToolResult:
     """Call only after committing the bytes whose digest is `after`."""
@@ -433,6 +455,13 @@ def file_change_result(result: ToolResult, workspace_dir: str | Path, target: Pa
     raw.update(file_changes_version=2, file_changes=[{
         'path': relative, 'before_sha256': before, 'after_sha256': after,
     }])
+    # Direct writers can be interrupted while returning from the commit thread.
+    # Batch writers own their separate receipt until all rollback decisions settle.
+    context = _active_write_context.get()
+    if context is not None and context.interruption_receipt is not None:
+        context.interruption_receipt.result = ToolResult(
+            success=True, raw_output={"file_changes_version": 2, "file_changes": raw["file_changes"]},
+        )
     return result.model_copy(update={'raw_output': raw})
 
 
@@ -555,6 +584,8 @@ async def persist_file_change(workspace_dir: str, target: Path | None,
 class FileChangeReceiptMixin:
     """Coordinate direct file tools without holding locks during script/model I/O."""
 
+    uses_invocation_context = True
+
     def _direct_file_target(self, arguments: dict) -> Path:
         from .file_tools import _resolve_from_active_root
         target = _resolve_from_active_root(arguments['path'], workspace_dir=self.workspace_dir,
@@ -575,4 +606,8 @@ class FileChangeReceiptMixin:
                     if error := context.validate_write_target(target):
                         return error
                 check_tool_cancellation()
-                return await super()._invoke_validated(arguments, context=context)
+                token = _active_write_context.set(context)
+                try:
+                    return await super()._invoke_validated(arguments, context=context)
+                finally:
+                    _active_write_context.reset(token)

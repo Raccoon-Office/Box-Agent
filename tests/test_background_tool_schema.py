@@ -47,6 +47,7 @@ async def test_native_background_calls_are_declared_and_execute_without_discover
         elif step == 2:
             result = next(message for message in body["messages"] if message["role"] == "tool")
             shell_id = re.search(r"Background job started with ID: (\S+)", result["content"])[1]
+            assert f"[bash_id]:\n{shell_id}" in result["content"]
             assert "[status]:\nrunning" in result["content"]
             assert "[exit_code]" not in result["content"]
             name, arguments = "job_output", {"job_id": shell_id, "wait": True, "timeout_ms": 5000}

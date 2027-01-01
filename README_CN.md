@@ -86,6 +86,65 @@ box-agent --task "分析 sales.csv — 按收入展示前 10 名产品的柱状�
 
 工具使用已准备好的运行环境，缺包时不会自动安装或重跑代码。中断后请先核对文件变更。若内核已退出，需要重新构建内存中的变量。独立运行的准备方式见[开发指南](docs/DEVELOPMENT_GUIDE_CN.md#execute_code)。
 
+### 用 `run_code` 批量调用工具（可选）
+
+使用 Python 3.11 或更高版本，将默认关闭的 `tools.enable_run_code` 设为 `true`，
+用 `uv run --extra run-code python -m box_agent.cli` 启动。
+脚本使用 JavaScript（ES2023），由 `quickjs-rs` 在独立的 Python 子进程内运行
+QuickJS-NG WebAssembly。每次调用使用全新环境，JS 堆上限为 64 MiB。无需 Node，
+沙箱不提供 `fs`、`fetch` 或 `process`。每个工具接收一个对象，调用时要用 `await`。
+如果每一项都必须成功，用 `Promise.all`。独立的联网请求可用 `Promise.allSettled` 保留成功结果和各项错误。
+每个任务有多个步骤时，把后续调用放在该任务内部，让先完成的任务可以立即继续。
+
+```js
+for (const path of ["a.md", "b.md", "c.md"]) {
+  const text = await tools.read_file({path});
+  console.log(path, text.split("\n").filter(line => line.includes("TODO")));
+}
+```
+
+日志和可 JSON 序列化的返回值共用 1 MiB 的 UTF-8 缓冲。超限后脚本继续执行，
+只将首尾内容和省略提示交给通用工具输出流程，中间内容无法恢复。
+图片和视频工具在脚本内沿用各自的原生并发上限。
+工具结构化结果中超出 JavaScript 安全整数范围的整数会转为 `BigInt`。
+写脚本时用 `9007199254740993n` 或 `BigInt("9007199254740993")` 保留精度。
+工具参数、日志和返回值会将 `BigInt` 保留为 JSON 整数，遇到超出安全范围的整数 `Number` 会报错。
+脚本中的 `read_file` 和直调按相同规则分页，脚本拿到不带行号的正文。删除旧脚本里的 `with_meta`。
+看到截断提示时，用 `offset` 或 `byte_offset` 从提示的位置续读。`glob` 匹配完整时返回路径列表，
+结果不完整时返回原生警告文本。
+
+先在脚本外用 `tool_search` 发现 MCP 工具，按返回的方式调用。
+对标明使用 `tools.call` 的工具，V3 用返回的完整名称调用 `await tools.call(name, args)`，
+V2 用返回的 `tool_ref` 调用 `await tools.call(ref, args)`。两者的 `args` 都是符合
+`input_schema` 的 JavaScript 对象。子调用沿用主循环的权限、
+审批、Hook 和预算。批准后继续执行等待中的调用，拒绝后脚本停止。
+
+设置 `max_tool_calls` 后，调用一次 `run_code` 和脚本内每次调用工具各计一次，与直调共用总额度。
+主模型运行脚本不消耗子 Agent 的委托额度。子 Agent 直调或运行脚本仍受上级委托额度限制。
+
+当本轮提供 `write_file`、`edit_file`、`append_file`、`apply_patch` 和 Bash 工具时，
+脚本会串行执行这些调用。后续失败不会回滚已完成的写入，重试前先看回执。
+`await tools.bash({command})` 返回 `stdout`、`stderr` 和 `exit_code`，退出码非零时也会返回。
+若 Hook 改写了结果，脚本只收到过滤后的文本。耗时命令可用 `run_in_background: true` 直接在后台启动。
+如果 Bash 的前台等待时间先于脚本到期，命令也可能自动转入后台。
+两种情况下都可用返回的 `job_id` 调用 `job_output` 或 `job_kill`。
+
+JavaScript 累计执行时间上限为 60 秒。
+脚本总限时 `timeout` 默认 360 秒，最多 600 秒。等待工具返回只计入总限时，等待权限审批时暂停计时。
+
+通过 `tools.run_code_exposure_mode` 选择暴露模式。未配置时沿用 `tools.enable_run_code`，显式设置模式后以模式为准。
+
+| 模式 | 外层工具 |
+| --- | --- |
+| `off` | 保留原有工具，关闭 `run_code`。 |
+| `coexist` | 开启 `run_code`，保留全部外层工具。 |
+| `hide_all` | 可用快捷工具和已发现且支持脚本调用的 MCP 工具均在脚本内调用。发现、交互和其他只能直调的工具保留在外层。 |
+
+`hide_all` 模式下，`run_code` 的说明会列出本轮转入脚本的工具，并始终拒绝直接调用这些工具、提示脚本写法。
+两种启用模式均沿用原权限。缺少 QuickJS 时不会隐藏工具。
+两种启用模式下，`todo_read` 和 `todo_write` 都只能在 `run_code` 脚本外直接调用。
+脚本内的 `memory_write` 和三个 Obsidian 笔记工具复用当前会话的后端，串行执行。
+
 ### 多 LLM 提供商
 
 一份配置，任意切换：

@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, NamedTuple
 
-from .web_search_runtime import _normalize_web_search_query, _web_search_queries_are_near_duplicates
+from .web_search_runtime import (
+    _normalize_web_search_query, _web_search_queries_are_near_duplicates,
+)
 
 if TYPE_CHECKING:
     from .engine.budget import ToolBudgetState
@@ -23,6 +25,12 @@ class SearchBatch:
     labels: list[str] = field(default_factory=list)
 
 
+class SearchReservation(NamedTuple):
+    allowed: bool
+    error: str | None
+    duplicate: bool = False
+
+
 class WebSearchPolicy:
     def __init__(self, total_limit: int):
         self.total_limit = total_limit
@@ -32,33 +40,39 @@ class WebSearchPolicy:
         self.duplicate_results = 0
         self.no_new_batches = 0
 
-    def reserve(self, arguments: dict[str, Any], batch: SearchBatch, budget: ToolBudgetState) -> tuple[bool, str | None]:
+    def reserve(self, arguments: dict[str, Any], batch: SearchBatch, budget: ToolBudgetState) -> SearchReservation:
         batch.seen = True
         query_key = _normalize_web_search_query(arguments)
         duplicate = next((query for query in self.seen_queries
                           if _web_search_queries_are_near_duplicates(query_key, query)), None)
         if duplicate is not None:
             batch.duplicate_queries += 1
-            return False, (
+            message = (
                 "Duplicate web_search query skipped "
                 "(exact or near-duplicate). "
                 f"It substantially overlaps {duplicate!r}. Use the evidence already "
                 "returned and search a genuinely different evidence gap."
             )
+            return SearchReservation(False, message, duplicate=True)
         allowed, error = budget.reserve("web_search")
         if allowed:
             if query_key:
                 self.seen_queries.add(query_key)
             batch.executed += 1
-        return allowed, error
+        return SearchReservation(allowed, error)
 
     def record_result(self, outcome: ToolResultPipelineOutcome, batch: SearchBatch) -> None:
-        batch.new_results += outcome.web_search_new_results
-        batch.duplicate_results += outcome.web_search_duplicate_results
-        self.unique_results += outcome.web_search_new_results
-        self.duplicate_results += outcome.web_search_duplicate_results
-        batch.structured_results += int(outcome.web_search_inspected)
-        batch.labels.extend(outcome.web_search_labels[:3])
+        self._record_counts(batch, outcome.web_search_new_results, outcome.web_search_duplicate_results,
+                            outcome.web_search_labels, outcome.web_search_inspected)
+
+    def _record_counts(self, batch: SearchBatch, new: int, duplicates: int,
+                       labels: list[str] | tuple[str, ...], inspected: bool) -> None:
+        batch.new_results += new
+        batch.duplicate_results += duplicates
+        self.unique_results += new
+        self.duplicate_results += duplicates
+        batch.structured_results += int(inspected)
+        batch.labels.extend(labels[:3])
 
     def guidance(self, batch: SearchBatch, total_calls: int) -> str | None:
         if not batch.seen:

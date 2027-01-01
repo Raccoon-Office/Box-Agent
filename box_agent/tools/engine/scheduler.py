@@ -188,14 +188,15 @@ class ToolEngine:
         return ToolResult(
             success=False,
             content="",
+            error_kind="internal",
             error=f"Tool execution failed: {detail}\n\nTraceback:\n{trace}",
         )
 
     @staticmethod
     def _with_interruption_receipt(
-        request: ToolInvocationRequest,
+        request: ToolInvocationRequest, receipt: ToolInterruptionReceipt | None = None,
     ) -> tuple[ToolInvocationRequest, ToolInterruptionReceipt]:
-        receipt = ToolInterruptionReceipt()
+        receipt = receipt or ToolInterruptionReceipt()
         context = request.invocation_context or ToolInvocationContext(parent_tool_call_id=request.call_id)
         context = replace(context, interruption_receipt=receipt)
         return replace(request, invocation_context=context), receipt
@@ -331,13 +332,16 @@ class ToolEngine:
     async def invoke_serial(
         self,
         request: ToolInvocationRequest,
+        *, receipt: ToolInterruptionReceipt | None = None,
     ) -> AsyncIterator[ToolEngineRecord]:
         """Invoke one request and yield progress before its completion record."""
         if request.immediate_result is not None:
             yield ToolInvocationCompleted(request.call_id, 0, request.immediate_result)
             return
 
-        request, receipt = self._with_interruption_receipt(request)
+        # A nested caller may need the receipt even when cancellation closes
+        # this iterator before it can yield ToolInvocationCompleted.
+        request, receipt = self._with_interruption_receipt(request, receipt)
         emits_events = isinstance(self._tools[request.tool_name], EventEmittingTool)
         queue = asyncio.Queue() if emits_events else None
         state = ToolExecutionState(last_activity_at=perf_counter())

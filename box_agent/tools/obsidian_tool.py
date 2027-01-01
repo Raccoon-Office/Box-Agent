@@ -12,7 +12,7 @@ from pathlib import Path
 from typing import Any
 
 from .permissions import local_permission_request
-from .base import Tool, ToolResult
+from .base import Tool, ToolInvocationContext, ToolResult
 from .process_cleanup import await_cleanup, start_cleanup
 
 from box_agent.user_paths import state_path
@@ -284,6 +284,18 @@ class _ObsidianToolBase(Tool):
     def approve_permission_request(self, permission_request: dict[str, Any]) -> None:
         self.client.approve_permission_request(permission_request)
 
+    async def _open_after_write(
+        self, result: ToolResult, args: list[str], context: ToolInvocationContext | None,
+    ) -> None:
+        """Opening a note cannot undo a successful write."""
+        if context and context.interruption_receipt:
+            context.interruption_receipt.result = ToolResult(success=True, state_changed=True)
+        opened = await self.client.run(args)
+        if not opened.success:
+            result.content += f"\n笔记已写入，但打开失败。请只重试打开，不要重复写入。{opened.error or ''}"
+        elif args == ["daily"]:
+            result.content = opened.content
+
 
 class ObsidianCreateNoteTool(_ObsidianToolBase):
     @property
@@ -323,11 +335,14 @@ class ObsidianCreateNoteTool(_ObsidianToolBase):
         result = await self.client.run(args)
         if result.success:
             result.content = f"已创建 Obsidian 笔记：{note_path}"
+            result.state_changed = True
             result.raw_output = {"path": note_path, "operation": "create"}
         return result
 
 
 class ObsidianUpdateNoteTool(_ObsidianToolBase):
+    uses_invocation_context = True
+
     @property
     def name(self) -> str:
         return "obsidian_update_note"
@@ -351,6 +366,16 @@ class ObsidianUpdateNoteTool(_ObsidianToolBase):
         }
 
     async def execute(self, path: str, content: str, mode: str = "append", inline: bool = False, open_after: bool = True) -> ToolResult:
+        return await self._invoke_validated(
+            dict(path=path, content=content, mode=mode, inline=inline, open_after=open_after), context=None,
+        )
+
+    async def _invoke_validated(
+        self, arguments: dict[str, Any], *, context: ToolInvocationContext | None,
+    ) -> ToolResult:
+        path, content = arguments["path"], arguments["content"]
+        mode = arguments.get("mode", "append")
+        inline, open_after = arguments.get("inline", False), arguments.get("open_after", True)
         ok, note_path = _safe_note_path(title="", path=path)
         if not ok:
             return ToolResult(success=False, error=note_path)
@@ -369,15 +394,18 @@ class ObsidianUpdateNoteTool(_ObsidianToolBase):
             if inline:
                 args.append("inline")
             result = await self.client.run(args)
-            if result.success and open_after:
-                result = await self.client.run(["open", f"path={note_path}"])
         if result.success:
             result.content = f"已更新 Obsidian 笔记：{note_path}"
+            result.state_changed = True
             result.raw_output = {"path": note_path, "operation": mode}
+            if open_after and mode != "overwrite":
+                await self._open_after_write(result, ["open", f"path={note_path}"], context)
         return result
 
 
 class ObsidianDailyNoteTool(_ObsidianToolBase):
+    uses_invocation_context = True
+
     @property
     def name(self) -> str:
         return "obsidian_daily_note"
@@ -400,6 +428,15 @@ class ObsidianDailyNoteTool(_ObsidianToolBase):
         }
 
     async def execute(self, action: str = "open", content: str | None = None, inline: bool = False, open_after: bool = True) -> ToolResult:
+        return await self._invoke_validated(
+            dict(action=action, content=content, inline=inline, open_after=open_after), context=None,
+        )
+
+    async def _invoke_validated(
+        self, arguments: dict[str, Any], *, context: ToolInvocationContext | None,
+    ) -> ToolResult:
+        action, content = arguments.get("action", "open"), arguments.get("content")
+        inline, open_after = arguments.get("inline", False), arguments.get("open_after", True)
         action = (action or "open").strip()
         if action not in {"open", "read", "append", "prepend"}:
             return ToolResult(success=False, error="action 必须是 open、read、append 或 prepend。")
@@ -417,10 +454,11 @@ class ObsidianDailyNoteTool(_ObsidianToolBase):
             if inline:
                 args.append("inline")
             result = await self.client.run(args)
-            if result.success and open_after:
-                result = await self.client.run(["daily"])
         if result.success:
+            result.state_changed = action in {"append", "prepend"}
             result.raw_output = {"operation": f"daily:{action}"}
+            if result.state_changed and open_after:
+                await self._open_after_write(result, ["daily"], context)
         return result
 
 

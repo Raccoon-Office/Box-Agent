@@ -224,6 +224,10 @@ def _similar_file_suggestions(file_path: Path, limit: int = 5) -> list[str]:
     return [str(candidate) for candidate in ranked[:limit] if score(candidate)[0] > 0]
 
 
+class MissingFileResult(ToolResult):
+    """A checked local path was absent."""
+
+
 class ReadTool(Tool):
     """Read file content."""
 
@@ -312,7 +316,7 @@ class ReadTool(Tool):
                     path for path in suggestions if path != str(candidate)
                 )][:5]
             suggestion_text = f" Did you mean: {', '.join(suggestions)}" if suggestions else ""
-            return ToolResult(
+            return MissingFileResult(
                 success=False,
                 content="",
                 error=f"File not found: {requested_path}.{suggestion_text}",
@@ -320,7 +324,7 @@ class ReadTool(Tool):
         if not file_path.is_file():
             return ToolResult(
                 success=False,
-                content="",
+                content="", error_kind="business",
                 error=(
                     f"Path is not a file: {requested_path}. Use search_files with "
                     "target='files' to inspect a directory."
@@ -329,12 +333,19 @@ class ReadTool(Tool):
         if text_only:
             binary_error = _binary_file_error(file_path)
             if binary_error:
-                return ToolResult(success=False, content="", error=binary_error)
+                return ToolResult(success=False, content="", error=binary_error, error_kind="business")
         return None
 
     @property
     def name(self) -> str:
         return "read_file"
+
+    _FORMAT_GUIDANCE = (
+        "For CSV/TSV calculations take a small header/sample page (limit=10), then use code for "
+        "full-file processing and validation. Full-text or semantic review needs all relevant records. "
+        "Filter/project JSONL with query_jsonl. Decode .eml with read_email. "
+        "Binary and structured documents are rejected. For Word .docx, use python-docx "
+    )
 
     @property
     def description(self) -> str:
@@ -343,11 +354,20 @@ class ReadTool(Tool):
             "Page with offset/limit. Numbered lines normalize endings and report the EOF newline. "
             "For original endings or long lines use byte_offset=0, then next_byte_offset until null. "
             "Oversized pages start byte mode at the requested line. "
-            "For CSV/TSV calculations take a small header/sample page (limit=10), then use code for "
-            "full-file processing and validation. Full-text or semantic review needs all relevant records. "
-            "Filter/project JSONL with query_jsonl. Decode .eml with read_email. "
-            "Binary and structured documents are rejected. For Word .docx, use python-docx "
+            f"{self._FORMAT_GUIDANCE}"
             "(from docx import Document) directly for paragraphs and tables, preferably in execute_code."
+        )
+
+    @property
+    def script_description(self) -> str | None:
+        # Other file tools inherit the reader for path checks but have their own contracts.
+        if type(self) is not ReadTool:
+            return None
+        return (
+            "Read plain text without line numbers. "
+            "Use offset/limit for line paging or byte_offset (even 0) for byte paging. "
+            f"{self._FORMAT_GUIDANCE}(from docx import Document) outside run_code, "
+            "via execute_code or bash when available."
         )
 
     @property
@@ -440,6 +460,8 @@ class ReadTool(Tool):
                 "(zero-based, end exclusive; byte mode reads toward EOF).]\n"
                 f"{text}\n[Hint: {hint}]"
             ),
+            program_data={"text": text, "next_offset": None, "next_byte_offset": next_byte_offset,
+                          "has_more": next_byte_offset is not None},
             raw_output={
                 "source_size_bytes": size,
                 "selected_char_count": len(text),
@@ -466,6 +488,8 @@ class ReadTool(Tool):
             file_path = self._resolve_file_path(path)
             validation_error = await asyncio.to_thread(self._validate_readable_file, file_path, path)
             if validation_error:
+                if isinstance(validation_error, MissingFileResult):
+                    validation_error.error_kind = "business"
                 return validation_error
 
             versions = getattr(self, "_attachment_versions", None)
@@ -598,9 +622,17 @@ class ReadTool(Tool):
         )
         if track and (selected_line_count or (offset == 1 and not identity.st_size)):
             observed[key] = (identity.st_dev, identity.st_ino, page.content_version)
+        program_data = {
+            "text": "".join(selected_lines), "next_byte_offset": None, "has_more": has_more,
+            "next_offset": offset + selected_line_count if has_more else None,
+        }
+        warning_count = len(numbered_lines) - selected_line_count
+        if warning_count:
+            program_data["warning"] = "\n".join(numbered_lines[:warning_count])
         return ToolResult(
             success=True,
             content=content,
+            program_data=program_data,
             raw_output={
                 "source_char_count": page.source_chars,
                 "eof_newline": page.eof_newline,

@@ -256,6 +256,7 @@ class ImageInspectionTool(Tool):
                 success=True,
                 content=receipt,
                 model_context=receipt,
+                program_data={"images": image_metadata},
                 raw_output_notice_in_model=False,
                 raw_output={
                     "type": "image_inspection_native",
@@ -356,6 +357,7 @@ class ImageInspectionTool(Tool):
             content=content,
             raw_output=raw_output,
             model_context=self._model_context(content),
+            program_data=content,
             image_content=self._content_blocks(candidate_images, instruction=normalized_instruction),
             image_source="image_inspect",
             image_context_eligible=False,

@@ -1236,6 +1236,11 @@ async def _run_agent_loop_impl(
         async def project_compacted_history(history, *, max_skill_bodies=None, skill_budget=None):
             if stable_tool_context and not named_tool_context:
                 history = tool_exposure_manager.restore_compacted_descriptions(history)
+            elif named_tool_context and prepared_tools.script_routes:
+                # Script-only discoveries cannot be promoted to native definitions.
+                history = tool_exposure_manager.restore_compacted_descriptions(
+                    history, names=prepared_tools.script_routes,
+                )
             if not named_tool_context or not prepared_tools.routed_definitions:
                 append_tool_descriptions(history, compaction=True)
             project = getattr(context_engine, "acompact_history", None)

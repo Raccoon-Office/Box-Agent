@@ -138,6 +138,14 @@ def _truncate_bash_streams(
     return truncated, "", dropped
 
 
+def _background_program_data(job: BackgroundJob, stdout: str = "", stderr: str = "") -> dict[str, Any]:
+    """Both explicit starts and foreground handoffs return the same script receipt."""
+    return {
+        "job_id": job.job_id, "status": job.status, "lifetime": job.lifetime,
+        "stdout": stdout, "stderr": stderr, "exit_code": job.exit_code,
+    }
+
+
 def _format_bash_result_content(
     stdout: str,
     stderr: str,
@@ -548,7 +556,7 @@ class BashOutputResult(ToolResult):
     stderr: str = Field(description="The command's standard error output")
     exit_code: int | None = Field(description="The command's exit code, if known")
     status: str | None = Field(default=None, description="Background shell status")
-    bash_id: str | None = Field(default=None, description="Shell process ID (only when run_in_background=True)")
+    bash_id: str | None = Field(default=None, description="Background job ID for job_output and job_kill")
 
     @model_validator(mode="after")
     def format_content(self) -> "BashOutputResult":
@@ -573,7 +581,7 @@ def _bash_failure(
 ) -> BashOutputResult:
     """Report a tool failure without treating synthetic stderr as process output."""
     return BashOutputResult(
-        success=False, error=error, model_context=f"Error: {error}",
+        success=False, error=error, error_kind="internal", model_context=f"Error: {error}",
         stdout="", stderr=error if stderr is None else stderr, exit_code=exit_code,
         permission_request=permission_request, raw_output=raw_output,
     )
@@ -1082,10 +1090,10 @@ class BashTool(JobAwareTool):
         """
         stderr = asyncio.subprocess.STDOUT if merge_stderr else asyncio.subprocess.PIPE
         if self.is_windows:
-            # Win-only: detach stdin so the child shell does not inherit the
-            # ACP stdin pipe (parent box-agent-acp has stdio piped to Electron).
-            # Without this, MSYS bash.exe / powershell.exe may keep the handle
-            # alive even after the command finishes, leading to hangs.
+            # Detach stdin so the child shell does not inherit the parent's
+            # stdin pipe (e.g. box-agent-acp piped to Electron). On Windows,
+            # MSYS bash.exe / powershell.exe may also keep the handle alive
+            # after the command finishes, leading to hangs.
             if self._bundled_win_bash is not None:
                 # Copy env so we can prepend PortableGit search dirs without
                 # mutating the cached ``_subprocess_env``. Fall back to the
@@ -1140,12 +1148,16 @@ class BashTool(JobAwareTool):
             if Path(self._login_shell).name.lower() in _PIPEFAIL_SHELLS:
                 command = f"set -o pipefail\n{command}"
             args.extend(["-c", command])
+            # Detach stdin so the shell and its children (e.g. node/npm) never
+            # inherit or consume bytes from a piped parent stdin (such as
+            # box-agent-acp stdio RPC or eval workers).
             # start_new_session=True puts the shell in its own session/process
             # group so a timeout can kill the *whole* tree (shell + any children
             # it spawned, e.g. ``python server.py``) via killpg, not just the
             # shell — otherwise grandchildren are orphaned and keep running.
             return await asyncio.create_subprocess_exec(
                 *args,
+                stdin=asyncio.subprocess.DEVNULL,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=stderr,
                 cwd=self.workspace_dir,
@@ -1407,18 +1419,30 @@ class BashTool(JobAwareTool):
 
     @property
     def description(self) -> str:
+        return self._description(script=False)
+
+    @property
+    def script_description(self) -> str:
+        return self._description(script=True)
+
+    def _description(self, *, script: bool) -> str:
         powershell = self.is_windows and self._bundled_win_bash is None
         shell = "PowerShell" if powershell else "bash"
         scratch = f"$env:{SKILL_SCRATCH_ENV}" if powershell else f"${SKILL_SCRATCH_ENV}"
         listing = "Get-ChildItem -Name" if powershell else "find . -mindepth 1 -maxdepth 1 -print"
         python = managed_python_shell_command(self.shell_name)
-        description = f"""Execute {shell} commands for builds, tests, git, scripts and processes. Commands still running after {self.default_timeout_seconds}s move to a background job. The shell's exit code determines the result. Output is collected for up to 500ms after shell exit. Use wait explicitly to wait for child processes.
-Run independent slow commands concurrently by default, even without an explicit speed request. Use separate calls in one response, e.g. {{"run_in_background":true,"command":"..."}} for each. Collect all results before combining them.
-Call directly once the command and target are clear, including an explicit request to continue. The runtime handles permission and dangerous-command confirmation.
+        grouping = "Group calls in the same script" if script else "Use separate calls in one response"
+        direct = "" if script else "Call directly once the command and target are clear, including an explicit request to continue. "
+        deadline = ("Foreground commands share the script deadline." if script else
+                    f"Commands still running after {self.default_timeout_seconds}s move to a background job.")
+        directory = "" if script else f" List one level with {listing}."
+        description = f"""Execute {shell} commands for builds, tests, git, scripts and processes. {deadline} The shell's exit code determines the result. Output is collected for up to 500ms after shell exit. Use wait explicitly to wait for child processes.
+Run independent slow commands concurrently by default, even without an explicit speed request. {grouping}, e.g. {{"run_in_background":true,"command":"..."}} for each. Collect all results before combining them.
+{direct}The runtime handles permission and dangerous-command confirmation.
 Use "{scratch}" when available for candidate downloads, probe scripts, verification files and disposable previews. Run required deletions separately from checks and builds.
 Use only application-managed Python, Node and Git. Follow local_environment shell changes. If missing, prepare the managed Python through local_environment or request the needed capability with local_environment(action="ensure"); join an active installation. Do not use or install alternate runtimes. Preview example (run_in_background=true, service=true): {python} -u -m http.server 0 --bind 127.0.0.1.
 If the user forbids installation, avoid provisioning, including automatic downloads by npx/uvx. Read-only version/import/location probes remain allowed. Use existing capabilities or report the blocker.
-Read text with read_file; use glob/grep when available or search_files for routine searches. Use bash rg only for specialized operations such as exact counts. List one level with {listing}.
+Read text with read_file; use glob/grep when available or search_files for routine searches. Use bash rg only for specialized operations such as exact counts.{directory}
 Do not commit, push, amend, rebase, stash, reset, clean, overwrite uncommitted work, force, skip hooks or change git config without explicit request."""
         if not self.is_windows and platform.system() == "Darwin":
             description += """
@@ -1885,6 +1909,7 @@ Use && for dependent steps. grep/rg exit 1 means no matches; diff exit 1 means d
 
                 return BashOutputResult(
                     success=True,
+                    program_data=_background_program_data(job),
                     stdout=f"Background job started with ID: {job.job_id}",
                     stderr="",
                     status=job.status,
@@ -1992,11 +2017,13 @@ Use && for dependent steps. grep/rg exit 1 means no matches; diff exit 1 means d
                         partial_err = b"".join(stderr_chunks).decode("utf-8", errors="replace")
                         notice, raw_output = format_promoted_notice(job, timeout_seconds=timeout)
                         stdout_display, stderr_display, dropped = _truncate_bash_streams(partial_out, partial_err)
+                        program_data = _background_program_data(job, stdout_display, stderr_display)
                         stdout_display = f"{stdout_display}\n{notice}" if stdout_display else notice
                         if dropped:
                             raw_output["dropped_chars"] = dropped
                         return BashOutputResult(
                             success=True,
+                            program_data=program_data,
                             stdout=stdout_display,
                             stderr=stderr_display,
                             persistence_content=(
@@ -2088,6 +2115,7 @@ Use && for dependent steps. grep/rg exit 1 means no matches; diff exit 1 means d
 
                     return BashOutputResult(
                         success=is_success,
+                        program_data={"stdout": stdout_text, "stderr": stderr_text, "exit_code": process.returncode},
                         error=error_msg,
                         model_context=model_context,
                         stdout=stdout_text,

@@ -391,6 +391,9 @@ class ToolsConfig(BaseModel):
 
     # Basic tools (file operations, bash)
     enable_file_tools: bool = True
+    enable_run_code: bool = False  # Optional isolated tool orchestration (run-code extra)
+    # An explicit exposure mode supersedes the legacy opt-in flag.
+    run_code_exposure_mode: Literal["off", "coexist", "hide_all"] | None = None
     enable_bash: bool = True
     enable_todo: bool = True  # Task tracking for multi-step workflows
     enable_sub_agent: bool = True  # Sub-agent for isolated context execution

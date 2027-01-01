@@ -34,7 +34,7 @@ from .tools.setup import (
 )
 from .prompt_capabilities import (
     render_apply_patch_guidance, render_image_generation_policy, render_web_access_policy,
-    resolve_capability_placeholders,
+    resolve_capability_placeholders, uses_script_first_prompt,
 )
 from .project_context import (
     WORKSPACE_STATEMENT_PREFIX, append_prompt_segment, build_project_workspace_mode_prompt, compose_prompt_segments,
@@ -483,10 +483,12 @@ async def prepare_prompt(resources: SessionResources) -> None:
         available_tools |= {"tool_search"}
 
     shell_tool = next((tool for tool in reversed(resources.tools) if tool.name == "bash"), None)
+    runner = next((tool for tool in reversed(resources.tools) if tool.name == "run_code"), None)
     child_segments: list[str] = []
     resources.system_prompt = build_session_prompt(
         config, template,
         child_prompt_segments=child_segments,
+        script_first=uses_script_first_prompt(runner),
         session_mode=options.session_mode,
         workspace=context.workspace,
         utility=options.utility,
@@ -772,6 +774,7 @@ def _compose_session_prompt(
     available_tools: frozenset[str] | None = None,
     shell_name: str | None = None,
     child_prompt_segments: list[str] | None = None,
+    script_first: bool | None = None,
     skill_sourcing_provided: bool = False,
     agent_identity: AgentIdentity | None = None,
 ) -> str:
@@ -783,6 +786,10 @@ def _compose_session_prompt(
     """
     from .memory import MEMORY_BLOCK_SLOT, place_memory_block
 
+    # Name-only builders have no tool instance. Never infer availability from config alone.
+    if script_first is None:
+        script_first = getattr(getattr(config, "tools", None), "run_code_exposure_mode", None) == "hide_all"
+    script_first = script_first and bool(available_tools and "run_code" in available_tools)
     child_template = _child_prompt_template(template) if child_prompt_segments is not None else ""
     if MEMORY_BLOCK_SLOT in template:
         # 组装基础提示时先渲染规则。实际模型请求再填入当天记忆正文。
@@ -793,13 +800,21 @@ def _compose_session_prompt(
         template = template.replace("{SKILLS_METADATA}", SKILL_SLOT_SENTINEL)
     else:
         template = template.replace("{SKILLS_METADATA}", "")
+
     def render_base(text: str) -> str:
         return compose_prompt_segments(
-            resolve_capability_placeholders(render_system_prompt_template(text, agent_identity=agent_identity), available_tools,
-                                           skill_sourcing_provided=skill_sourcing_provided),
+            resolve_capability_placeholders(
+                render_system_prompt_template(text, agent_identity=agent_identity), available_tools,
+                skill_sourcing_provided=skill_sourcing_provided, script_first=script_first,
+            ),
             replacements={
-                "{SANDBOX_INFO}": build_sandbox_info_prompt(available_tools) if sandbox_mode else "",
-                "{FILE_DELIVERY_INFO}": build_file_delivery_prompt(available_tools),
+                "{SANDBOX_INFO}": build_sandbox_info_prompt(
+                    available_tools, script_first=script_first,
+                ) if sandbox_mode else "",
+                "{FILE_DELIVERY_INFO}": (
+                    build_file_delivery_prompt(available_tools, script_first=True)
+                    if script_first else build_file_delivery_prompt(available_tools)
+                ),
             },
             segments=(build_project_workspace_mode_prompt(available_tools)
                       if session_mode == "code_agent" else None,),
@@ -816,7 +831,7 @@ def _compose_session_prompt(
 
     base_prompt = append(render_web_access_policy(available_tools))
     base_prompt = append(render_image_generation_policy(available_tools))
-    base_prompt = append(render_apply_patch_guidance(available_tools), inherit=False)
+    base_prompt = append(render_apply_patch_guidance(available_tools, script_first=script_first), inherit=False)
 
     if workspace is not None:
         base_prompt = append(
@@ -870,7 +885,7 @@ def _compose_session_prompt(
             mode_path = Config.find_prompt_file(prompt_filename, template_name)
             if mode_path and mode_path.exists():
                 mode_prompt = resolve_capability_placeholders(
-                    mode_path.read_text(encoding="utf-8").strip(), available_tools,
+                    mode_path.read_text(encoding="utf-8").strip(), available_tools, script_first=script_first,
                 )
                 base_prompt = append(
                     mode_prompt,
@@ -905,6 +920,7 @@ def build_session_prompt(
     available_tools: frozenset[str] | None = None,
     shell_name: str | None = None,
     child_prompt_segments: list[str] | None = None,
+    script_first: bool | None = None,
     agent_identity: AgentIdentity | None = None,
 ) -> str:
     """The one system-prompt builder for CLI, ACP and Python SDK sessions."""
@@ -928,6 +944,7 @@ def build_session_prompt(
         available_tools=available_tools,
         shell_name=shell_name,
         child_prompt_segments=child_prompt_segments,
+        script_first=script_first,
         skill_sourcing_provided=SKILL_SOURCE_DISCOVERY_PROMPT in (prompt_suffix or ""),
         agent_identity=agent_identity,
     )

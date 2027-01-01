@@ -136,6 +136,8 @@ def _validate_fire_at(value: str) -> tuple[bool, str]:
 class CreateScheduledTaskTool(Tool):
     """在桌面端弹出"预填好的定时任务创建窗口"，由用户最终确认保存。"""
 
+    # The desktop opens the confirmation dialog from this tool's own result event.
+    allow_in_run_code = False
     parallel_safe = False
 
     @property

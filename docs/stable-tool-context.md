@@ -19,6 +19,14 @@ No configuration is needed. For compatibility, `agent.tool_interface_version`
 in YAML and `Agent(..., tool_interface_version=...)` can still request an older
 protocol for a new session. The protocol describes the model interface.
 
+The table and runtime examples below describe the default mode and `coexist`.
+In [`hide_all`](../README.md#optional-batch-tool-calls-with-run_code), call eligible
+tools inside `run_code`, for example `await tools.bash({command: "pwd"})` or
+`await tools.inspect_images(args)`. Follow the `invocation` returned by `tool_search`.
+For discovered MCP tools routed through scripts, use `await tools.call(tool_ref, args)`
+in V2 and `await tools.call(name, args)` in V3. Discovery and direct-only tools
+such as `get_skill`, `execute_code`, and `todo_write` stay outside the script.
+
 | Version | Provider functions | After discovering `read_email` |
 | --- | --- | --- |
 | 1 | Legacy dynamic list | Call `read_email` once offered |
@@ -183,7 +191,7 @@ In version 2, use `tool_search` with `tool_names` to discover the built-in `gene
 
 When a plugin registers progress channels, the runtime delivers a separate `plugin_delegate` schema for the current turn. The plugin's wait, read and cancel controls use that reference. The `sub_agent` schema keeps the same two arguments throughout the session.
 
-Enabled `inspect_images`, `bash`, `job_list`, `job_output`, `job_kill`, and `execute_code` are directly callable from the first request. Background controls do not wait for the first shell to start and do not receive deferred `call_tool` descriptions. Reading or stopping a job requires a valid `job_id` belonging to the session.
+In `off` and `coexist`, enabled `inspect_images`, `bash`, `job_list`, `job_output`, `job_kill`, and `execute_code` are directly callable from the first request. With `hide_all` active, use the corresponding script shortcuts for these tools except `execute_code`, which remains direct. Background controls do not wait for the first shell to start and do not receive deferred `call_tool` descriptions. Reading or stopping a job requires a valid `job_id` belonging to the session.
 
 Use `tool_search` to discover `query_jsonl`, `create_scheduled_task`, `read_video`, `read_email`, and `extract_email_attachment` when available. The same discovery path applies to host runtime inspection, managed memory reads, and experience search. Their schemas arrive in search results. Ordinary discovery and starting or stopping background commands preserve the direct tool order.
 
@@ -203,7 +211,7 @@ On Windows, each Bash command starts suspended, joins its own Job Object, then r
 
 When the desktop identifies an explicit user stop and the active turn finishes as cancelled, the agent records a runtime `<turn_aborted>` message in that conversation. The next prompt includes it in the model history. The marker does not start a model call or appear as user-authored chat text.
 
-In version 2, both preloaded and searched descriptions identify `callable_function: "call_tool"`
+In version 2, descriptions routed through the outer `call_tool` identify `callable_function: "call_tool"`
 and include invocation guidance next to the capability's schema. The display `name`
 is not a directly callable function in version 2. Descriptions no longer supply the
 old unconditional `call_example` with empty arguments: `{}` is invalid for tools

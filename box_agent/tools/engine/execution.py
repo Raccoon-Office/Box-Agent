@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import logging
 from collections.abc import AsyncIterator, Callable
-from contextlib import aclosing
+from contextlib import AbstractAsyncContextManager, aclosing, nullcontext
 from copy import deepcopy
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Final
@@ -261,6 +261,7 @@ async def stream_tool_permission_chain(
     retry_offer_error: Callable[[], str | None],
     retry_records: Callable[[dict[str, Any]], AsyncIterator[ToolEngineRecord]] | None = None,
     on_retry: Callable[[ToolResult], None] | None = None,
+    approval_wait: Callable[[], AbstractAsyncContextManager[None]] | None = None,
 ) -> AsyncIterator[ToolEngineRecord | PermissionChainCompleted]:
     """Negotiate distinct permission gates until the tool can execute.
 
@@ -329,7 +330,8 @@ async def stream_tool_permission_chain(
             retry_count=retry_count,
         )
         try:
-            granted = await permission_negotiator.negotiate(permission_request)
+            async with approval_wait() if approval_wait is not None else nullcontext():
+                granted = await permission_negotiator.negotiate(permission_request)
         except SessionLogDurabilityError:
             raise
         except Exception as exc:

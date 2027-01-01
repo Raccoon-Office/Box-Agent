@@ -186,6 +186,7 @@ def _tool_message_content_for_model(
     visible_error: str | None,
     resource_receipt: str | None = None,
     hook_text_source: Literal["explicit", "legacy"] | None = None,
+    diagnostic_first: bool = False,
 ) -> str:
     """Return the content stored in conversation history for a tool result.
 
@@ -245,7 +246,12 @@ def _tool_message_content_for_model(
         diagnostic = "Tool reported failure."
     else:
         return content
-    return f"{content}\n\n{diagnostic}" if content.strip() else diagnostic
+    if not content.strip():
+        return diagnostic
+    if diagnostic_first and visible_error:
+        # Script callers match the diagnostic prefix when catching errors.
+        return diagnostic if content == visible_error else f"{diagnostic}\n\n{content}"
+    return f"{content}\n\n{diagnostic}"
 
 
 def _repeatable_framework_error(
