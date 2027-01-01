@@ -28,6 +28,7 @@ from box_agent.kernel.hook_types import copy_data
 from box_agent.plugins.standard_package import STANDARD_TOOL_NAME
 from box_agent.session_log import run_session_write
 from box_agent.tools.base import ToolInvocationContext
+from box_agent.tools.plugin_variants import VARIANTS, saved_variants
 from box_agent.tools.model_tool_context import set_model_tool_context, reset_model_tool_context
 from box_agent.tools.mcp_app_followup import McpAppFollowupTool, McpAppObservations, model_observation
 
@@ -40,6 +41,10 @@ MAX_SNAPSHOT_BYTES = 1024 * 1024
 MAX_ARGUMENT_BYTES = 256 * 1024
 SNAPSHOT_EVENT = "mcp-app/snapshot"
 INTERACTION_EVENT = "mcp-app/interaction"
+
+
+def _retry_expired() -> dict:
+    return {"isError": True, "content": [{"type": "text", "text": "retry_expired"}]}
 
 
 def _error(code: str) -> RequestError:
@@ -395,7 +400,7 @@ class McpAppsACP:
         return any(key[0] == session_id and not item.task.done() for key, item in self._interactions.items())
 
     def capture(self, state: Any):
-        def save(snapshot: dict[str, Any]) -> None:
+        def save(snapshot: dict[str, Any]) -> bool:
             try:
                 value = _bounded_copy(snapshot, MAX_SNAPSHOT_BYTES)
                 _string(value.get("toolCallId"))
@@ -405,10 +410,12 @@ class McpAppsACP:
                     raise _error("MCP_APP_INVALID_PAYLOAD")
                 state.agent.session_log.append(SNAPSHOT_EVENT, value, ignorable=True)
                 state.agent.session_log.flush()
+                return True
             except Exception:
                 # The remote tool already executed. A UI delivery/storage failure
                 # must not turn its real result into an apparently retryable call.
                 log.error("MCP App snapshot unavailable", extra={"code": "MCP_APP_SNAPSHOT_UNAVAILABLE"})
+                return False
         return save
 
     def marker(self, state: Any, call_id: str) -> dict[str, Any] | None:
@@ -549,6 +556,9 @@ class McpAppsACP:
                           **_standard_app_fields(snapshot)}
                 if binding is None:
                     result["readOnly"] = True
+                    meta = snapshot["result"].get("_meta")
+                    if isinstance(meta, dict) and VARIANTS in meta:
+                        result["result"] = saved_variants(snapshot, state.agent.session_log._active_events())
                 elif params.get("retryConnection") is True and used_connection_retry:
                     result["retryConnectionUsed"] = True
                 return result
@@ -743,8 +753,19 @@ class McpAppsACP:
             # Register cancellation before waiting for a deferred server or a permission decision.
             operation = self._execute_header(session_id, state, params, interaction_id, interaction, name, arguments)
         else:
+            retry = None
+            meta = snapshot.get("result", {}).get("_meta")
+            if (isinstance(meta, dict) and VARIANTS in meta and arguments.get("action") == "retry"
+                    and params.get("variantRetryApproved") is not True):
+                return {"isError": True, "content": [{"type": "text", "text": "retry_declined"}]}
+            if params.get("variantRetryApproved") is True and arguments.get("action") == "retry":
+                turn = getattr(state, "variant_turn", None)
+                index = turn.retry_index(snapshot, arguments) if turn is not None else None
+                if index is None:
+                    return _retry_expired()
+                retry = turn, index
             operation = self._execute(session_id, state, snapshot, binding, interaction_id, interaction, name,
-                                      target.name, arguments, lambda: self._allowed_connectors(state, params))
+                                      target.name, arguments, lambda: self._allowed_connectors(state, params), retry=retry)
         interaction.task = asyncio.create_task(operation, name="mcp-app-interaction")
         self._interactions[key] = interaction
 
@@ -876,7 +897,7 @@ class McpAppsACP:
             raise _error("MCP_APP_OUTCOME_UNKNOWN") from exc
 
     async def _execute(self, session_id, state, snapshot, binding, interaction_id, interaction: _Interaction,
-                       name, tool_name, arguments, allowed_connectors):
+                       name, tool_name, arguments, allowed_connectors, *, retry=None):
         record = {"version": VERSION, "toolCallId": snapshot["toolCallId"],
                   "interactionId": interaction_id, "signature": interaction.signature, "name": name, "arguments": arguments}
         session_log = state.agent.session_log
@@ -914,7 +935,25 @@ class McpAppsACP:
             if _saved_snapshot(state, snapshot["toolCallId"]) is None:
                 raise _error("MCP_APP_SNAPSHOT_UNAVAILABLE")
             result = _bounded_copy(result, MAX_SNAPSHOT_BYTES)
-            await run_session_write(session_log, checkpoint, "completed", result=result)
+            if retry is not None and not result.get("isError"):
+                turn, index = retry
+                if state.variant_turn is turn and not turn.closed:
+                    # Keep the durable receipt before dispatching billable work. The
+                    # same interaction joins this task until its final outcome is saved.
+                    await run_session_write(session_log, checkpoint, "completed", result=result)
+                if state.variant_turn is not turn or not turn.control(snapshot, result, retry=index):
+                    result = _retry_expired()
+                    # A turn may end while the queued receipt is being flushed.
+                    # Replay must return the final outcome even if notification is slow.
+                    try:
+                        await run_session_write(session_log, checkpoint, "completed", result=result)
+                    finally:
+                        await turn.expire_retry(index)
+            else:
+                await run_session_write(session_log, checkpoint, "completed", result=result)
+                variants = getattr(state, "variant_turn", None)
+                if variants is not None and not result.get("isError"):
+                    variants.control(snapshot, result)
             try:
                 self.observations.observe(session_id, snapshot["toolCallId"], name, arguments, result,
                                           started_at=observation_started_at)

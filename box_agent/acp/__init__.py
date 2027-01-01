@@ -97,6 +97,7 @@ from box_agent.agent_service import AgentService
 from box_agent.run_control import RunControl
 from box_agent.tool_interface import discovery_guidance
 from box_agent.tools.base import bind_tool_cancellation
+from box_agent.tools.plugin_variants import VariantTurn, variant_scope
 from box_agent.agent_runtime import (
     build_agent,
     build_llm_client,
@@ -1222,6 +1223,7 @@ def _prompt_blocks_for_trace(prompt: list[Any]) -> list[Any]:
 class SessionState(AgentSession):
     """ACP metadata layered over the independent Agent session state."""
 
+    variant_turn: VariantTurn | None = field(default=None, init=False, repr=False)
     job_registry: BackgroundJobRegistry | None = field(default=None, init=False, repr=False)
     _prompt_in_progress: bool = field(default=False, init=False, repr=False)
     _summary_only_active: bool = field(default=False, init=False, repr=False)
@@ -5738,7 +5740,26 @@ class BoxACPAgent:
                         preload_receipt=preload_receipt, input_context=context, user_message=current_input,
                         session_id=state.upstream_session_id or session_id, turn_id=turn_id,
                     )
-                async with memory_scope:
+                variants = nullcontext()
+                if (not runtime_input and not cloud_handoff and host_selected_skill_names
+                        and isinstance(prompt_meta.get("plugin_variants"), dict)):
+                    async def resolve_variant(binding):
+                        if binding is None:
+                            base = pending_llm or state.session_llm
+                            client = base.for_model(base.model)
+                        else:
+                            client = await run_session_io(self._utility_llm_for_meta, {"llm_binding": binding})
+                        client.set_request_context(
+                            session_id=billing_session_id, turn_id=turn_id, title=state.upstream_title,
+                            call_kind="subagent_step", client_info=self._client_info,
+                        )
+                        return client
+
+                    variants = variant_scope(
+                        state, prompt_meta["plugin_variants"], host_selected_skill_names, turn_id, resolve_variant,
+                        current_input=current_input,
+                    )
+                async with memory_scope, variants:
                     stop_reason = await self._run_turn(
                         state,
                         session_id,
