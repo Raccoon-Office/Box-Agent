@@ -17,6 +17,8 @@ from typing import Any
 
 from anyio import fail_after
 
+from .mcp_apps import MAX_APP_PAYLOAD_BYTES
+
 VARIANTS = "com.raccoon/variants"
 _active: ContextVar[VariantTurn | None] = ContextVar("plugin_variants", default=None)
 
@@ -77,7 +79,7 @@ def saved_variants(snapshot, events):
             break
         if event["type"] == "mcp-app/variant" and data.get("id") == ref["id"]:
             key = data.get("key")
-            if key in tuple("ABCDEF") and _text(data.get("body"), 68000):
+            if key in tuple("ABCDEF") and _text(data.get("body"), MAX_APP_PAYLOAD_BYTES):
                 completed.setdefault(key, data["body"])
             continue
         if event["type"] != "mcp-app/interaction" or data.get("status") != "completed":
@@ -103,7 +105,7 @@ def saved_variants(snapshot, events):
         name = row["key"]
         if view.get("revealed") is True and _text(row.get("label"), 160):
             name += " · " + row["label"]
-        if row.get("state") == "ready" and _text(row.get("body"), 68000):
+        if row.get("state") == "ready" and _text(row.get("body"), MAX_APP_PAYLOAD_BYTES):
             lines.append(name + "\n" + row["body"])
         elif row.get("state") in ("queued", "running") and row["key"] in completed:
             lines.append(name + "\n" + completed[row["key"]])
@@ -148,6 +150,51 @@ class _BudgetedModel:
                 yield event
 
 
+# Only the host chooses resources. Never pass a plugin-supplied path or tool
+# into a worker. These are the authoring portions of the existing Skills;
+# research, workspace access and final export stay in the main conversation.
+_AUTHORING = {
+    "slides": (("ppt-fast", "references/html-editable.md"),
+               ("ppt-fast", "references/starter/common.css"), ("visual-design", "SKILL.md")),
+    "web": (("html-templates", "references/web-design.md"), ("visual-design", "SKILL.md")),
+    "report": (("research-synthesis", "SKILL.md"),),
+    "text": (("research-synthesis", "SKILL.md"),),
+}
+
+
+def _authoring_context(reader, kind: str) -> str:
+    from .skill_tool import GetSkillTool
+
+    if not isinstance(reader, GetSkillTool):
+        return ""
+    parts = []
+    for name, relative in _AUTHORING[kind]:
+        if reader.check_access(name) is not None:
+            continue
+        loader = reader.skill_loader
+        skill = loader.get_skill(name)
+        if not skill or skill.source != "builtin":
+            continue
+        path = loader.get_trusted_skill_resource(name, relative)
+        if path is None:
+            continue
+        try:
+            content = path.read_text(encoding="utf-8")
+        except (OSError, UnicodeError):
+            continue
+        if relative == "references/html-editable.md":
+            # Only the delegated authoring role. The parent owns the CLI steps.
+            content = content.partition("## Authoring Profile")[2].partition("## Command")[0]
+        elif name == "research-synthesis":
+            content = content.partition("## Writing and Delivery")[2].partition("### Length")[0]
+            if kind == "text":
+                content = content.partition("### Writing Style")[2].partition("### Tables and Visualizations")[0]
+        if not content.strip():
+            continue
+        parts.append(f"## {name} / {relative}\n{content}")
+    return "\n".join(parts)
+
+
 class VariantTurn:
     def __init__(self, plan, turn_id, parent, resolve, history="", session_log=None):
         self.session_log = session_log
@@ -162,6 +209,7 @@ class VariantTurn:
         self.tasks: list[asyncio.Task] = []
         self.limit = asyncio.Semaphore(4)
         self.keys: list[str] = []
+        self.authoring = None
         self.prompts: list[str] = []
         self.generation = None
 
@@ -192,6 +240,9 @@ class VariantTurn:
         if not isinstance(keys, list) or not all(isinstance(k, str) for k in keys) or sorted(keys) != list("ABCDEF"[:len(tasks)]):
             return
         self.tool, self.scope, self.generation = tool, scope, tool.mcp_generation
+        kind = response.get("authoring")
+        if isinstance(kind, str) and kind in _AUTHORING and self.plan["format"] in ("auto", kind):
+            self.authoring = kind
         self.prompts, self.keys = tasks, keys
         from .mcp_apps import current_app_call_id
 
@@ -255,6 +306,11 @@ class VariantTurn:
                 started = monotonic()
                 with fail_after(self.plan["seconds"]):
                     item = self.plan["items"][index]
+                    if self.authoring:
+                        reader = self.parent._parent_tools().get("get_skill")
+                        guidance = await asyncio.to_thread(_authoring_context, reader, self.authoring)
+                        if guidance:
+                            prompt = f"Use these Skill instructions for this candidate only:\n{guidance}\n\n{prompt}"
                     llm = await self.resolve(item.get("binding"))
                     fields["model"] = llm.model
                     if self.history:
@@ -265,7 +321,7 @@ class VariantTurn:
                         llm = _BudgetedModel(llm, budget)
 
                     # No parent tools or shared shell. Each candidate has a fresh log
-                    # and a private context. The plugin owns files made from its result.
+                    # and a private context. The parent handles final file delivery.
                     worker = SubAgentTool(llm=llm, parent_tools={}, workspace_dir=self.parent._workspace_dir,
                                           artifact_detection_enabled=False, thinking_enabled=False)
                     if self.parent._parent_session_log is not None:
@@ -280,7 +336,8 @@ class VariantTurn:
                         if llm.preview and raw.get("error_category") != "content_filter":
                             fields["text"] = llm.preview
                     elif result.success and result.content.strip():
-                        if len(result.content.encode()) > 68000:
+                        max_bytes = MAX_APP_PAYLOAD_BYTES if self.authoring else 68000
+                        if len(result.content.encode()) > max_bytes:
                             fields["error"] = "large"
                         else:
                             fields.update(state="ready", text=result.content, error="")
