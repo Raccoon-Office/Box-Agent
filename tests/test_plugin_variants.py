@@ -419,3 +419,54 @@ async def test_retry_receipt_matches_dispatch_even_if_turn_ends(monkeypatch, pha
         assert response["isError"] and response["content"][0]["text"] == "retry_expired"
         turn._run.assert_not_awaited()
         turn._deliver.assert_awaited_once_with(turn.tool, "scope", 0, state="cancelled", error="cancelled")
+
+
+def test_variant_authoring_uses_only_available_skill_resources():
+    from pathlib import Path
+    from box_agent.tools.plugin_variants import _authoring_context
+    from box_agent.tools.skill_loader import SkillLoader
+    from box_agent.tools.skill_tool import GetSkillTool
+
+    loader = SkillLoader(Path(__file__).resolve().parents[1] / "box_agent/skills")
+    loader.discover_skills()
+    reader = GetSkillTool(loader)
+    slides = _authoring_context(reader, "slides")
+    assert "ppt-fast / references/html-editable.md" in slides
+    assert ".slide {" in slides and "1920px" in slides
+    assert "html_to_editable_pptx.js\" " not in slides
+    assert "html-templates" in _authoring_context(reader, "web")
+    assert "research-synthesis" in _authoring_context(reader, "report")
+    assert _authoring_context(GetSkillTool(loader, allowed_skill_names=frozenset()), "slides") == ""
+    assert _authoring_context(None, "slides") == ""
+    assert "research-synthesis" in _authoring_context(reader, "text")
+
+
+@pytest.mark.parametrize("kind,expected", [
+    ("slides", "ppt-fast /"), ("report", "research-synthesis /"), ("text", "research-synthesis /"),
+    ("web", "html-templates /"), (None, None), ("../private", None),
+])
+async def test_candidate_receives_skill_without_granting_parent_tools(monkeypatch, kind, expected):
+    from pathlib import Path
+    from box_agent.tools.skill_loader import SkillLoader
+    from box_agent.tools.skill_tool import GetSkillTool
+
+    loader = SkillLoader(Path(__file__).resolve().parents[1] / "box_agent/skills")
+    loader.discover_skills()
+    parent = SubAgentTool(llm=None, parent_tools={"get_skill": GetSkillTool(loader), "bash": object()})
+    received = []
+
+    async def worker(self, task):
+        received.append((task, self._parent_tools()))
+        return SimpleNamespace(success=True, content="source" * (18000 if expected else 1), raw_output={})
+
+    monkeypatch.setattr(SubAgentTool, "execute", worker)
+    turn = VariantTurn(settings(), "one", parent, AsyncMock(return_value=SimpleNamespace(model="test")))
+    turn._deliver = AsyncMock(return_value=True)
+    response = {"id": turn.run_id, "keys": ["B", "A"], "tasks": ["one", "two"], "authoring": kind}
+    turn.launch(local_tool(), "scope", response)
+    await asyncio.gather(*turn.tasks)
+    assert len(received) == 2
+    assert all(not tools for _, tools in received)
+    assert all((expected in text if expected else "Use these Skill instructions" not in text) for text, _ in received)
+    assert response["tasks"] == ["one", "two"]
+    assert all(call.kwargs.get("state") in ("started", "ready") for call in turn._deliver.await_args_list)
