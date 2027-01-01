@@ -25,6 +25,35 @@ def integer(value):
     return type(value) is int and abs(value) <= 2**53 - 1
 
 
+def variants(dialog):
+    require(not dialog.keys() - {"type", "title", "description", "tool", "modes", "counts",
+                                 "formats", "styles", "defaults", "customStyle"}
+            and isinstance(dialog.get("customStyle", False), bool), "检查多方案设置字段。")
+    defaults = dialog["defaults"]
+    require(set(defaults) == {"mode", "count", "format", "blind", "seconds", "limit", "sharedStyle"}
+            and isinstance(defaults["blind"], bool)
+            and integer(defaults["seconds"]) and 30 <= defaults["seconds"] <= 7200
+            and integer(defaults["limit"]) and 0 <= defaults["limit"] <= 50_000_000, "检查多方案默认设置。")
+    for key, allowed in (("mode", {"models", "styles", "custom"}), ("count", range(2, 7)),
+                         ("format", {"auto", "text", "report", "web", "slides"})):
+        values = dialog[key + "s"]
+        require(isinstance(values, list) and len(values) == len(set(values)) and defaults[key] in values
+                and all(v in allowed for v in values)
+                and (key != "count" or all(integer(v) for v in [*values, defaults[key]])),
+                f"检查 {key} 选项与默认值。")
+    styles = dialog["styles"]
+    require(isinstance(styles, list) and 1 <= len(styles) <= 32
+            and (dialog["modes"] == ["models"] or len(styles) >= max(dialog["counts"])), "检查风格数量。")
+    values = []
+    for item in styles:
+        require(set(item) == {"label", "value"} and isinstance(item["value"], str), "检查风格选项。")
+        title(item["label"])
+        title(item["value"], 160)
+        values.append(item["value"])
+    require(len({v.strip() for v in values}) == len(values) and defaults["sharedStyle"] in values,
+            "检查重复风格和默认风格。")
+
+
 def form(dialog):
     fields = dialog["fields"]
     require(not dialog.keys() - {"type", "title", "description", "fields"}
@@ -118,6 +147,7 @@ def check(root):
                     form(dialog)
                 else:
                     require(dialog["type"] == "variants" and dialog["tool"] not in linked, "检查弹窗类型或重复绑定。")
+                    variants(dialog)
                     linked.add(dialog["tool"])
     require(linked <= tools, "variants 需要绑定本包声明的 panel 工具。")
     return positions

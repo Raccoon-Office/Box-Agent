@@ -867,7 +867,7 @@ async def test_managed_withdrawal_hides_tools_before_accepted_call_finishes(prof
             def unavailable(*args):
                 raise PermissionError
 
-            patch.setattr(installed, "_verify", unavailable)
+            patch.setattr(installed, "_program_root", unavailable)
             failed = await refresh()
             assert not failed["success"] and not failed.get("busy")
         assert mcp_loader.get_mcp_tools_for_server("slow") == [tool]

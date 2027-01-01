@@ -20,6 +20,8 @@ Seko，或继续该指定任务的图片修改时使用 Seko；无关新任务�
 
 ## 本机标准插件的统一入口
 
+已安装插件沿用安装时批准的技能和工具。列出、启用和启动插件时不比对文件摘要，也不按新版解析器重新判定旧授权。升级后原有能力可继续使用，新增授权通过显式更新插件获得。
+
 本机原生包采用 `extensions["com.raccoon"].ui`。版本 1 的 `entries` 最多有 32 条。技能可选择 `menu`、`toolbar` 或二者同时显示。标题栏用 `header`，工具返回的交互视图用 `panel`。同一技能在两个位置共用一组设置，标题栏说明和已就绪的工具结果可以分别打开。
 详见[配置示例与迁移](../../box_agent/skills/raccoon-plugin-dev/references/plugin-format.md)和[四入口清单](../../box_agent/skills/raccoon-plugin-dev/assets/sample-bar-chart/plugin.json)。
 

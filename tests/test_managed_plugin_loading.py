@@ -118,7 +118,7 @@ async def test_same_acp_instance_tracks_activation_and_withdrawal(home, monkeypa
             raise PermissionError
 
         with monkeypatch.context() as patch:
-            patch.setattr(installed, "_verify", busy)
+            patch.setattr(installed, "_program_root", busy)
             failed = await agent.ext_method("mcp/reconcile", change)
             assert failed["success"] is False
             assert list(mcp_loader.get_mcp_tools_for_server(name)) == [first]
@@ -295,22 +295,21 @@ async def test_incomplete_program_copy_never_launches_or_blocks_withdrawal(home,
     definition = resolve_mcp_sources(sources(home)).servers["standard-echo"]
     loop = asyncio.get_running_loop()
     copied, release = asyncio.Event(), threading.Event()
-    tree = installed._tree
+    copy_program = installed._copy_program
     programs = []
 
-    def stall(root, snapshot, destination=None):
-        digest = tree(root, snapshot, destination)
-        if destination is not None:
+    def stall(root, destination):
+        copy_program(root, destination)
+        if root.name == "root":
             programs.append(destination)
             loop.call_soon_threadsafe(copied.set)
             assert release.wait(5)
-        return digest
 
     async def launch():
         async with installed_stdio(definition):
             pytest.fail("a cancelled or revoked launch reached stdio")
 
-    monkeypatch.setattr(installed, "_tree", stall)
+    monkeypatch.setattr(installed, "_copy_program", stall)
     pending = asyncio.create_task(launch())
     try:
         await asyncio.wait_for(copied.wait(), 3)

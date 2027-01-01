@@ -201,6 +201,30 @@ def test_entry_checker_rejects_broken_links_and_settings_before_running_the_serv
         assert run_script("check_entries.py", root, check=False).returncode
 
 
+def test_variant_checker_validates_settings_even_with_a_matching_panel(tmp_path):
+    root = tmp_path / "sales"
+    run_script("create_plugin.py", "chart", root)
+    path = root / "plugin.json"
+    manifest = json.loads(path.read_text())
+    rows = manifest["extensions"]["com.raccoon"]["ui"]["entries"]
+    tool = next(r["tool"] for r in rows if r["placement"] == "panel")
+    dialog = {"type": "variants", "tool": tool}
+    rows[0]["dialog"] = dialog
+
+    def valid():
+        path.write_text(json.dumps(manifest))
+        return run_script("check_entries.py", root, check=False).returncode == 0
+
+    assert not valid()
+    dialog.update(modes=["styles"], counts=[2], formats=["text"],
+                  styles=[{"value": v, "label": v} for v in ("a", "b")],
+                  defaults=dict(mode="styles", count=2, format="text", sharedStyle="a",
+                                seconds=30, limit=0, blind=True))
+    assert valid()
+    dialog["defaults"]["count"] = 3
+    assert not valid()
+
+
 def test_old_header_and_chart_examples_still_have_functional_checks(tmp_path):
     root = tmp_path / "old-chart"
     run_script("create_plugin.py", "chart", root)
