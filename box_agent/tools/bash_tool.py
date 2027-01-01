@@ -150,7 +150,7 @@ def _format_bash_result_content(
     stdout: str,
     stderr: str,
     *,
-    job_id: str | None = None,
+    bash_id: str | None = None,
     status: str | None = None,
     exit_code: int | None = 0,
 ) -> str:
@@ -159,8 +159,8 @@ def _format_bash_result_content(
     output = stdout
     if stderr:
         output += f"\n[stderr]:\n{stderr}"
-    if job_id:
-        output += f"\n[job_id]:\n{job_id}"
+    if bash_id:
+        output += f"\n[bash_id]:\n{bash_id}"
     if status:
         output += f"\n[status]:\n{status}"
     if exit_code is not None and (status or exit_code):
@@ -556,12 +556,7 @@ class BashOutputResult(ToolResult):
     stderr: str = Field(description="The command's standard error output")
     exit_code: int | None = Field(description="The command's exit code, if known")
     status: str | None = Field(default=None, description="Background shell status")
-    job_id: str | None = Field(default=None, description="Background job ID for job_output and job_kill")
-
-    @property
-    def bash_id(self) -> str | None:
-        """Legacy Python accessor. Only job_id is serialized."""
-        return self.job_id
+    bash_id: str | None = Field(default=None, description="Background job ID for job_output and job_kill")
 
     @model_validator(mode="after")
     def format_content(self) -> "BashOutputResult":
@@ -569,7 +564,7 @@ class BashOutputResult(ToolResult):
         self.content = _format_bash_result_content(
             self.stdout,
             self.stderr,
-            job_id=self.job_id,
+            bash_id=self.bash_id,
             status=self.status,
             exit_code=self.exit_code,
         )
@@ -1919,7 +1914,7 @@ Use && for dependent steps. grep/rg exit 1 means no matches; diff exit 1 means d
                     stderr="",
                     status=job.status,
                     exit_code=job.exit_code,
-                    job_id=job.job_id,
+                    bash_id=job.job_id,
                     raw_output={
                         "code": "BACKGROUND_JOB_STARTED",
                         "job_id": job.job_id,
@@ -2032,13 +2027,13 @@ Use && for dependent steps. grep/rg exit 1 means no matches; diff exit 1 means d
                             stdout=stdout_display,
                             stderr=stderr_display,
                             persistence_content=(
-                                _format_bash_result_content(partial_out, partial_err, job_id=job.job_id,
+                                _format_bash_result_content(partial_out, partial_err, bash_id=job.job_id,
                                                             status=job.status, exit_code=None)
                                 if dropped else None
                             ),
                             status=job.status,
                             exit_code=None,
-                            job_id=job.job_id,
+                            bash_id=job.job_id,
                             raw_output=raw_output,
                         )
 

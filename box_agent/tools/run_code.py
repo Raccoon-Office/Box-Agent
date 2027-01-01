@@ -622,16 +622,16 @@ async def _dispatch_child(
     record: dict[str, Any], index: int, notes: dict[int, str],
 ) -> tuple[str | None, Any]:
     try:
-        result = await dispatch(tool, args)
+        if isinstance(dispatch, ChildToolScope):
+            result = await dispatch(tool, args, record)
+        else:
+            result = await dispatch(tool, args)
     except ToolInvocationRejected as exc:
         result = exc.to_result()
     label = record["name"]
     if isinstance(result, ChildReply) and result.result_kind == "bash" and result.program_data:
         if exit_code := result.program_data.get("exit_code"):
             notes[index] = f"{label} exited with exit code {exit_code}."
-        if job_id := result.program_data.get("job_id"):
-            record["job_id"] = job_id
-            notes[index] = f"{label} started background task (job_id={job_id}). Script completion does not imply job completion."
     if isinstance(result, ChildReply) and result.write_completed:
         record["write_completed"] = True
         if result.write_paths:
@@ -827,6 +827,10 @@ class RunCodeTool(EventEmittingTool):
     ) -> ToolResult:
         notes: dict[int, str] = {}
         result = await self._execute_program(arguments, context, notes)
+        for index, call in enumerate((result.raw_output or {}).get("calls", ()), 1):
+            if job_id := call.get("job_id"):
+                notes[index] = (f"{call['name']} started background task (job_id={job_id}). "
+                                "Check job_output before retrying. Script completion does not imply job completion.")
         if notes:
             summary = "\n".join(f"[Host] Child {i} {notes[i]}" for i in sorted(notes))
             if result.success:

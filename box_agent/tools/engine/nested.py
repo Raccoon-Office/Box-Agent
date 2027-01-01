@@ -206,7 +206,7 @@ class ChildToolScope:
 
     parent_id: str
     prepared: PreparedTools
-    dispatch: Callable[[ChildToolScope, str, dict[str, Any]], Awaitable[ToolResult]]
+    dispatch: Callable[[ChildToolScope, str, dict[str, Any], dict[str, Any] | None], Awaitable[ToolResult]]
     slots: asyncio.Semaphore
     tool_slots: dict[str, asyncio.Semaphore]
     web_results: list[dict[str, Any]]
@@ -290,8 +290,9 @@ class ChildToolScope:
         finally:
             self._readers.remove(task)
 
-    async def __call__(self, name: str, arguments: dict[str, Any]) -> ToolResult:
-        return await self.dispatch(self, name, arguments)
+    async def __call__(self, name: str, arguments: dict[str, Any],
+                       record: dict[str, Any] | None = None) -> ToolResult:
+        return await self.dispatch(self, name, arguments, record)
 
     def prepare(self, name: str, arguments: dict[str, Any]) -> ToolCallRecord:
         request = ToolCall(

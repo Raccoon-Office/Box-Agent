@@ -58,7 +58,7 @@ from ..file_change_receipts import persist_file_change
 from ..delegated_budget import DelegatedBudget, bind_budgets, current_budgets
 from ..local_tool_exposure import PLANNING_TOOL_NAMES
 from ..sub_agent_capabilities import DELEGATION_TOOLS, MAX_DELEGATION_DEPTH, active_delegation, delegation_depth
-from ..bash_tool import BashTool
+from ..bash_tool import BashOutputResult, BashTool
 from ..jupyter_tool import JupyterSandboxTool
 from ..file.apply_patch_tool import ApplyPatchTool
 from ..file_tools import AppendTool, EditTool, ReadTool, WriteTool
@@ -753,6 +753,7 @@ class DefaultToolEngine:
     async def _invoke_child_tool(
         self, control: ToolStepControl, search: SearchBatch, parent_step: ToolStepSummary,
         deliveries: list[str] | None, scope: ChildToolScope, name: str, arguments: dict[str, Any],
+        child_record: dict[str, Any] | None,
     ) -> ToolResult:
         """Run one tool against the parent's snapshot without opening a model step."""
         if self._active_calls is None or self._context.is_cancelled():
@@ -786,7 +787,7 @@ class DefaultToolEngine:
                 # parent emits public progress, including during a child retry.
                 async for _ in self._finish_call(
                     call, result, prepared, control, summary, search, set(), child_scope=scope,
-                    child_request=request, deliveries=deliveries,
+                    child_request=request, child_record=child_record, deliveries=deliveries,
                 ):
                     pass
         assert call.child_result is not None
@@ -892,6 +893,7 @@ class DefaultToolEngine:
         summary: ToolStepSummary, search: SearchBatch, emitted_paths: set,
         *, skip_result_hooks: bool = False, preserve_result_on_cancel: bool = False,
         child_scope: ChildToolScope | None = None, child_request: ToolInvocationRequest | None = None,
+        child_record: dict[str, Any] | None = None,
         deliveries: list[str] | None = None,
     ) -> AsyncIterator[AgentEvent]:
         context = self._context
@@ -953,6 +955,10 @@ class DefaultToolEngine:
             and (result.raw_output or {}).get("code") not in {"INVALID_TOOL_SCHEMA", "INVALID_TOOL_ARGUMENTS"}
         )
         deferred = (result.raw_output or {}).get("code") in {"BACKGROUND_JOB_STARTED", "BACKGROUND_JOB_PROMOTED"}
+        # Record the registered job before cancellable hooks. The script still receives only filtered data.
+        if (child_record is not None and call.executed and deferred and isinstance(call.target, BashTool)
+                and isinstance(result, BashOutputResult) and result.bash_id):
+            child_record["job_id"] = result.bash_id
         # Delegated reads can fail validation before on_invoke. Count retries
         # without marking a rejected read as executed or charging its parent.
         if (call.executed and not deferred) or (

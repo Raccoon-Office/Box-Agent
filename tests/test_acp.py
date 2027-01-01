@@ -5425,7 +5425,7 @@ async def test_rebound_product_session_can_manage_original_runtime_service(
         # An ordinary turn on the replacement must still clean only turn tasks.
         turn = await tools["bash"].execute(command="sleep 30", run_in_background=True)
         assert turn.success
-        turn_job = tools["bash"].job_registry.get(turn.job_id)
+        turn_job = tools["bash"].job_registry.get(turn.bash_id)
         assert turn_job is not None
         response = await agent.prompt(**acp_params(SimpleNamespace(
             sessionId=first.sessionId, prompt=[{"text": "continue"}],

@@ -210,7 +210,7 @@ async def test_v2_background_controls_remain_native_across_process_lifecycle(tmp
             missing = await first.targets[name].invoke({"job_id": "missing"})
             assert not missing.success and "Job not found" in missing.error
             if owner is not None:
-                foreign = await first.targets[name].invoke({"job_id": other.job_id})
+                foreign = await first.targets[name].invoke({"job_id": other.bash_id})
                 assert not foreign.success and "Job not found" in foreign.error
 
         started = await bash.execute(command="echo buffered", run_in_background=True)
@@ -223,7 +223,7 @@ async def test_v2_background_controls_remain_native_across_process_lifecycle(tmp
             assert prepared.routed_targets.keys().isdisjoint(controls)
             assert prepared.definitions == first.definitions
             for name in ("job_output", "job_kill"):
-                assert (await prepared.targets[name].invoke({"job_id": started.job_id})).success
+                assert (await prepared.targets[name].invoke({"job_id": started.bash_id})).success
         finally:
             await bash.cleanup_background_processes()
     finally:

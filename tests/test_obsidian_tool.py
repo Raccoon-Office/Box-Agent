@@ -112,13 +112,15 @@ async def test_daily_note_append_then_open(
 
     async def fake_run_process(args: list[str], timeout: int = 60):
         calls.append(args)
-        return 0, "", ""
+        return 0, "opened" if args[1] == "daily" else "written", ""
 
     monkeypatch.setattr("box_agent.tools.obsidian_tool._run_process", fake_run_process)
 
     result = await ObsidianDailyNoteTool().execute(action="append", content="- [ ] 今日待办")
 
     assert result.success
+    assert result.content == "opened"
+    assert result.state_changed and result.raw_output == {"operation": "daily:append"}
     assert calls == [
         [str(cli), "daily:append", "content=- [ ] 今日待办"],
         [str(cli), "daily"],

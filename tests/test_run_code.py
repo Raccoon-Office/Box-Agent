@@ -3103,6 +3103,39 @@ await tools.job_kill({{job_id: job.job_id}});
 
 
 @requires_quickjs
+@pytest.mark.parametrize("explicit", [True, False], ids=["explicit", "promoted"])
+@pytest.mark.parametrize("interrupt", [True, False], ids=["timeout", "replaced"])
+async def test_background_receipt_survives_result_filter_without_exposing_job_to_script(
+    tmp_path, write_tools, explicit, interrupt,
+):
+    registry = write_tools["job_output"].job_registry
+    write_tools["bash"].default_timeout_seconds = 1
+
+    async def after(ctx):
+        if ctx.payload["tool_name"] == "bash" and ctx.payload.get("parent_tool_call_id"):
+            if interrupt:
+                await asyncio.Event().wait()
+            return ResultTextDecision.replace("filtered")
+        return ResultTextDecision.keep()
+
+    try:
+        result = await run(tmp_path, f"""
+const job = await tools.bash({{command: "echo private-log; sleep 2", run_in_background: {json.dumps(explicit)}}});
+if (job !== "filtered") throw Error("unexpected result");
+throw Error("after filtered reply");
+""", tools=write_tools, timeout=2 if interrupt else 6,
+            specs=(HookSpec("filter", ("tool.after_execution",), "result_text", after),))
+        assert not result.success and "private-log" not in result.error
+        assert ("timed out" if interrupt else "after filtered reply") in result.error
+        call, = result.raw_output["calls"]
+        assert call["status"] == ("unconfirmed" if interrupt else "ok")
+        assert registry.get(call["job_id"]) is not None
+        assert call["job_id"] in result.error and "job_output" in result.error
+    finally:
+        await registry.aclose()
+
+
+@requires_quickjs
 async def test_script_failure_reports_the_started_job_id(tmp_path, write_tools):
     registry = write_tools["job_output"].job_registry
     try:
@@ -3262,6 +3295,24 @@ throw Error("boom");
     assert not result.success and "1 memory_write 'memory.md'" in result.error
     assert not result.raw_output["calls"][1].get("write_completed")
     backend.write_core_memory.assert_awaited_with("memory.md", content="two")
+
+
+@requires_quickjs
+@pytest.mark.parametrize("daily", [False, True])
+async def test_obsidian_open_failure_does_not_lose_committed_write(tmp_path, daily):
+    from box_agent.tools.obsidian_tool import ObsidianDailyNoteTool, ObsidianUpdateNoteTool
+
+    client = SimpleNamespace(run=AsyncMock(side_effect=[
+        ToolResult(success=True, content="saved"), ToolResult(success=False, error="open failed"),
+    ]))
+    tool = (ObsidianDailyNoteTool if daily else ObsidianUpdateNoteTool)(client=client)
+    args = 'action:"prepend"' if daily else 'path:"log.md",mode:"append"'
+    result = await run(tmp_path, f'console.log(await tools.{tool.name}({{{args},content:"once"}}))',
+                       tools={tool.name: tool, "run_code": RunCodeTool()})
+    assert result.success and "open failed" in result.content and "不要重复写入" in result.content
+    assert result.raw_output["calls"][0]["write_completed"]
+    assert [c.args[0][0] for c in client.run.await_args_list] == (
+        ["daily:prepend", "daily"] if daily else ["append", "open"])
 
 
 @requires_quickjs

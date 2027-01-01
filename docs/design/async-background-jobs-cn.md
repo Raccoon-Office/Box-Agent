@@ -15,7 +15,7 @@
 | `sub_agent` | 只接受必填 `task: string` 和可选 `run_in_background: boolean`，默认前台。 | 继承主 Agent 的权限和执行上限。同一轮所有子任务默认共享 512 次工具执行额度。需要交互确认计费的工作放在前台。 |
 
 三个执行工具的 `run_in_background` 都默认为 `false`。后台启动或转入后台后，
-从 `raw_output.job_id` 取得任务 ID。Bash 原生结果和 `run_code` 脚本也统一使用 `job_id`。
+从 `raw_output.job_id` 取得任务 ID。Bash 结果仍保留同值的 `bash_id`，新管理工具统一接收 `job_id`。
 
 | 管理工具 | 必填参数 | 可选参数与默认值 | 用途 |
 | --- | --- | --- | --- |
