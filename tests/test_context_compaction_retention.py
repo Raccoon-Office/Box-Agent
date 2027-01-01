@@ -93,6 +93,37 @@ class _SummaryProvider:
         yield StreamEvent(type="finish", finish_reason="stop")
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["summary", "fallback"])
+async def test_retained_rounds_drop_thinking_before_budgeting_and_on_replay(tmp_path, mode):
+    from tests.test_context_compaction_recovery import _Summary
+
+    provider = _Summary([("invalid", "stop")] * 10 if mode == "fallback" else [])
+    provider.context_window = 64_000
+    history = [Message(role="system", content="system"), Message(role="user", content="task"),
+               Message(role="assistant", content="progress", thinking="first"), *_tool_round(1)]
+    history[3].thinking = "汉" * 16_000
+    expected = [history[2].model_copy(update={"thinking": None}),
+                history[3].model_copy(update={"thinking": None}), history[4]]
+    log = SessionLog.create(tmp_path, session_id="thinking", cwd=tmp_path)
+    try:
+        log.append_unlogged_messages(history[1:], turn=1, step=1)
+        outcome = await context_engine._maybe_summarize(
+            provider, history, 50_000, 0, False, force=True, durable_history=tuple(history),
+        )
+        assert outcome.mode == mode
+        assert outcome.messages[2:5] == expected
+        assert outcome.estimated_after < 5_000
+        assert history[2].thinking == "first" and history[3].thinking == "汉" * 16_000
+        assert [m.thinking for m in provider.requests[0] if m.is_model_response] == ["first", history[3].thinking]
+        assert set(outcome.plan.rewrites) == {history[2]._surface_seq, history[3]._surface_seq}
+        log.append("compaction/start", {"format": 2})
+        log.commit_compaction(outcome.plan, turn=1, step=2)
+        assert log.replay().messages[1:4] == expected
+    finally:
+        log.close()
+
+
 def _delegated_task(tmp_path, text, operation):
     from box_agent.input_preparation import prepare_user_input
 
@@ -336,18 +367,18 @@ def test_recent_window_stops_at_the_previous_summary():
 
 
 def test_earlier_user_token_budget_truncates_middle_and_omits_oldest_text():
-    texts = [f"start {index} " + "汉" * 3_000 + f" end {index}" for index in range(8)]
-    entries = context_engine._earlier_user_entries(texts, estimate_text_tokens, 10_000)
+    texts = [f"start {index} " + "汉" * 3_000 + f" end {index}" for index in range(13)]
+    entries = context_engine._earlier_user_entries(texts, estimate_text_tokens, context_engine._EARLIER_USER_TOKEN_LIMIT)
     message = context_engine._summary_with_users("summary", texts, entries, False, "")
     assert message.earlier_user_messages == texts
     assert "[4 earlier user messages are left out here; see the summary.]" in message.content
     assert "start 3" not in message.content
-    assert "start 4" in message.content and "end 7" in message.content
-    assert message.content.count(context_engine._EARLIER_USER_MIDDLE) == 4
+    assert "start 4" in message.content and "end 12" in message.content
+    assert message.content.count(context_engine._EARLIER_USER_MIDDLE) == 9
     for text in texts:
         truncated = context_engine._bound_earlier_user_text(text, estimate_text_tokens)
         assert estimate_text_tokens(truncated) <= 2_000
-    assert estimate_text_tokens(message.content[message.content.index("[Earlier User Messages]"):]) <= 10_000
+    assert 10_000 < estimate_text_tokens(message.content[message.content.index("[Earlier User Messages]"):]) <= 20_000
 
 
 @pytest.mark.asyncio

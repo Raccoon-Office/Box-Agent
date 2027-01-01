@@ -136,10 +136,7 @@ class CompactionE2ELLM:
             content=(
                 "<summary>"
                 "1. Primary Request and Intent:\nContinue the compaction E2E.\n\n"
-                "6. All User Messages:\n"
-                "- old user request\n"
-                "- latest user request\n\n"
-                "8. Current Work:\nContext compaction is being verified."
+                "7. Current Work:\nContext compaction is being verified."
                 "</summary>"
             ),
             finish_reason="stop",
@@ -153,8 +150,7 @@ class CompactionE2ELLM:
                 delta=(
                     "<summary>1. Primary Request and Intent:\n"
                     "Continue the compaction E2E.\n\n"
-                    "6. All User Messages:\n- old user request\n- latest user request\n\n"
-                    "8. Current Work:\nContext compaction is being verified.</summary>"
+                    "7. Current Work:\nContext compaction is being verified.</summary>"
                 ),
             )
             yield StreamEvent(type="finish", finish_reason="stop")

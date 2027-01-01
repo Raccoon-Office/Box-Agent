@@ -6722,7 +6722,7 @@ async def test_create_summary_passes_thinking_disabled_and_no_tools():
     assert sent[-1].role == "user"
     instruction = sent[-1].content
     assert "within 8192 tokens" in instruction
-    assert "list all user messages that are not tool results" in instruction
+    assert "list all user messages" not in instruction.lower()
     assert "<summary>...</summary>" in instruction
     assert "characters" not in instruction
     assert "<analysis>" in instruction
@@ -6731,8 +6731,8 @@ async def test_create_summary_passes_thinking_disabled_and_no_tools():
     assert example.strip().startswith("<summary>")
     assert example.strip().endswith("</summary>")
     assert "1. Primary Request and Intent:" in example
-    assert "6. All User Messages:" in example
-    assert "9. Optional Next Step:" in example
+    assert "All User Messages" not in example
+    assert "8. Optional Next Step:" in example
 
 
 @pytest.mark.asyncio
@@ -7101,17 +7101,16 @@ async def test_maybe_summarize_drops_oversized_newest_round_when_it_exceeds_targ
     from box_agent.core import _maybe_summarize
 
     latest_user = Message(role="user", content="keep this request")
-    oversized_reasoning = Message(
+    oversized_response = Message(
         role="assistant",
-        content="",
-        thinking="large hidden reasoning " * 8_000,
+        content="large visible response " * 8_000,
     )
     msgs = [
         Message(role="system", content="sys"),
         Message(role="user", content="old request"),
         Message(role="assistant", content="old execution"),
         latest_user,
-        oversized_reasoning,
+        oversized_response,
     ]
 
     llm = _FakeSummaryLLM("complete execution summary")
