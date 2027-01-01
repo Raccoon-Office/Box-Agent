@@ -68,6 +68,24 @@ def config(home, *, mcp=False):
                   tools=ToolsConfig(enable_bash=False, enable_mcp=mcp, enable_skills=True))
 
 
+async def test_managed_skill_keeps_registered_name_and_loads_edited_body(home):
+    row = install(home, ECHO.parent / "standard-view", activate=True)
+    name = next(s["skill"] for s in row["plan"]["slots"] if s["type"] == "composer_toggle")
+    path = home / "plugins/packages" / row["id"] / "root/skills" / name / "SKILL.md"
+    path.write_text("---\nname: edited-name\ndescription: Edited\n---\nEdited body", encoding="utf-8")
+    _, loader, _, _ = await initialize_base_tools(config(home), output=lambda *_: None)
+    assert loader.list_skills() == [name]
+    assert loader.get_skill(name).content == "Edited body"
+
+    path.write_text("---\nname: second-name\ndescription: Reload\n---\nUpdated body", encoding="utf-8")
+    await loader.areload()
+    assert loader.list_skills() == [name]
+    assert loader.get_skill(name).content == "Updated body"
+    disable(home, row)
+    await loader.areload()
+    assert loader.get_skill(name) is None
+
+
 async def test_same_acp_instance_tracks_activation_and_withdrawal(home, monkeypatch):
     from box_agent.acp import BoxACPAgent
     from tests.test_acp import DoneLLM, DummyConn

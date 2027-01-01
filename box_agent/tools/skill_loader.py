@@ -1384,7 +1384,13 @@ class SkillLoader:
         # Keep parse errors private to the worker until the whole read succeeds.
         self._validation_local.reading_projection = True
         self._validation_local.parse_errors = []
-        skills = {path: self.load_skill(path, source="user") for path in projected_skill_files(directory)}
+        skills = {}
+        for path, registered_name in projected_skill_files(directory).items():
+            skill = self.load_skill(path, source="user")
+            if skill is not None and registered_name is not None:
+                # The menu and the runtime share the name approved at install time.
+                skill.name = registered_name
+            skills[path] = skill
         return skills, self.parse_errors
 
     def _discover_skills(self, published: _SkillCatalog | None = None) -> List[Skill]:
@@ -1662,7 +1668,7 @@ class SkillLoader:
         officev3-authored skills are picked up without regenerating a manifest.
         """
         if entry.projected:
-            return projected_skill_files(entry.directory)
+            return list(projected_skill_files(entry.directory))
         if entry.source == "expert" and entry.directory / "SKILL.md" in entry.bound_skill_paths:
             # A package binding already identifies the method. Do not walk
             # its templates, examples and other resources as Skill sources.
