@@ -1815,6 +1815,11 @@ function chartCategoryUnits(series, categories) {
 function chartPresentation(props, series) {
   const requested = props.presentation || "auto";
   if (requested === "standard" || requested === "traction") return requested;
+  // Only the summary panel renders the editable highlight fields.
+  if (Array.isArray(props.highlights) &&
+      props.highlights.some(item => item && textValue(item.label) && textValue(item.value))) {
+    return "traction";
+  }
   const chartType = props.chart_type || "column";
   if (!["line", "area"].includes(chartType) || series.length !== 1) return "standard";
   const narrative = [
@@ -1840,6 +1845,15 @@ function addTractionHighlight(highlights, candidate) {
 }
 
 function extractTractionHighlights(props, categories, series) {
+  // An explicit list is complete. Never fill a missing field or slot from narrative numbers.
+  if (Array.isArray(props.highlights) && props.highlights.length) {
+    return props.highlights.slice(0, 3).map((item, index) => ({
+      label: textValue(item?.label),
+      value: textValue(item?.value),
+      note: textValue(item?.note),
+      index,
+    })).filter(item => item.label && item.value);
+  }
   const derived = [];
   const sources = [props.title, props.insight].map(textValue).filter(Boolean);
   for (const source of sources) {
@@ -1868,18 +1882,8 @@ function extractTractionHighlights(props, categories, series) {
     });
   }
 
-  const explicit = (Array.isArray(props.highlights) ? props.highlights : []).slice(0, 3);
-  const itemCount = Math.min(3, Math.max(explicit.length, derived.length));
-  return Array.from({ length: itemCount }, (_, index) => {
-    const authored = explicit[index] || {};
-    const fallback = derived[index] || {};
-    return {
-      value: firstText(authored.value, fallback.value),
-      label: firstText(authored.label, fallback.label),
-      note: firstText(authored.note, fallback.note),
-      authored: Boolean(explicit[index]),
-    };
-  }).filter(item => item.value && item.label);
+  return derived;
+
 }
 
 function renderChartFrame(chartSpec, fallback, extraClass = "", renderContext = null) {
@@ -2013,25 +2017,14 @@ function renderDataChart(slide, index, _design = null, renderContext = null) {
   ].join("\n");
 
   if (presentation === "traction") {
-    let highlights = extractTractionHighlights(p, categories, series);
-    if ((!Array.isArray(p.highlights) || p.highlights.length === 0) && highlights.length) {
-      p.highlights = highlights.map(item => ({
-        value: item.value,
-        label: item.label,
-        note: item.note,
-      }));
-      highlights = highlights.map(item => ({ ...item, authored: true }));
-    }
-    const highlightMarkup = highlights.map((item, itemIndex) => {
-      const highlightText = (tag, field, value, className) => item.authored
-        ? editableText(
-          tag,
-          `highlights.${itemIndex}.${field}`,
-          value,
-          className,
-          { "data-prop-rerender": "true" }
-        )
-        : `<${tag} class="${className}" data-derived-highlight="${field}">${escapeHtml(value)}</${tag}>`;
+    const authored = Array.isArray(p.highlights) && p.highlights.length > 0;
+    const highlights = extractTractionHighlights(p, categories, series);
+    if (!authored && highlights.length) p.highlights = highlights;
+    const highlightMarkup = highlights.map((item, index) => {
+      const itemIndex = item.index ?? index;
+      const highlightText = (tag, field, value, className) => editableText(
+        tag, `highlights.${itemIndex}.${field}`, value, className, { "data-prop-rerender": "true" }
+      );
       return [
         `<article class="chart-traction-kpi" data-item-index="${itemIndex}">`,
         highlightText("strong", "value", item.value, "chart-traction-kpi-value"),
@@ -2053,7 +2046,7 @@ function renderDataChart(slide, index, _design = null, renderContext = null) {
         header,
         '<div class="chart-traction-body" data-layout-region="content">',
         '<aside class="chart-traction-summary">',
-        '<p class="chart-traction-kicker">已验证信号</p>',
+        `<p class="chart-traction-kicker">${authored ? "数据要点" : "已验证信号"}</p>`,
         `<div class="chart-traction-kpis">${highlightMarkup}</div>`,
         editableText("p", "insight", p.insight || "", "chart-traction-insight"),
         "</aside>",

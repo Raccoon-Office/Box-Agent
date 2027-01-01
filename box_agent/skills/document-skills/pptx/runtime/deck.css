@@ -3564,6 +3564,8 @@ body[data-deck-theme="block-frame"] .layout-cause-tree .cause-problem { border-c
 }
 
 .chart-traction-kpi-value {
+  /* Leave room for the percent sign when native text uses a wider fallback font. */
+  min-width: 4em;
   color: var(--deck-primary-text);
   font-family: var(--deck-display);
   font-size: 66px;
@@ -3575,7 +3577,7 @@ body[data-deck-theme="block-frame"] .layout-cause-tree .cause-problem { border-c
 }
 
 .chart-traction-kpi-label {
-  max-width: 160px;
+  min-width: 0;
   padding-bottom: 5px;
   color: var(--deck-text);
   font-size: 19px;
@@ -8968,8 +8970,8 @@ body[data-deck-theme-id="consulting-navy"] .layout-cover-editorial .editorial-co
   letter-spacing: -0.045em;
 }
 
-body[data-deck-theme-id="consulting-navy"][data-deck-composition] .layout-cards.cards-count-3:not(.cards-numbered) .cards-grid:where(:not(.expressive-slide, .expressive-slide *)) {
-  grid-template-columns: 340px minmax(0, 1fr);
+body[data-deck-theme-id="consulting-navy"][data-deck-composition] .layout-cards.cards-count-3.cards-featured .cards-grid:where(:not(.expressive-slide, .expressive-slide *)) {
+  grid-template-columns: minmax(0, 2fr) minmax(0, 3fr);
   grid-template-rows: repeat(2, minmax(0, 1fr));
   gap: 18px;
   align-content: stretch;
@@ -8986,19 +8988,21 @@ body[data-deck-theme-id="consulting-navy"] .cards-count-3 .content-card:where(:n
   box-shadow: none;
 }
 
-body[data-deck-theme-id="consulting-navy"] .cards-count-3:not(.cards-numbered) .content-card:first-child:where(:not(.expressive-slide, .expressive-slide *)) {
+body[data-deck-theme-id="consulting-navy"] .layout-cards.cards-count-3.cards-featured .content-card:first-child:where(:not(.expressive-slide, .expressive-slide *)) {
   --deck-text: #FFFFFF;
   --deck-muted: #DCE7F1;
   --deck-primary-text: #FFFFFF;
+  display: block;
+  grid-column: 1;
   grid-row: 1 / span 2;
   border: 0;
   background: #173B63;
 }
 
-body[data-deck-theme-id="consulting-navy"] .cards-count-3:not(.cards-numbered) .content-card:first-child:where(:not(.expressive-slide, .expressive-slide *))::before {
+body[data-deck-theme-id="consulting-navy"] .cards-count-3.cards-featured .content-card:first-child:where(:not(.expressive-slide, .expressive-slide *))::before {
   content: "EXECUTIVE\A SUMMARY";
   display: block;
-  margin-bottom: 118px;
+  margin-bottom: 16px;
   white-space: pre;
   color: #AFC3D6;
   font-family: var(--deck-label);

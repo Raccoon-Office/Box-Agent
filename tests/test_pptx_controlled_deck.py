@@ -13477,7 +13477,7 @@ def test_legacy_near_duplicate_themes_keep_composition_overrides() -> None:
     ) in css
     assert (
         'body[data-deck-theme-id="consulting-navy"][data-deck-composition] '
-        ".layout-cards.cards-count-3:not(.cards-numbered) .cards-grid"
+        ".layout-cards.cards-count-3.cards-featured .cards-grid"
     ) in css
     assert 'body[data-deck-theme-id="monochrome"] .composition-ledger-rail' in css
     assert (

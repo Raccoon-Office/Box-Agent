@@ -501,3 +501,6 @@ imports each non-empty
 core message, visual intent, and evidence notes must stay on the same numbered
 page through the content patch. Compile the validated deck to `index.html`; do
 not hand-author the controlled HTML.
+
+
+For automatic chart layouts a non-empty `highlights` list supplies the entire summary. Provide a label and a value for each item. Explicit `standard` layouts keep the plot-only presentation.

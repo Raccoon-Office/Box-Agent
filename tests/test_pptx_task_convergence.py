@@ -117,6 +117,69 @@ def test_dense_card_variants_fit_without_dropping_content(tmp_path, variant, cou
     assert json.loads(deck_path.read_text())['slides'][0]['props']['items'] == props['items']
 
 
+def test_one_authored_highlight_is_not_padded_with_a_change_amount(tmp_path):
+    from pptx import Presentation
+
+    path, deck = render_case(tmp_path, ["chart-data-v1"] * 2, "consulting-navy")
+    for slide, title, label, value, series, values in [
+        (deck["slides"][0], "新增 50 家企业客户，营收同比减少 12 万元", "新增企业客户", "50 家", "营收", ["100", "88"]),
+        (deck["slides"][1], "新开 7 家门店，年度收入同比增加 6 万元", "新开门店", "7 家", "年度收入", ["128", "134"]),
+    ]:
+        slide["props"].update(title=title, chart_type="column", categories=["上年", "本期"],
+                              value_suffix="万元", series=[{"name": series, "values": values}],
+                              highlights=[{"label": label, "value": value}], presentation="auto",
+                              insight=f"本期{series} {values[-1]} 万元")
+    source = render(tmp_path, path, deck)
+    html = source.read_text().split('<script data-deck-runtime="layout-registry">')[0]
+    sections = html.split('<section class="slide layout-chart-data')[1:]
+    assert len(sections) == 2
+    out = tmp_path / "authored.pptx"
+    exported = _run("html_to_editable_pptx.js", str(source), str(out), "--out", str(tmp_path / "previews"))
+    assert exported.returncode == 0, exported.stdout + exported.stderr
+    actual = Presentation(out)
+    assert len(actual.slides) == 2
+    for slide, raw, page in zip(deck["slides"], sections, actual.slides):
+        props = slide["props"]
+        expected = props["highlights"][0]
+        assert raw.count('class="chart-traction-kpi"') == 1
+        assert "data-derived-highlight" not in raw and "highlights.1." not in raw
+        texts = [shape.text for shape in page.shapes if shape.has_text_frame]
+        assert all(text in texts and text in raw for text in [props["title"], props["insight"], *expected.values()])
+        assert not {"12 万元", "6 万元", "营收 12 万元", "年度收入 6 万元"}.intersection(texts)
+        assert texts.count(props["series"][0]["name"]) <= 1  # Chart legend, never an extra summary item.
+        chart, = [shape.chart for shape in page.shapes if shape.has_chart]
+        assert list(chart.series[0].values) == list(map(int, props["series"][0]["values"]))
+
+
+def test_auto_chart_keeps_authored_highlights_visible_and_editable(tmp_path):
+    from pptx import Presentation
+
+    path, deck = render_case(tmp_path, ['chart-data-v1'] * 3, 'consulting-navy')
+    highlights = [{"label": "东部", "value": "60.00%", "note": "已办 12 件 / 共 20 件"},
+                  {"label": "西部", "value": "80.00%", "note": "已办 8 件 / 共 10 件"}]
+    for i, slide in enumerate(deck["slides"]):
+        slide["props"].update(chart_type="bar", categories=["东部", "西部"], value_suffix="%",
+                              series=[{"name": "办结率", "values": ["60", "80"]}],
+                              highlights=highlights if i != 1 else [], presentation="standard" if i == 2 else "auto")
+    source = render(tmp_path, path, deck)
+    html = source.read_text().split('<script data-deck-runtime="layout-registry">')[0]
+    first, blank, manual = html.split('<section class="slide layout-chart-data')[1:]
+    assert 'data-native-chart="true"' in first
+    for i, item in enumerate(highlights):
+        assert f'data-prop-path="highlights.{i}.note"' in first and item["note"] in first
+    assert "chart-presentation-standard" in blank and "chart-presentation-standard" in manual
+    out = tmp_path / "comparison.pptx"
+    exported = _run("html_to_editable_pptx.js", str(source), str(out), "--out", str(tmp_path / "previews"))
+    assert exported.returncode == 0, exported.stdout + exported.stderr
+    page = Presentation(out).slides[0]
+    assert any(shape.has_chart for shape in page.shapes)
+    texts = {shape.text: shape for shape in page.shapes if shape.has_text_frame}
+    for item in highlights:
+        assert item["note"] in texts
+        value = texts[item["value"]]
+        assert value.width >= 3.8 * value.text_frame.paragraphs[0].runs[0].font.size
+
+
 def test_required_pptx_overflow_returns_page_correction_and_preserves_draft(tmp_path):
     deck_path, _ = render_case(tmp_path, ['cards-grid-v1'])
     preload = tmp_path / 'overflow.cjs'

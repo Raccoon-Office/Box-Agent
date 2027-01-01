@@ -92,3 +92,6 @@ python "<SKILL_ROOT>/scripts/dsl.py" repair-start "<DECK_DIR>/presentation.pptx"
 `qa/visual_review.json` 中的 `preview_directory` 按 PPTX 所在目录保存相对路径。`preview` 和 `review` 的相对 `--output` 也以 PPTX 所在目录为基准；移动整套任务目录后，仍按同一规则找到预览。运行时不写死某个用户的绝对目录。
 
 重新预览后只复用附有对应图片和具体观察的 `pass` 记录。图片哈希用于核对审阅对象。
+
+
+macOS 预览会尝试在临时渲染副本中使用运行环境提供的字体。交付文件保持原样。目标设备缺少相同字体时，换行仍可能变化。
