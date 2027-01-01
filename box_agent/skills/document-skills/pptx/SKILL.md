@@ -65,6 +65,9 @@ use its current local definition, looking it up with `tool_search` and
 `{"tool_names":["sub_agent"]}` when needed. Use the exact local name `sub_agent`
 and follow the current discovery instructions with the complete role arguments.
 Never substitute a connector or run the same role through both routes.
+Pass the role task unchanged. Use only fields in the current tool schema.
+On older hosts with an optional delegation budget, use the host defaults
+within the parent limits.
 
 If the invocation route is unclear, before falling back run this read-only
 check from the presentation directory, using the expanded path:
@@ -413,7 +416,11 @@ designer with only the old brief. Bind the original decision and failed pages:
 "$BOX_AGENT_NODE" scripts/design_plan.js correct design_input.json --pages 4 --issue "Page 4 overflows"
 ```
 
-Send the returned correction_file to the design role, then run accept and apply.
+For slide-only corrections pass `designer_task` unchanged to the design role.
+It points to the affected outline pages, original decision and layout options.
+For broader corrections send the returned `correction_file` to the design role.
+The designer returns the layout patch. Run accept and apply, then verify the
+rendered result in the main workflow after migrating the content.
 Complete the affected-page content migration in "Finalize and deliver" before
 finalizing; applying a corrected layout does not finish its copy.
 The program changes only the named pages, preserving palette, subject profile

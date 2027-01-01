@@ -7,7 +7,7 @@ from contextvars import ContextVar
 from .base import Tool, ToolInvocationContext
 
 MAX_DELEGATION_DEPTH = 1
-DELEGATION_TOOLS = frozenset({"sub_agent", "plugin_delegate"})
+DELEGATION_TOOLS = frozenset({"sub_agent", "plugin_delegate", "delegate_to_code_agent"})
 active_delegation: ContextVar[tuple[int, ToolInvocationContext | None]] = ContextVar(
     "active_delegation", default=(0, None),
 )

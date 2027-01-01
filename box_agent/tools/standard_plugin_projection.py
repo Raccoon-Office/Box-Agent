@@ -5,9 +5,11 @@ import asyncio
 import os
 import re
 import stat
+import tempfile
 import threading
-from collections.abc import Callable
-from concurrent.futures import Future, TimeoutError as FutureTimeout
+from collections.abc import AsyncIterator, Callable
+from concurrent.futures import Future, ThreadPoolExecutor, TimeoutError as FutureTimeout
+from contextlib import asynccontextmanager
 from pathlib import Path
 from time import monotonic
 from typing import Literal, TypeVar
@@ -70,6 +72,42 @@ class PluginFileReader:
             self._slots.release()
             raise OSError("standard-plugin: filesystem unavailable") from error
         return pending
+
+
+# Only private temporary copies reach this executor, never the program source.
+_cleanup_worker = ThreadPoolExecutor(max_workers=1, thread_name_prefix="plugin-cleanup")
+
+
+@asynccontextmanager
+async def plugin_launch_snapshot(
+    workers: PluginFileReader, prefix: str, prepare: Callable[[str], dict],
+) -> AsyncIterator[dict]:
+    """Own the copy until stdio closes, including cancellation during an off-loop copy."""
+    def build() -> tuple[tempfile.TemporaryDirectory, dict]:
+        directory = tempfile.TemporaryDirectory(prefix=prefix)
+        try:
+            return directory, prepare(directory.name)
+        except BaseException:
+            directory.cleanup()
+            raise
+
+    pending = await workers.submit(build)
+    try:
+        directory, spec = await asyncio.wrap_future(pending)
+    except asyncio.CancelledError:
+        # Cancel unstarted copies. A running writer owns cleanup until it finishes,
+        # even if the caller's event loop has already closed.
+        def discard(done: Future) -> None:
+            if not done.cancelled() and done.exception() is None:
+                _cleanup_worker.submit(done.result()[0].cleanup)
+
+        if not pending.cancel():
+            pending.add_done_callback(discard)
+        raise
+    try:
+        yield spec
+    finally:
+        await asyncio.shield(asyncio.get_running_loop().run_in_executor(_cleanup_worker, directory.cleanup))
 
 
 def standard_plugins_enabled() -> bool:
@@ -215,21 +253,21 @@ def enabled_desktop_skills(directory: Path) -> list[Path]:
     return files
 
 
-def projected_skill_files(directory: Path) -> list[Path]:
-    """Discover regular SKILL.md files without descending through links or junctions."""
+def projected_skill_files(directory: Path) -> dict[Path, str | None]:
+    """Map skill files to their registered names. Unmanaged files use their own frontmatter."""
     if directory != standard_plugin_resource("skills"):
-        return []
+        return {}
     if directory.name == "packages":
         # Only the declared skill entries are public. A package may also contain
         # templates, nested examples, disabled versions and private data files.
         rows, _ = enabled_installations(directory.parent)
-        return [
-            directory / row["id"] / "root" / skill["path"] / "SKILL.md"
+        return {
+            directory / row["id"] / "root" / skill["path"] / "SKILL.md": skill["name"]
             for row in rows
             for skill in row["plan"]["skills"]
-        ]
+        }
     pending = [directory]
-    files = []
+    files = {}
     while pending:
         try:
             with os.scandir(pending.pop()) as entries:
@@ -240,7 +278,7 @@ def projected_skill_files(directory: Path) -> list[Path]:
                     if stat.S_ISDIR(info.st_mode):
                         pending.append(Path(entry.path))
                     elif entry.name == "SKILL.md" and stat.S_ISREG(info.st_mode):
-                        files.append(Path(entry.path))
+                        files[Path(entry.path)] = None
         except OSError:
             continue
     return files

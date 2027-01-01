@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import sys
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
@@ -11,6 +12,22 @@ import pytest
 from box_agent.tools import python_environment as runtime
 from box_agent.tools import jupyter_tool as jupyter
 from box_agent.tools.runtime_environment_tool import RuntimeEnvironmentTool
+
+
+def test_standalone_discovery_ignores_project_interpreters_and_frozen_agent(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("PATH", str(tmp_path))
+    monkeypatch.setenv("VIRTUAL_ENV", str(tmp_path / ".venv"))
+    for name in ("python3", "python", "python.exe", ".venv/bin/python", ".venv/Scripts/python.exe"):
+        executable = tmp_path / name
+        executable.parent.mkdir(exist_ok=True, parents=True)
+        executable.touch(mode=0o755)
+    agent_python = tmp_path / "agent-python"
+    agent_python.touch(mode=0o755)
+    monkeypatch.setattr(sys, "executable", str(agent_python))
+    assert [p for p in runtime.standalone_python_candidates() if p.is_relative_to(tmp_path)] == [agent_python]
+    monkeypatch.setattr(sys, "frozen", True, raising=False)
+    assert not any(p.is_relative_to(tmp_path) for p in runtime.standalone_python_candidates())
 
 
 @pytest.mark.asyncio

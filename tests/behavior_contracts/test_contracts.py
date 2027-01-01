@@ -97,9 +97,10 @@ async def test_cancel_before_model_tool_delivery_has_no_side_effect(lab):
 
 
 @pytest.mark.asyncio
-async def test_published_artifact_is_real_and_delivered(lab):
+@pytest.mark.parametrize('display_updates', [False, True], ids=['standard', 'display'])
+async def test_published_artifact_is_real_and_delivered(lab, display_updates):
     root, model, create = lab
-    engine = await create()
+    engine = await create(display_updates=display_updates)
     workspace = root / 'workspace'
     session = await engine.open(workspace, 'artifact')
     model.script('artifact', tool('write_file', path='report.md', content='# Result\nTotal: 180\n'),
@@ -107,13 +108,49 @@ async def test_published_artifact_is_real_and_delivered(lab):
     result = await engine.prompt(session, 'artifact')
     assert result['stopReason'] == 'end_turn'
     assert (workspace / 'report.md').read_text() == '# Result\nTotal: 180\n'
-    deliveries = [n['params']['update'].get('rawOutput', {}) for n in engine.notifications
-                  if 'update' in n.get('params', {})]
-    artifact = next(x for x in deliveries if x.get('type') == 'artifact'
-                    and x.get('relPath') == 'report.md' and x.get('placement') == 'primary')
+    updates = [n['params']['update'] for n in engine.notifications if n['method'] == 'session/update']
+    starts = [u['toolCallId'] for u in updates if u['sessionUpdate'] == 'tool_call']
+    notices = [u for u in updates if u['sessionUpdate'] == 'tool_call_update']
+    results = [u for u in notices if u.get('status') == 'completed']
+    assert len(starts) == 2 and [u['toolCallId'] for u in results] == starts
+    published = results[-1]['rawOutput']
+    assert published['absPath'] == str((workspace / 'report.md').resolve())
+    assert published['placement'] == 'primary' and published['sessionId'] == session
+    deliveries = [u['rawOutput'] for u in notices if isinstance(u.get('rawOutput'), dict)]
+    if not display_updates:
+        assert all(u['rawOutput']['type'] == 'artifact' for u in notices if u not in results)
+    artifact, = [x for x in deliveries if x.get('type') == 'artifact'
+                 and x.get('relPath') == 'report.md' and x.get('placement') == 'primary']
     assert artifact['sha256'] == hashlib.sha256((workspace / 'report.md').read_bytes()).hexdigest()
     assert artifact['sessionId'] == session
     assert artifact['size'] == (workspace / 'report.md').stat().st_size
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('display_updates', [False, True], ids=['standard', 'display'])
+async def test_script_artifact_is_delivered_without_publish(lab, display_updates):
+    root, model, create = lab
+    engine = await create(display_updates=display_updates)
+    workspace = root / 'workspace'
+    session = await engine.open(workspace, 'script')
+    code = "from pathlib import Path\nPath('report.md').write_text('result')\nprint('report.md')"
+    model.script('script', tool('execute_code', code=code), {'text': 'Done.'})
+    result = await engine.prompt(session, 'script')
+    assert result['stopReason'] == 'end_turn'
+    report = workspace / 'report.md'
+    assert report.read_text() == 'result'
+    updates = [n['params']['update'] for n in engine.notifications if n['method'] == 'session/update']
+    start, = [u for u in updates if u['sessionUpdate'] == 'tool_call']
+    notices = [u for u in updates if u['sessionUpdate'] == 'tool_call_update']
+    completed, = [u for u in notices if u.get('status') == 'completed']
+    delivery, = [u for u in notices if isinstance(u.get('rawOutput'), dict)
+                 and u['rawOutput'].get('type') == 'artifact']
+    assert start['toolCallId'] == completed['toolCallId'] == delivery['toolCallId']
+    artifact = delivery['rawOutput']
+    assert artifact['sessionId'] == session and artifact['absPath'] == str(report.resolve())
+    assert artifact['sha256'] == hashlib.sha256(report.read_bytes()).hexdigest()
+    if not display_updates:
+        assert notices == [completed, delivery]
 
 
 @pytest.mark.asyncio

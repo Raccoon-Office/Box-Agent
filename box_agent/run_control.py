@@ -222,6 +222,15 @@ class CancellablePermissionNegotiator:
             lambda: self._delegate.negotiate(request), cancelled_result=False,
         )
 
+    async def ask_code_assistant(self, assistant: str, tool_call: Any, options: Any) -> Any:
+        """Forward the host's original choice without turning it into a boolean grant."""
+        ask = getattr(self._delegate, "ask_code_assistant", None)
+        if ask is None:
+            return None
+        return await self._control.run_until_cancelled(
+            lambda: ask(assistant, tool_call, options), cancelled_result=None,
+        )
+
 
 class PermissionBroker:
     """Match host permission responses to one pending request in one run."""

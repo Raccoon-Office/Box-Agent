@@ -138,6 +138,15 @@ def record_correction(root, packet_path, update, *, read_result=None):
     log.write_text('\n'.join(json.dumps(row) for row in rows) + '\n')
 
 
+def test_theme_correction_does_not_redirect_the_designer_to_a_page_only_packet(design_case):
+    root, _, _, _ = design_case
+    result = run('design_plan.js', 'correct', 'design_input.json', '--fields', 'theme_id', cwd=root)
+    assert result.returncode == 0, result.stderr
+    handoff = json.loads(result.stdout)
+    assert handoff['editable_fields'] == ['theme_id'] and 'designer_task' not in handoff
+    assert 'outline_pages' not in json.loads(Path(handoff['correction_file']).read_text())
+
+
 @pytest.mark.asyncio
 async def test_ten_page_correction_is_completely_read_with_default_pagination(design_case):
     from box_agent.tools.file.read_tool import ReadTool
@@ -159,8 +168,15 @@ async def test_ten_page_correction_is_completely_read_with_default_pagination(de
     before = json.loads((root / 'design_plan.json').read_text())
     result = run('design_plan.js', 'correct', 'design_input.json', '--pages', '8', '--issue', 'Unreadable hub text', cwd=root)
     assert result.returncode == 0, result.stderr
-    packet_path = Path(json.loads(result.stdout)['correction_file'])
+    handoff = json.loads(result.stdout)
+    packet_path = Path(handoff['correction_file'])
     packet = json.loads(packet_path.read_text())
+    assert packet['requires_full_read'] is False
+    assert [item['page'] for item in packet['outline_pages']] == [8]
+    assert packet['outline_pages'][0]['bullets'] == outline['slides'][7]['bullets']
+    task = handoff['designer_task']['task']
+    assert str(packet_path) in task and 'has_more' in task
+    assert 'HTML' in task and 'return' in task.lower()
     assert len(json.dumps(packet, indent=2).splitlines()) > 500  # The previous wire format exceeded one read.
     read = await ReadTool(str(root)).execute(str(packet_path))
     assert read.success and not read.raw_output['has_more']

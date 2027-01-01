@@ -338,9 +338,11 @@ uv run python -m box_agent.trace_viewer.server --port 8766
 
 ## ACP 与编辑器集成
 
+在本地代码会话中，ACP 宿主可[把本次任务交给本机 Codex](docs/INTEGRATION.md#委托本机-codex)。Codex 直接修改项目、运行测试，并把结果返回给 Box-Agent。它使用本机 Codex 的账号、额度和权限，可能访问项目以外的文件，并将相关代码发送到外部服务。桌面入口需要客户端另行接入。独立部署时，可在用户配置中将 `tools.codex_acp_path` 设为可信适配器的绝对路径。项目配置不能指定适配器。
+
 主聊天请求收到小浣熊网关返回的 HTTP 429 时，`200103`、`200108`、`200109`、`200110` 四个业务码使用服务端提供的展示文案。ACP 轮次结果的 `_meta.error` 携带同一文案。收到 `200109` 时，当前轮次立即结束，`_meta.errorDetails.retryable` 为 `false`。
 
-Box Agent 支持 [Agent Communication Protocol](https://github.com/nichochar/agent-client-protocol)，可嵌入编辑器和应用。
+Box Agent 支持 [Agent Client Protocol](https://agentclientprotocol.com/)，可嵌入编辑器和应用。
 
 **Zed Editor** — 在 `settings.json` 中添加：
 
@@ -353,6 +355,15 @@ Box Agent 支持 [Agent Communication Protocol](https://github.com/nichochar/age
   }
 }
 ```
+
+**Alma（macOS）**
+
+使用支持[展示事件协商](docs/integration/acp-sdk-0.12.md#展示事件协商)的 Box-Agent 版本即可直连。普通 ACP 客户端能收到正文和真实工具结果，不会把模型输出、用量等额外通知显示成工具卡片。
+
+1. 在本仓库根目录运行 `uv sync --frozen --extra runtime`，再用 `printf '%s\n' "$PWD/.venv/bin/box-agent-acp"` 查看命令路径。使用此路径时需保留仓库和虚拟环境。也可以填写已安装且支持该能力的程序绝对路径。
+2. 在 Alma 添加自定义 ACP 服务提供商，命令填上述路径，参数留空。若已登录商汤小浣熊，可将该服务的 `BOX_AGENT_HOME` 设为 `printf '%s\n' "$HOME/Library/Application Support/office-raccoon/agent"` 输出的绝对路径。这样会共用小浣熊的登录状态、模型配置和本地会话存储。留空则使用 Box-Agent 自己的配置。
+3. 通常无需填写 Python 路径。首次执行 Python 时，Box-Agent 会在本地准备独立环境，后续连接可以复用。若产品已有专用 Python，也可[显式指定运行环境](docs/integration/acp-sdk-0.12.md#python-执行环境)。
+4. 重新获取模型并启用 `default`，新建连接。先测试纯文本回复和 `pwd`，只有后者应显示工具卡片。再让它通过 `execute_code` 执行 `print(6 * 7)`，确认工具卡片显示成功且输出为 `42`。
 
 **独立运行时** — 用于 Electron 应用和其他宿主：
 

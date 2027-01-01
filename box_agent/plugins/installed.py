@@ -11,12 +11,12 @@ import json
 import os
 import re
 import secrets
+import shutil
 import stat
 import tempfile
 import time
 import unicodedata
 from contextlib import contextmanager
-from functools import lru_cache
 from pathlib import Path
 from typing import BinaryIO, NamedTuple
 from uuid import UUID, uuid4
@@ -301,15 +301,9 @@ def _restrict(plan: dict, servers: list[str] | None) -> dict:
     return restricted
 
 
-@lru_cache(maxsize=64)
-def _observed(root: Path, snapshot: tuple) -> tuple[str, dict]:
-    # ACP queries the same activation through both Skill and MCP loaders.
-    # Avoid re-reading every byte and re-parsing YAML when nothing changed.
-    return _tree(root, snapshot), _inspect(root)
-
-
 def _verify(root: Path, record: dict) -> None:
-    digest, plan = _observed(root, _snapshot(root))
+    """Verify only when importing an old installation into a new package."""
+    digest, plan = _tree(root, _snapshot(root)), _inspect(root)
     if digest != record["digest"]:
         raise ValueError("OWNERSHIP_CHANGED")
     expected = record["plan"]
@@ -357,18 +351,52 @@ def _row(home: Path, name: str, record: dict) -> dict:
         if record.get("missing"):
             raise FileNotFoundError
         package = _package(home, name)
-        root = _program_root(package, record)
+        _program_root(package, record)
         _directory(package / "data")
         if activation is not None:
             if not isinstance(activation, str) or UUID(activation).version != 4 or str(UUID(activation)) != activation:
                 raise ValueError
-            if source == "extension":
-                _verify(root, record)
     except FileNotFoundError:
         result.update(state="unavailable", reason="PACKAGE_MISSING")
     except (ValueError, OSError, RuntimeError):
         result.update(state="unavailable", reason="PACKAGE_CHANGED")
     return result
+
+
+def _copy_program(root: Path, destination: Path) -> None:
+    """Copy regular files and directories without inspecting the installation receipt."""
+    destination.mkdir(mode=0o700)
+    for path in root.iterdir():
+        info = path.lstat()
+        target = destination / path.name
+        if _is_link(info):
+            raise ValueError("INVALID_PACKAGE")
+        if stat.S_ISDIR(info.st_mode):
+            _copy_program(path, target)
+        elif _regular(info):
+            with _open_binary(path) as source, target.open("xb") as output:
+                shutil.copyfileobj(source, output)
+            target.chmod(0o700 if info.st_mode & 0o111 else 0o600)
+        else:
+            raise ValueError("INVALID_PACKAGE")
+
+
+def snapshot_extension(home: Path, name: str, activation: str, destination: Path) -> dict:
+    """Copy the active program for one connection, never its persistent data."""
+    record = _load(home).get(_name(name))
+    if (not isinstance(record, dict) or not activation or record.get("activation") != activation
+            or record.get("source", "extension") != "extension"):
+        raise ValueError("OWNERSHIP_CHANGED")
+    row = _row(home, name, record)
+    if row["state"] != "enabled":
+        raise ValueError("OWNERSHIP_CHANGED")
+    root = _program_root(_package(home, name), record)
+    # No catalog lock: uninstall or replacement can finish during the copy.
+    # The catalog owns the grant. Edits to the installed program do not revoke it.
+    _copy_program(root, destination)
+    if _load(home).get(name) != record:
+        raise ValueError("OWNERSHIP_CHANGED")
+    return row["plan"]
 
 
 def list_installed(home: Path, *, builtins_only: bool = False) -> list[dict]:
@@ -487,11 +515,9 @@ def _prepare_enable(home: Path, name: str, record: dict) -> None:
         raise ValueError("PACKAGE_MISSING")
     try:
         package = _package(home, name)
-        root = _program_root(package, record)
+        _program_root(package, record)
         if record["plan"]["id"] != name:
             raise ValueError("OWNERSHIP_CHANGED")
-        if record["source"] == "extension":
-            _verify(root, record)
         data = _directory(package / "data", create=True)
     except FileNotFoundError:
         raise ValueError("PACKAGE_MISSING") from None

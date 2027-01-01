@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import asyncio
 from hashlib import sha256
+import inspect
 import json
+import logging
 import time
 from typing import Any, Callable
 from urllib.parse import urlsplit
@@ -16,10 +18,28 @@ from box_agent.llm.model_routing import resolve_model_client
 from box_agent.schema import Message
 
 from .models import (
-    EXTRACTOR_VERSION, EvidenceRejected, canonical, digest, valid_text,
+    EXTRACTOR_VERSION, EvidenceRejected, LearningSource, canonical, digest, valid_text,
 )
 from .prompts import EXTRACTION_PROMPT
 from .qa_context import ErrorWindow
+
+_log = logging.getLogger(__name__)
+
+
+def _correlation_kwargs(generate: Callable, source: LearningSource, kind: str, operation_id: str) -> dict[str, str]:
+    # Older SDK providers accept only messages and call_kind. Never retry a model call on TypeError.
+    values = {"turn_id": source.turn_id(kind, operation_id)}
+    if source.session_id:
+        values["session_id"] = source.session_id
+    try:
+        params = inspect.signature(generate).parameters
+    except (TypeError, ValueError):
+        return {}
+    if any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()):
+        return values
+    return {k: v for k, v in values.items() if k in params and params[k].kind in (
+        inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY,
+    )}
 
 
 def parse_json(text):
@@ -61,6 +81,7 @@ class UtilityModel:
         self.last_input_chars = 0
         self.last_estimated_input_tokens = 0
         self.inputs: dict[str, dict] = {}
+        self._warned_missing_session: set[str] = set()
 
     def _window(self, model, diagnostic: dict) -> int | None:
         selected = diagnostic.get("selected_model", getattr(model, "model", ""))
@@ -71,7 +92,8 @@ class UtilityModel:
         value = getattr(model, "context_window", None) or self.context_window
         return value if type(value) is int and value > 0 else None
 
-    async def ask(self, system: str, payload: dict | Callable[[int], dict], *, call_kind: str) -> dict:
+    async def ask(self, system: str, payload: dict | Callable[[int], dict], *, call_kind: str,
+                  source: LearningSource, operation_id: str) -> dict:
         if learning_route(self.llm) != self.route:
             raise EvidenceRejected("learning_route_unavailable")
         budget = max(0, self.config.max_extraction_input_chars - len(system))
@@ -102,11 +124,23 @@ class UtilityModel:
         self.last_input_chars, self.last_estimated_input_tokens = len(system) + len(text), estimated
         self.inputs[call_kind] = {"input_chars": len(system) + len(text), "estimated_input_tokens": estimated,
                                   "tool_result_excerpt_chars": data.get("source_metadata", {}).get("tool_result_excerpt_chars")}
+        if not source.session_id and call_kind not in self._warned_missing_session:
+            self._warned_missing_session.add(call_kind)
+            try:
+                _log.warning("llm_request_missing_session_id call_kind=%s action=continue", call_kind, extra={
+                    "component": "self_evolve", "call_kind": call_kind, "action": "continue",
+                    "session_id_present": False,
+                })
+            except Exception:
+                pass  # Diagnostics must not interrupt background learning.
+        correlation = _correlation_kwargs(model.generate, source, call_kind, operation_id)
         self.attempts += 1
         started = time.monotonic()
         try:
-            response = await asyncio.wait_for(model.generate(messages=messages, call_kind=call_kind),
-                                               self.config.model_timeout_seconds)
+            response = await asyncio.wait_for(
+                model.generate(messages=messages, call_kind=call_kind, **correlation),
+                self.config.model_timeout_seconds,
+            )
         finally:
             self.elapsed_seconds += time.monotonic() - started
         self.calls += 1
@@ -133,7 +167,10 @@ class FactExtractor:
                                   'input_sha256': sha256(canonical(data).encode()).hexdigest()}
             return data
 
-        proposed = await self.model.ask(EXTRACTION_PROMPT, payload, call_kind="experience_extract")
+        proposed = await self.model.ask(
+            EXTRACTION_PROMPT, payload, call_kind="experience_extract",
+            source=LearningSource.from_job(window.turn.job), operation_id=digest(window.window_id, extraction_id),
+        )
         if not isinstance(proposed, dict) or set(proposed) != {"facts"}:
             raise EvidenceRejected("invalid_fact_response")
         rows = proposed["facts"]

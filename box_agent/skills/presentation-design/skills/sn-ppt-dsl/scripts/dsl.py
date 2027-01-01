@@ -397,6 +397,13 @@ def main() -> int:
     parser.add_argument("--critical", action="store_true", help="repair-start：开启整册唯一一次集中硬伤纠错")
     args = parser.parse_args()
     source = args.input.expanduser().resolve()
+    base = source if source.is_dir() else source.parent
+    if args.report:
+        # Repair tracking needs the last successful build even when a caller requests a QA report.
+        report = args.report.resolve()
+        if report.name == "build.json" and report.parent.name == "qa":
+            name = "xml-lint" if args.command in {"check", "build"} else args.command
+            args.report = base / "qa" / f"{name}.json"
     try:
         if args.critical and args.command != "repair-start":
             raise DeckError("--critical 只用于 repair-start")
@@ -482,6 +489,11 @@ def main() -> int:
             }
             if result.get("delivery_path") and not changed:
                 result["next_action"] = "publish"
+                result["delivery_note"] = (
+                    "delivery_path 已按逐页审阅版本校验文件指纹。"
+                    "若用户另指定路径，原样复制到该路径后发布，避免覆盖无关文件。"
+                    "补查只针对缺少证据的要求或新疑点，无需再解析中间报告或解压同一文件。"
+                )
             elif result.get("text_verification_failed_pages"):
                 result["next_action"] = "repair_recorded_issues"
             elif result["pending_pages"]:
@@ -513,17 +525,21 @@ def main() -> int:
                                  "risks": page["risks"]}
                                 for page in manifest["pages"] if page["page"] in pending
                             ]
-                            from verify import review_targets
+                            from verify import next_inspection, review_targets
                             targets = review_targets(preview, manifest)
                             result["batches"] = [batch for batch in targets["batches"] if pending.intersection(batch["pages"])]
                             result["risk_images"] = [image for image in targets["risk_images"] if pending.intersection(image["pages"])]
+                            result["next_inspection"] = next_inspection(result["pages_to_inspect"], result["batches"])
+            # Keep the current decision and outstanding pages visible even for long evidence reports.
+            first = ("ok", "next_action", "visual_review", "delivery_path", "delivery_note", "next_inspection", "pending_pages", "fix_pages",
+                     "unbuilt_pages", "reviewed_final_pages", "repair_issues", "slides", "native_charts")
+            result = {**{key: result[key] for key in first if key in result}, **result}
             if args.command == "preview":
                 save_json(args.report or source.parent / "qa" / "preview.json", result)
-            if args.report:
+            elif args.report:
                 save_json(args.report, result)
             print(json.dumps(result, ensure_ascii=False))
             return 0
-        base = source if source.is_dir() else source.parent
         report_path = (args.report or base / "qa" / "xml-lint.json").resolve()
         captured = {} if args.command == "build" and source.is_dir() else None
         payload, report = check_source(source, report_path, captured)

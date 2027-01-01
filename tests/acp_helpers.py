@@ -6,9 +6,17 @@ the existing reusable namespace fixtures useful for business-state assertions.
 
 from types import SimpleNamespace
 
+from acp.schema import ClientCapabilities
 from pydantic import BaseModel
 
 from box_agent.acp.wire_fields import _translate
+
+
+async def initialize_display_host(agent):
+    """Opt in before exercising the extended desktop event contract."""
+    await agent.initialize(1, client_capabilities=ClientCapabilities(
+        field_meta={"boxAgentDisplayUpdates": {"version": 1}},
+    ))
 
 
 def acp_params(params):

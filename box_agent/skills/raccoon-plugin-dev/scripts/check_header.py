@@ -17,6 +17,30 @@ def check_copy(copy, label):
             raise ValueError(f"{label}.{field} 需为非空纯文本，不含控制字符，最多 {limit} 个 UTF-16 单元。")
 
 
+def read_header(product):
+    if "ui" not in product:
+        return product["conversationHeader"]
+    ui = product["ui"]
+    if type(ui.get("version")) is not int or ui["version"] != 1 or len(ui["entries"]) > 32:
+        raise ValueError("需要 ui.version 为 1，entries 最多 32 项。")
+    [item] = [row for row in ui["entries"] if row["placement"] == "header"]
+    header = {k: v for k, v in item.items() if k != "placement"}
+    order = header.pop("order", 0)
+    if type(order) is not int or abs(order) > 1000:
+        raise ValueError("order 需要 -1000 至 1000 的整数。")
+    if isinstance(header.get("title"), dict) or isinstance(header.get("content"), dict):
+        if "locales" in header:
+            raise ValueError("多语言对象不能同时提供 locales。")
+        texts = {}
+        for field in ("title", "content"):
+            value = header[field]
+            texts[field] = value if isinstance(value, dict) else {"zh": value}
+            header[field] = texts[field]["zh"]
+        languages = set(texts["title"]) | set(texts["content"])
+        header["locales"] = {key: {k: v.get(key, v["zh"]) for k, v in texts.items()} for key in languages}
+    return header
+
+
 def check(header):
     if not isinstance(header, dict):
         raise ValueError("conversationHeader 应为对象。")
@@ -53,7 +77,7 @@ if __name__ == "__main__":
     args = parser.parse_args()
     try:
         manifest = json.loads((args.directory / "plugin.json").read_text(encoding="utf-8"))
-        check(manifest["extensions"]["com.raccoon"]["conversationHeader"])
-    except (OSError, ValueError, TypeError, KeyError) as exc:
+        check(read_header(manifest["extensions"]["com.raccoon"]))
+    except (OSError, ValueError, TypeError, KeyError, AttributeError) as exc:
         parser.error(f"请检查 plugin.json 的标题栏声明。{exc}")
     print("标题栏字段检查通过。请在客户端核对显示和读数。")

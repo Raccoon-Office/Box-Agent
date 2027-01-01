@@ -351,6 +351,8 @@ def _apply_surface_message(
 
     message._surface_seq = seq
     message._image_ids = _message_image_ids(data)
+    if event["type"] == "assistant/message":
+        message.response_incomplete = data.get("responseIncomplete") is True
     node = (seq, message)
     operation = event.get("surfaceOp")
     if operation == "append":
@@ -533,6 +535,25 @@ class SessionLog:
         """Read one request reservation without copying the session history."""
         return next((dict(event["data"]) for event in self._events
                      if event["type"] == "turn/binding" and event["data"].get("turn_id") == turn_id), None)
+
+    def code_assistant_receipt(self, turn_id: str) -> dict[str, Any] | None:
+        """Find a pre-input dispatch even if its user/message never committed."""
+        if self._closed or self._failed:
+            raise SessionLogDurabilityError("session log unavailable")
+        for event in reversed(self._events):
+            if event["data"].get("turn_id") != turn_id:
+                continue
+            if event["type"] == "turn/binding":
+                break
+            if event["type"] != "input/code_assistant":
+                continue
+            if event["seq"] >= self._durable_event_count:
+                raise SessionLogDurabilityError("code assistant receipt not committed")
+            # Neither replay a discarded reply nor reuse its turn for a new dispatch.
+            if "history/revise" in self._event_types and not any(e is event for e in self._active_events()):
+                raise ValueError("TURN_ALREADY_ACCEPTED")
+            return deepcopy(event["data"])
+        return None
 
     def has_committed_input(self, input_id: str) -> bool:
         # A retry may arrive on the ACP loop while the writer is inside fsync.
@@ -1122,6 +1143,8 @@ class SessionLog:
             self.append("input/contract", {"schemaVersion": 1})
         if pending is not None:
             data.update(deepcopy(pending[1]))
+        if event_type == "assistant/message" and message.response_incomplete:
+            data["responseIncomplete"] = True
         # A copied projection still owns the same image occurrences. Carry
         # their existing metadata when compaction or a whole-surface rewrite
         # appends the copy without explicit per-message edit metadata.
@@ -1633,6 +1656,7 @@ class SessionLog:
             raise SessionLogRevisionCorrupted("invalid history revision") from exc
 
     def replay(self, *, through_seq: int | None = None) -> SessionProjection:
+        from .kernel.stream_controller import StreamInterruptionRecovery
         from .session_history import legacy_device_wake_id
 
         surface: list[tuple[int, Message]] = []
@@ -1644,10 +1668,26 @@ class SessionLog:
         model_round = 0
         latest_image_request: tuple[int, list[str], list[str]] | None = None
         compaction_format = None
+        pending_reply: tuple[int, Message] | None = None
         for event in self._active_events(through_seq=through_seq):
             event_type = event.get("type")
             data = event["data"]
             compaction_format = _compaction_format(event, compaction_format)
+            # Older writers saved partial thinking as an ordinary reply. Infer
+            # interruption only within this request, never from a user's text.
+            if pending_reply is not None:
+                turn, reply = pending_reply
+                if (event_type == "user/message" and data.get("source") == "runtime"
+                        and data.get("content") == StreamInterruptionRecovery.NOTICE):
+                    reply.response_incomplete = True
+                elif event_type == "turn/end" and data.get("turn") == turn:
+                    reason = data.get("reason")
+                    if isinstance(reason, dict) and reason.get("kind") in ("interrupted", "max_tokens"):
+                        reply.response_incomplete = True
+                if event_type in _SURFACE_MESSAGE_TYPES or event_type in (
+                    "turn/start", "turn/end", "step/start", "request/header", "surface/reset",
+                ):
+                    pending_reply = None
             if event_type == "surface/reset":
                 surface.clear()
                 images.clear()
@@ -1765,6 +1805,8 @@ class SessionLog:
             if event_type in _SURFACE_MESSAGE_TYPES:
                 message = _apply_surface_message(surface, event, compaction_format=compaction_format)
                 _restore_context_usage(message, data.get("contextUsage"))
+                if message.is_thinking_only and not message.response_incomplete:
+                    pending_reply = (data.get("turn"), message)
         messages = [message for _, message in surface
                     if not legacy_device_wake_id(message.source, message.input_facts)]
         latest_snapshot_seen = False

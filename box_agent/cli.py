@@ -20,7 +20,6 @@ import platform
 import shutil
 import subprocess
 import sys
-import threading
 from collections.abc import Iterator, Mapping
 from contextlib import ExitStack, contextmanager
 from datetime import datetime
@@ -53,6 +52,7 @@ from box_agent.agent_runtime import (
     build_permission_engine,
 )
 from box_agent.cli_renderer import Colors
+from box_agent.cli_input import watch_escape
 from box_agent.agent import (
     Agent,
     GoalState,
@@ -429,6 +429,7 @@ def _config_summary(config: Config, config_path: Path, show_secrets: bool = Fals
             "enable_bash": config.tools.enable_bash,
             "enable_todo": config.tools.enable_todo,
             "enable_sub_agent": config.tools.enable_sub_agent,
+            "codex_acp_path": config.tools.codex_acp_path,
             "bash_default_timeout_seconds": config.tools.bash_default_timeout_seconds,
             "allow_full_access": config.tools.allow_full_access,
             "enable_skills": config.tools.enable_skills,
@@ -502,6 +503,8 @@ def _print_config_summary(summary: dict[str, Any]) -> None:
     )
     print(f"  todo              : {tools['enable_todo']}")
     print(f"  sub_agent         : {tools['enable_sub_agent']}")
+    if tools["codex_acp_path"]:
+        print(f"  codex_acp_path    : {tools['codex_acp_path']}")
     print(f"  skills            : {tools['enable_skills']} ({tools['skills_dir']})")
     print(f"  mcp               : {tools['enable_mcp']} ({tools['mcp_config_path']})")
     print(f"  allow_full_access : {tools['allow_full_access']}")
@@ -1440,8 +1443,13 @@ def cmd_config(
         key, raw_value = set_pair
         old_text: str | None = None
         try:
-            data = _load_config_yaml(config_path)
             yaml_parts = _normalize_config_path(key)
+            if yaml_parts == ["tools", "codex_acp_path"] and not Config.is_profile_config(config_path):
+                return _config_exit_error(
+                    "Set tools.codex_acp_path in your user profile. Run outside the development "
+                    "directory or set BOX_AGENT_HOME to your profile directory.", json_output,
+                )
+            data = _load_config_yaml(config_path)
             if yaml_parts == ["tool_limits", "web_search", "batch_size"]:
                 raise ValueError(f"{key} is retired. Web searches have no per-response cap.")
             if ".".join(yaml_parts) in {
@@ -1457,6 +1465,8 @@ def cmd_config(
                 encoding="utf-8",
             )
             updated = Config.from_yaml(config_path)
+            if yaml_parts == ["tools", "codex_acp_path"] and value is not None and not updated.tools.codex_acp_path:
+                raise ValueError("Use an absolute path to codex-acp, or null to disable it.")
             if yaml_parts[:2] == ["plugins", "self_evolve"]:
                 self_evolve_defaults(updated)
         except Exception as e:
@@ -2893,92 +2903,33 @@ async def run_agent(
                     # Reset the shared session cancellation flag for this user turn.
                     agent_session.cancelled = False
 
-                    esc_listener_stop = threading.Event()
-                    esc_cancelled = [False]
+                    def cancel_turn() -> None:
+                        print(f"\n{Colors.BRIGHT_YELLOW}⏹️  Esc pressed, cancelling...{Colors.RESET}")
+                        agent_session.request_cancel()
 
-                    def esc_key_listener():
-                        """Listen for Esc key in a separate thread."""
-                        if platform.system() == "Windows":
-                            try:
-                                import msvcrt
-
-                                while not esc_listener_stop.is_set():
-                                    if msvcrt.kbhit():
-                                        char = msvcrt.getch()
-                                        if char == b"\x1b":  # Esc
-                                            print(f"\n{Colors.BRIGHT_YELLOW}⏹️  Esc pressed, cancelling...{Colors.RESET}")
-                                            esc_cancelled[0] = True
-                                            break
-                                    esc_listener_stop.wait(0.05)
-                            except Exception:
-                                pass
-                            return
-
-                        # Unix/macOS
-                        try:
-                            import select
-                            import termios
-                            import tty
-
-                            fd = sys.stdin.fileno()
-                            old_settings = termios.tcgetattr(fd)
-
-                            try:
-                                tty.setcbreak(fd)
-                                while not esc_listener_stop.is_set():
-                                    rlist, _, _ = select.select([sys.stdin], [], [], 0.05)
-                                    if rlist:
-                                        char = sys.stdin.read(1)
-                                        if char == "\x1b":  # Esc
-                                            print(f"\n{Colors.BRIGHT_YELLOW}⏹️  Esc pressed, cancelling...{Colors.RESET}")
-                                            esc_cancelled[0] = True
-                                            break
-                            finally:
-                                termios.tcsetattr(fd, termios.TCSADRAIN, old_settings)
-                        except Exception:
-                            pass
-
-                    esc_thread = threading.Thread(target=esc_key_listener, daemon=True)
-                    esc_thread.start()
-
+                    # Do not consume piped messages while the agent runs.
+                    terminal = session.input if sys.stdin and sys.stdin.isatty() else None
                     try:
-                        with _cli_traced_turn(
+                        with watch_escape(terminal, cancel_turn), _cli_traced_turn(
                             trace_writer, content=user_input,
                             desktop=agent_session.config.agent.memory_backend_type == "desktop",
                         ) as traced_turn:
-                            agent_task = asyncio.create_task(
-                                _run_session_turn(
-                                    agent_session,
-                                    user_message=user_input,
-                                    session_id=logical_session_id,
-                                    turn_id=traced_turn.turn_id,
-                                    force_plan_start=agent_session.force_plan_start,
-                                    current_turn_text=user_input,
-                                )
+                            force_plan_start = agent_session.force_plan_start
+                            agent_session.force_plan_start = False
+                            traced_turn.content = await _run_session_turn(
+                                agent_session,
+                                user_message=user_input,
+                                session_id=logical_session_id,
+                                turn_id=traced_turn.turn_id,
+                                force_plan_start=force_plan_start,
+                                current_turn_text=user_input,
                             )
-                            try:
-                                agent_session.force_plan_start = False
-
-                                while not agent_task.done():
-                                    if esc_cancelled[0] and agent_session.run_handle.is_active:
-                                        await agent_session.run_handle.cancel()
-                                    await asyncio.sleep(0.1)
-
-                                traced_turn.content = agent_task.result()
-                                traced_turn.stop_reason = agent.last_stop_reason
-                            finally:
-                                # The child inherits this trace context: settle it before
-                                # closing the turn or returning to the next CLI prompt.
-                                if not agent_task.done():
-                                    agent_task.cancel()
-                                    await asyncio.gather(agent_task, return_exceptions=True)
+                            traced_turn.stop_reason = agent.last_stop_reason
 
                     except asyncio.CancelledError:
                         print(f"\n{Colors.BRIGHT_YELLOW}⚠️  Agent execution cancelled{Colors.RESET}")
                     finally:
                         agent_session.cancelled = False
-                        esc_listener_stop.set()
-                        esc_thread.join(timeout=0.2)
                         _save_cli_goal()
 
                     # Visual separation

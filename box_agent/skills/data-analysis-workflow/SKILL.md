@@ -21,6 +21,8 @@ metadata:
 
 ## 核对并交付
 
-- 保存 .xlsx 后先用 `verify_excel`，等结果回来再决定是否缺证据，勿并行安排另一套检查。从原始 CSV/TSV 生成公式表时，一次传入 `source`、`sheet`、`key`、`rules`，有汇总就加 `summary`（`sheet`、`by`、`sum`，有图加 `chart`），有说明页加 `text_sheet`。仅追加内容时传 `preserve` 指向原工作簿，直接查看 `added_formulas`。只传路径只能核对结构。参数示例和工具未覆盖的检查见 `references/verification.md`。
+- 从 CSV/TSV 新建公式表时，明细保留原始列名，公式列另取名，汇总表沿用明细的分组列和求和列名。按用户要求改名时，仍用原件和最终工作簿，只在工具支持相应字段时按列名映射传 `header_map`（如 `{"id":"编号"}`），汇总表单独传 `summary.header_map`，不用改名副本。工具不支持映射时，按实际表头单独核对原始行、汇总和图表引用。
+- 保存 .xlsx 后优先用 `verify_excel`，只传当前工具支持的字段。旧版 Agent 没有此工具时，运行 `"$BOX_AGENT_PYTHON" "scripts/validate_xlsx.py" "实际文件.xlsx"`，按源数据核对数值用 `--expect checks.json`，仅追加时用 `--preserve 原文件.xlsx`。等结果回来再决定是否缺证据，勿并行安排另一套检查。
+- 使用 `verify_excel` 按原始列名逐行核对 CSV/TSV 时，一次传入 `source`、`sheet`、`key`、`rules`。有汇总就加 `summary`（`sheet` 为汇总表，`by` 用原始列，`sum` 只选 `rules` 中的计算列，有图加 `chart` 指向其中一列），有说明页加 `text_sheet`。仅追加内容时传 `preserve` 指向原工作簿，直接查看 `added_formulas`。只传路径时，按返回的 `formula_check` 确认是否重算，不能据此认定业务逻辑正确。无法用规则表达的业务条件需另行核对。参数示例和工具未覆盖的检查见 `references/verification.md`。
 - 对照原题看 `acceptance.verified`。原生图表看系列和引用，PDF 分页或裁切不能证明工作簿有错。`text_key_facts` 是实际编号的原始输入和规则结果，按编号核对说明中的数字。图表有误时按 `expected` 修正对应引用，再检查新版本。提取结果按来源核对条数、编号和顺序。
-- 检查失败时，先区分数据不符和检查方法出错。自选检查有误且原题已有证据时，舍弃该检查并交付。缺哪项只补哪项。用户未要求时不补缓存、截图、改表演示或第二套验证脚本。工具不可用时可用 `scripts/validate_xlsx.py`，明确要求写入缓存时用 [recalc.py](recalc.py)。如实说明未核实的部分。
+- 检查失败时，先区分数据不符和检查方法出错。自选检查有误且原题已有证据时，舍弃该检查并交付。缺哪项只补哪项。用户未要求时不补缓存、截图、改表演示或第二套验证脚本。明确要求写入缓存时用 [recalc.py](recalc.py)。如实说明未核实的部分。

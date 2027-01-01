@@ -180,6 +180,8 @@ class LogReader:
                            "closed_at": event.get("time", 0),
                            "closure_id": digest(header["id"], active, event["seq"], data),
                            "end_reason": data.get("reason", {})}
+                    if owned and "request_session_id" in ownership:
+                        job["request_session_id"] = ownership["request_session_id"]
                     if ownership.get("analytics_route"):
                         job["analytics_route"] = ownership["analytics_route"]
                     target = prompt if deferred else turns

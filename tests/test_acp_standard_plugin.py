@@ -11,6 +11,7 @@ from acp import PROTOCOL_VERSION
 
 from box_agent.acp import BoxACPAgent
 from box_agent.config import AgentConfig, Config, LLMConfig, MCPConfig, ToolsConfig
+from box_agent.plugins import installed
 from box_agent.schema import StreamEvent
 from box_agent.tools import mcp_loader
 from tests import test_standard_plugin_mcp_reconcile as plugins
@@ -22,6 +23,72 @@ from tests.test_browser_target_stdio import read_response, wait_for_file
 
 
 profile = plugins.profile  # Use the same isolated projection and cleanup at the ACP boundary.
+
+
+@pytest.mark.parametrize("remove", [False, True])
+@pytest.mark.parametrize("scope", ["scoped", "all", "mixed"])
+async def test_local_plugin_edit_during_final_answer_does_not_request_another_reply(
+    profile, monkeypatch, remove, scope,
+):
+    primary, _ = profile
+    home = primary.parent
+    monkeypatch.setenv("BOX_AGENT_STANDARD_PLUGIN_ROOT", str(home / "plugins"))
+    source = plugins.ECHO.parent
+    digest = installed.preview_install(home, source)["digest"]
+    row = installed.install(home, source, digest, activate=True) if remove else None
+    plugins.write_servers(primary, {"peer": plugins.SERVER})
+    tools = await asyncio.wait_for(mcp_loader.load_mcp_tools_async(str(primary)), 10)
+    invocation = call("mcp__peer__echo", {"text": "once"}, 0)
+    requests = []
+    changes = []
+    updates = []
+
+    class Model:
+        async def generate_stream(self, messages, tools=None, **kwargs):
+            requests.append([m.content for m in messages if m.role == "tool"])
+            updates.extend(m.content for m in messages
+                           if m.source == "runtime" and "[MCP runtime update]" in str(m.content))
+            if len(requests) == 1:
+                yield StreamEvent(type="finish", finish_reason="tool_calls", tool_calls=[invocation])
+                return
+            yield StreamEvent(type="text", delta="done")
+            if len(requests) == 2:
+                # This turn already used MCP. An injected status here would reopen the reply.
+                if row is not None:
+                    installed.set_enabled(home, "standard-echo", False, row["digest"], activation=row["activation"])
+                    installed.uninstall(home, "standard-echo", row["digest"])
+                else:
+                    installed.install(home, source, digest, activate=True)
+                if scope == "mixed":
+                    plugins.write_servers(primary, {"peer": plugins.SERVER, "ordinary": plugins.SERVER})
+                params = {"source": "standard-plugin", "serverNames": ["standard-echo"]} if scope == "scoped" else {}
+                changes.append(await host.ext_method("mcp/reconcile", params))
+            yield StreamEvent(type="finish", finish_reason="stop")
+
+    config = Config(
+        llm=LLMConfig(api_key="fixture"),
+        agent=AgentConfig(workspace_dir=str(home), enable_memory=False, tool_interface_version=1, max_steps=4),
+        tools=ToolsConfig(enable_sub_agent=False, mcp=MCPConfig(deferred_loading_enabled=False)),
+    )
+    callbacks = Connection()
+    host = BoxACPAgent(callbacks, config, Model(), tools, "system")
+    try:
+        async with wire(host, callbacks) as client:
+            await client.initialize(protocol_version=PROTOCOL_VERSION)
+            session = await client.new_session(str(home))
+            reply = await asyncio.wait_for(client.prompt(session.session_id, [{"type": "text", "text": "Echo"}]), 10)
+            assert reply.stop_reason == "end_turn" and reply.field_meta["ok"], reply
+            assert len(changes) == 1 and changes[0]["success"] and changes[0]["results"], changes
+            assert all("_localPluginEdit" not in item for item in changes[0]["results"])
+            assert bool(mcp_loader.get_mcp_tools_for_server("standard-echo")) == (not remove)
+            if scope == "mixed":
+                assert len(updates) == 1 and "Server 'ordinary' is connected" in updates[0], updates
+                assert requests == [[], ["once"], ["once"]]
+            else:
+                assert requests == [[], ["once"]]
+                assert not updates
+    finally:
+        await host.aclose()
 
 
 @pytest.mark.parametrize("method", ["reconnect", "disconnect"])

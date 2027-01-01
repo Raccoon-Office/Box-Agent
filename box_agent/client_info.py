@@ -74,6 +74,15 @@ def should_attach_client_headers(url: str) -> bool:
     )
 
 
+async def strip_external_llm_headers(request: httpx.Request) -> None:
+    """HTTPX copies custom headers on redirects. Recheck each actual destination."""
+    if should_attach_client_headers(str(request.url)):
+        return
+    for name in list(request.headers):
+        if name.startswith(("x-raccoon-", "x-client-")) or name in {"x-org-code", "x-api-key"}:
+            del request.headers[name]
+
+
 def _clean_header_value(value: Any) -> str:
     if not isinstance(value, str):
         return ""

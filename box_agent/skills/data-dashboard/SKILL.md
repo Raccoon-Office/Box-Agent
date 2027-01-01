@@ -1,44 +1,32 @@
 ---
 name: data-dashboard
-description: 生成单文件 HTML 数据看板。触发：用户要把数据/分析结果做成网页、dashboard、可视化报告、management demo。
-keywords: [dashboard, 数据看板, 看板, 仪表盘, demo, 可视化报告, html报告, management demo, 数据可视化]
+description: 将数据、指标或分析结果做成 HTML 经营看板、交互式报表或可视化报告。负责指标口径、图表选择、筛选联动和离线交付。
+keywords: [dashboard, 数据看板, 经营看板, 看板, 仪表盘, 交互式报表, 可视化报告, html报告, management demo, 数据可视化]
 ---
 
-# Data Dashboard Skill
+# HTML 数据看板与报告
 
-## 0. 何时触发
+用于以数据分析、比较、筛选或图表为核心的网页。普通网页、菜单和活动邀请使用 html-templates。不要因为交付 HTML 或内容里有数字就套用看板。
 
-满足任一即走本规范：
-
-- 用户要求把数据 / 表格 / 分析结果"做成网页 / dashboard / 看板 / 报告 / demo"。
-- 产物以 `.html` 形式交付。
-- 用户提到"可视化"、"图表"、"BI"、"管理层看的"。
-
-### 0.1 规模、交付顺序与内容验收
+## 规模、交付顺序与内容验收
 
 - 默认由一个 Agent 生成紧凑报告，用单页分组与锚点导航承载相关内容；只有内容确需独立浏览时才拆页。用户明确要求的页数与结构优先，不要把每项验收要求都扩成一个页面，也不要为了并行而增加页面。
 - 同时要求 XLSX、Markdown 等交付物时，先完成共享数据计算，生成并校验这些核心交付物，再生成 HTML；所有格式复用同一份计算结果，避免看板生成与视觉微调阻塞其余交付。
 - 生成前逐项建立“用户要求 → 计算或校验结果 → 交付物中的工作表/列/章节”对应关系，结束前检查最终可见内容。数据只存在于中间 JSON、隐藏 JS 数据或最终总结中，不算已在用户指定的交付物中展示。
 - 比较基准与当前预测、多个情景或多个方案时，逐项交付用户要求的每套指标；例如要求两套关键路径、总时差和目标余量，不能只在最终表格展示预测总时差。
 
-## 1. 非协商铁律（违反即重做）
+## 1. 先确定问题和计算口径
 
-1. **单文件自包含**：CSS / JS / 数据全部 inline。禁止外链 PNG/JPG。
-2. **图表 = ECharts**。所有图表用 ECharts 5.x 渲染，CDN 引入。**禁止** `matplotlib` / `pandas.plot` 出 PNG，**禁止** `pandas.DataFrame.to_html()` 原样输出（识别特征：`class="dataframe"`）。
-3. **不要复杂图就硬上 ECharts，但简单图也不要回退到 Chart.js**——统一栈，便于主题一致。
-4. **无后端**。数据 inline 为 JS 常量，离线可双击打开。
-5. **响应式**：桌面 / 平板 / 手机三档断点都不能裂。
-6. 数字格式化必须本地化：千分位、百分比 1 位小数、货币缩写（K/M/B）、时长人类化。
+默认用一张连续的报表。把比较对象排成行、同口径数字对齐成列；需要图形时可把短条放进对应行。不要把合计、目标、差额、说明逐个包成卡片。页面已经有表格时，避免旁边再画一组只重复表格内容的图。
 
-## 2. 技术栈
+- 先回答读者的关键问题，再给出支持判断的数字。比较对象少时用对齐的数字、表格或直接标数的条形图。趋势看时间序列，差异看同尺度对比，只有需要精读时才附明细。按需参考 `references/design-spec.md`。
+- 用同一份源数据和一个计算函数驱动当前筛选下的标题、结论、总计、图表和表格。明确差额方向、分母、单位和阈值。先合计再算达成率，分母为零标明不可计算。区分百分比与百分点。不得猜测因果、统计显著性或不存在的日期。
+- 交互变化时从同一状态重新渲染所有相关内容。标题可用固定主题；含数值或判断的标题必须随状态更新，不手写第二份结论。保留用户指定精度，默认千分位、百分比一位小数。
 
-| 用途 | 选型 |
-|---|---|
-| 图表 | ECharts 5.5+ via `cdn.jsdelivr.net/npm/echarts@5/dist/echarts.min.js` |
-| 框架 | 无，vanilla JS |
-| 字体 | 项目字体优先，其次随包字体，最后用系统栈：`-apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft YaHei", sans-serif` |
-| 图标 | inline SVG 或 Unicode；不引图标字体库 |
-| 数据 | 全量 inline `const D = {...}`，按页 key 组织 |
+## 2. 交付方式
+
+- 默认交付单文件，内联 CSS、数据和脚本，无需后端。离线时避免外链、在线字体与 CDN。简单图用语义 HTML、CSS 或内联 SVG，保留可直接读取的数值。复杂交互图优先 ECharts 5.x，离线时使用已有的可分发本地库并内联，保留许可。没有本地库时用原生图表或表格表达可交付部分，说明未满足项。不要全盘搜索、临时安装或用静态截图顶替交互。
+- 使用项目字体、随包字体或系统中文字体。桌面、平板、手机均可读。不要直接输出 pandas 默认表格。
 
 ### 2.1 大文件落盘契约
 
@@ -51,33 +39,11 @@ keywords: [dashboard, 数据看板, 看板, 仪表盘, demo, 可视化报告, ht
 - `bash` 可以执行短小的目录准备、合并脚本和校验命令，但页面正文必须来自分块文件
   写入，或来自已经落盘的 fragments / template 文件。
 
-## 3. 架构骨架（每次都用这个）
+## 3. 按规模选择结构
 
-> 📦 **完整可运行骨架见 `assets/template.html`**——200 行左右的脚手架，已包含 ECharts CDN、主题注册占位、路由懒渲染、`fmt/ui` 工具完整版、`D = {}` / `renderers = {}` 空对象。新任务复制该模板，填数据 + 写 renderer 即可。
+单页直接写紧凑的 HTML，按内容组织标题、比较和明细，不要求侧栏、概览图、固定数量的指标或独立总结区。
 
-```
-┌─ <head>  meta + 主题 CSS 变量 + ECharts CDN
-├─ <body>
-│   ├─ .sidebar    侧边栏导航（多页时）
-│   ├─ .main
-│   │   ├─ .page#page-P1.active   首屏：洞察总结
-│   │   ├─ .page#page-P2          ...
-│   │   └─ .page#page-PN
-│   └─ .footnote   数据口径 / 模拟数据声明
-└─ <script>
-    const D = { P1:{...}, P2:{...} };       // 数据
-    const theme = {...};                    // ECharts 全局主题
-    const fmt = {...};                      // 格式化工具
-    const ui  = { mkKPI, mkTable, mkFunnel };// 通用 DOM 组件
-    const renderers = { P1:()=>{}, ... };   // 每页渲染器
-    showPage('P1');                         // 路由 + 懒渲染
-```
-
-**关键模式**：
-
-- **ECharts 实例缓存**：`charts[id] = echarts.init(dom)`，在 `window.resize` 时统一 `charts[id].resize()`。
-- **renderer 是纯函数**：只读 `D[id]`，只写 `#page-{id}` 子树，不互相依赖。
-- **首页强制是"洞察总结"**：3-6 条 bullet + 核心 KPI + 一张总览图。让人 5 秒看完结论。
+多页可复用 `assets/template.html` 的导航、格式化工具、按页渲染与图表缓存。每页只读 `D[id]`、写自己的 `#page-{id}`。模板含在线 ECharts 示例，仅适用于允许联网的成品。离线合并前先在模板副本内替换为本地内联脚本；不用 ECharts 时去掉外链和示例图，保留合并标记。合并时传入处理好的模板路径。
 
 ### 3.1 大看板分片模式（5+ 页时启用）
 
@@ -87,7 +53,7 @@ keywords: [dashboard, 数据看板, 看板, 仪表盘, demo, 可视化报告, ht
 - 每页的图表、数据和 DOM 都能以 `P1`、`P2` 等页面 ID 隔离；
 - 并行生成的收益明确高于子 Agent 启动、重复读取上下文、等待与合并成本。
 
-不要把多个子 Agent 指向同一个 `dashboard.html`。父 Agent 先串行确定页面、数据口径、主题 token、导航和共享交互；再让 **2–3 个**子 Agent 并行写各自独占的 `drafts/P*.json`。在每个委派的 `task` 中写明唯一的 fragment 输出路径。父 Agent 不得把 fragment 正文读回后用模型拼接，而应运行 `scripts/merge_dashboard_fragments.js` 生成唯一的最终 HTML。
+不要把多个子 Agent 指向同一个 `dashboard.html`。父 Agent 先串行确定页面、数据口径、主题 token、导航和共享交互；再让 **2–3 个**子 Agent 并行写各自独占的 `drafts/P*.json`。在每个委派的 `task` 中写明唯一的 fragment 输出路径。只传当前工具支持的字段。若旧版工具提供 `write_scope`，还须把该文件相对会话目录的路径放入 `write_scope`，每个子任务只授权自己的一个文件。父 Agent 不得把 fragment 正文读回后用模型拼接，而应运行 `scripts/merge_dashboard_fragments.js` 生成唯一的最终 HTML。
 
 父 Agent 先写 `drafts/dashboard-contract.json`：
 
@@ -135,7 +101,7 @@ ${BOX_AGENT_NODE:-node} "$DATA_DASHBOARD_SKILL_DIR/scripts/merge_dashboard_fragm
 
 核心功能通过后停止扩页与改风格；字体、留白、标签位置等非阻塞视觉微调最多两轮，仍有不足就保留可用产物并说明限制。语法错误、用户要求的图表不显示、内容缺失或数据不一致必须修复或明确报告缺口，不能按视觉微调跳过。
 
-## 4. ECharts 用法约定
+## 4. 使用 ECharts 时
 
 - 若会话提供 BOX_AGENT_PROJECT_FONTS，用托管 Python 运行该脚本的 --css --text-file <可见文字清单>，
   把生成的 CSS 放进模板的 project-fonts 样式块。清单包含坐标轴分类、图例、提示和格式化后会出现的中文。
@@ -144,65 +110,19 @@ ${BOX_AGENT_NODE:-node} "$DATA_DASHBOARD_SKILL_DIR/scripts/merge_dashboard_fragm
 - 注册主题：`echarts.registerTheme('app', themeObj)`，所有 `echarts.init(dom, 'app')`。主题统一了背景、坐标轴、tooltip、palette。
 - **每张图必给**：`title.text`（图名）、`tooltip`（hover 详情）、`grid` 留白（top/bottom/left/right ≥ 40）。
 - **palette 不超过 8 色**，按数据语义映射（正向 / 负向 / 中性 / 高亮）。
-- **复杂图保留给 ECharts 独家能力**：桑基（sankey）、关系（graph）、地图（map）、漏斗（funnel）、热力（heatmap）、雷达（radar）、treemap、parallel。
+- **适合用 ECharts 的复杂图**：桑基（sankey）、关系（graph）、地图（map）、漏斗（funnel）、热力（heatmap）、雷达（radar）、treemap、parallel。
 - 漏斗：优先用 `series.type='funnel'`；如果想要"宽度按值缩放 + 步骤转化率标注"的横向漏斗，可以用 `series.type='bar'` + `yAxis.type='category'` + 自定义 label。
 - 图表容器：固定高度 `height: 320px`（KPI 行）/ `420px`（主图）。不要用 `height: auto` 否则 ECharts 报 0 size 警告。
 
-## 5. 通用工具（每次都内置）
+## 5. 排版
 
-```js
-// 数字
-const fmt = {
-  num: n => n.toLocaleString('zh-CN'),
-  pct: (n, d=1) => (n*100).toFixed(d)+'%',
-  money: (n, cur='¥') => cur + n.toLocaleString('zh-CN'),
-  short: n => n>=1e8 ? (n/1e8).toFixed(1)+'亿'
-            : n>=1e4 ? (n/1e4).toFixed(1)+'万'
-            : n.toLocaleString('zh-CN'),
-  sec: s => `${Math.floor(s/60)}分${s%60}秒`,
-};
+自主设计时复用 `visual-design`，尚未读取时按名调用 `get_skill(skill_name="visual-design")`。有品牌或现有页面就沿用。需要额外的网页布局建议时按需调用 `get_skill(skill_name="html-templates")`，已读取则直接复用，跳过模板匹配。不为参考不可用中断制作。
 
-// DOM 组件
-const ui = {
-  kpi: (label, value, delta) => `<div class="kpi">...</div>`,
-  table: (headers, rows) => `<table class="t">...</table>`,
-  insight: (title, items) => `<div class="insight">...</div>`,
-};
-```
+让同类数字共用基线，用字重、列距和单位区分主次。用户未另行指定时，指标、结论和图表区域共用页面底色，容器采用 `background:transparent; border:0; border-radius:0; box-shadow:none`。按需在行组之间加细分隔线，去掉彩色侧边框和装饰短线。保留有明确含义的阈值线、选中状态和焦点。表格数字右对齐，系列含义在切换后保持一致。
 
-## 6. 视觉与设计规范
+## 6. 在同一次预览中核对
 
-> ⚠️ **设计规范在 `references/design-spec.md` 中维护。开始渲染前必须完整读取它**，并把里面的 token 翻译为 `:root { --token: value }` CSS 变量与组件样式；ECharts palette 注册为主题 color 字段。全文件只用变量，不写硬编码色值。
-> 如果 design-spec.md 已填写某条目，**完全以它为准**，不要叠加下方兜底规则——避免与设计语言冲突（例如 spec 明确"不用阴影"时，兜底里的"软阴影"必须丢弃）。
-
-**兜底规则（仅当 design-spec.md 对应段落为空白时启用）：**
-
-- 用 8-12 个 CSS 变量收口色彩与间距，禁止散落的 `#xxx` 硬编码。
-- 信息密度：metric grid 用 `repeat(auto-fill, minmax(200px, 1fr))`。
-- 数字字符等宽：`font-variant-numeric: tabular-nums`，表格数字列右对齐。
-- 留白比对比更重要：section 间距 ≥ 24px，卡内 padding ≥ 16px。
-
-## 7. 反模式
-
-- ❌ 浅色 + 默认字体 + Bootstrap 卡片的"通用 AI 感"
-- ❌ 内容很长却无锚点导航、无分组
-- ❌ 外链 PNG / matplotlib 出图
-- ❌ pandas `to_html()` 直接拼字符串
-- ❌ Chart.js 与 ECharts 混用
-- ❌ 主题色硬编码在 30 个地方
-- ❌ 没有 tooltip / 没有图名 / 没有口径说明的"裸图"
-- ❌ 移动端裂版、表格横向溢出
-- ❌ 数字未格式化（`28500000` 而非 `2,850 万` / `¥28.5M`）
-
-## 8. 交付前 checklist
-
-- [ ] 用户要求与最终工作表/列/章节逐项对应，所有指定格式齐全
-- [ ] 多情景的每套必需指标均可见，跨交付物数据与日期口径一致
-- [ ] renderer 与合并后内联脚本语法检查通过，图表数据点/任务条及关键标注已核对
-- [ ] 单文件 < 2MB，双击可开
-- [ ] 移动端宽度 375px 不裂
-- [ ] 所有 ECharts 实例响应 `window.resize`
-- [ ] 所有数字本地化
-- [ ] 每张图有 title + tooltip
-- [ ] 首页 5 秒能读懂核心结论
-- [ ] 如为模拟数据，页面有明显标注
+- 逐项核对用户要求、各情景及所有交付物。按源数据独立复算总计和差额，核对标题中的方向、符号与图表明细。模拟数据要注明。单文件小于 2 MB，双击可打开。
+- 在浏览器实际操作筛选。少量选项逐个切换再切回，检查标题、图表、表格、图例和选中状态是否同步。检查脚本错误、图形数量、标签、单位、空值和离线打开。图表按窗口宽度重绘，交互图检查提示信息。
+- 看桌面、平板和 375px 手机页面。若截图中每个数字、每段结论都被框住，去掉这些容器的底色、描边和圆角，再检查文字裁切与整页横向滚动。可用 `$BOX_AGENT_NODE` 加载 `require(process.env.BOX_AGENT_PLAYWRIGHT_MODULE_PATH || "playwright")`，用 `process.env.BOX_AGENT_PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH` 指定 Chromium。缺少预览时说明未验证项。
+- 功能与数据通过后停止反复调整。只复查有改动的部分，视觉微调最多两轮。遇到未解决的问题保留可用内容，说明具体影响。

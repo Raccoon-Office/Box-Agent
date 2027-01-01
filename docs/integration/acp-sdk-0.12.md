@@ -28,6 +28,61 @@ SDK 包版本与 ACP 线协议版本是两回事：`initialize.protocolVersion` 
   当界面与 Agent 不在同一机器时，本地 `file://` 不会自动成为云电脑可读文件；
   下一阶段须先准备 Agent 可读资源，再发送引用。
 
+## 展示事件协商
+
+每个 ACP 连接在 `initialize` 时协商一次。普通客户端可直接启动 `box-agent-acp`。正文、思考、真实工具的开始与成功或失败结果、权限请求、取消和历史回放沿用原协议。额外的展示通知也借用 `tool_call_update`，但可能没有对应的工具开始事件，或在真实工具完成后追加。只向支持该约定的客户端发送这些通知。
+
+需要展示通知的客户端按 [ACP 自定义能力约定](https://agentclientprotocol.com/protocol/v1/extensibility) 发送以下参数。
+
+```json
+{"protocolVersion":1,"clientCapabilities":{"_meta":{"boxAgentDisplayUpdates":{"version":1}}}}
+```
+
+在响应的 `agentCapabilities` 中读取结果。这里的 `version` 是展示扩展版本，`enabled` 表示本连接是否启用。
+
+```json
+{"_meta":{"boxAgentDisplayUpdates":{"version":1,"enabled":true}}}
+```
+
+- 仅接受整数版本 1。显式传 `false`、`{"version":1,"enabled":false}`、未知版本或错误类型都会关闭扩展，连接仍可正常对话。
+- 未声明时默认关闭。兼容现有小浣熊桌面端的两种握手。直连时 `_meta.hostClientInfo` 中的 `platform` 以 `desktop-` 开头且 `channel` 为 `official`。云端会话使用 `clientInfo.name = raccoon-work-desktop` 并携带 `_meta.deviceApprovalRelay = true`。显式声明优先。识别结果只决定展示通知，不授予工具权限。
+- 扩展涵盖模型活动、进度、完整输出、用量、上下文压缩、建议追问、专家团和子代理进度、搜索的附加通知。两种连接均保留[文件交付](../ARTIFACT_PROTOCOL.md)。主任务发送 `artifact`，子任务沿用父工具的 `sub_agent_progress`，保留文件交付（`event=artifact`）和写入回执（`event=tool_result`，带 `fileChangesVersion`）。真实工具结果按原样发送，即使其 `rawOutput.type` 与展示事件同名。建议追问还需开启会话选项 `_meta.followUpSuggestions`。未协商时不会为建议追问额外请求模型。
+- 需要读取 `turn_usage` 等结构化通知的宿主应显式声明。客户端连接旧版 Agent 时若响应缺少该能力，仍按旧版实际发送的事件处理。切换程序后重建 ACP 连接即可，无需迁移会话。详见[事件格式](host-progress-events.md#display-update-negotiation)。
+
+## Python 执行环境
+
+`execute_code` 在独立 Python 进程中运行，需要能启动 `ipykernel`。Python 的选择与展示事件协商无关。建议为每个产品设置[独立的状态目录](../isolated-runtime-profile.md)，避免意外共用登录信息、会话和环境。
+
+### 普通 ACP 客户端
+
+通过 Python 包或源码启动 `box-agent-acp` 时，通常只需配置启动命令。连接和普通对话不会启动 Python 探测。首次调用 `execute_code` 或明确调用 `install_python_packages` 时，按以下顺序选择环境。
+
+1. 优先使用宿主指定的 `BOX_AGENT_SANDBOX_PYTHON`，兼容旧版 `BOX_AGENT_BUNDLED_PYTHON`。只要指定了路径，即使路径失效，也不会触发自动探测。未指定路径时优先使用已预装的 `$BOX_AGENT_HOME/sandbox/venv`。
+2. 复用 `$BOX_AGENT_HOME/sandbox/standalone/venv`。首次使用时，先在常见系统安装目录查找带有 `venv` 和 `ipykernel` 的 Python 3.10 至 3.14，再尝试运行 Box-Agent 的 Python。自动探测跳过工作区、虚拟环境变量和任意 `PATH` 条目。单设 `BOX_AGENT_PYTHON` 只用于 shell。
+3. 用找到的解释器创建专用虚拟环境，通过 `.pth` 文件复用本地已安装的依赖，验证启动模块及 `ipykernel.kernelapp` 可导入后再开放使用。候选失败时继续尝试下一个解释器。已创建的独立环境失效时，保留原目录，改用同级 `venv-recovery`。两个目录都不可用时可显式指定 Python。首次准备不联网、不安装软件包，也不改写系统或宿主环境。仅在明确调用 `install_python_packages` 时才检查安装器。缺少 pip 时，优先使用解释器自带的 `ensurepip`，再尝试常见安装目录中的 uv。独立环境不读取 pip 配置文件或外部安装目标，请通过 `PIP_INDEX_URL`、`PIP_PROXY` 等环境变量传入镜像或代理。打包版继续限制允许安装的包名。准备失败只影响本次安装。已运行的内核继续使用原环境。
+
+如果本机没有可用的内核，或专用目录不可写，本次工具会报告 `RUNTIME_NOT_READY`，会话仍可继续。[打包的 Agent](../PRODUCTION_GUIDE.md) 可执行文件本身不能作为 Python 解释器。仅有基础 Python 时，可选择以下部署方式。
+
+- **产品已有 Python**。启动时将 `BOX_AGENT_SANDBOX_PYTHON` 设为已安装 `ipykernel` 的可执行文件绝对路径。只对该子进程设置，更新后重建连接。
+- **产品希望预装固定版本**。可在安装阶段用仓库锁定的依赖准备专用环境。将 `BOX_AGENT_HOME` 设为该产品新建的绝对目录，再从仓库根目录运行以下命令。若目标环境已存在，应先检查它，无需覆盖。
+
+```bash
+venv="${BOX_AGENT_HOME:?请先设置产品的独立目录}/sandbox/venv"
+test ! -e "$venv" &&
+  UV_PROJECT_ENVIRONMENT="$venv" uv sync --frozen --no-default-groups --extra runtime --no-install-project
+```
+
+使用源码或 Python 包启动时，向 Agent 传入相同的 `BOX_AGENT_HOME` 即可发现这个环境。使用[打包的 Agent](../PRODUCTION_GUIDE.md) 时，显式传入 `BOX_AGENT_SANDBOX_PYTHON`，指向该环境中的 `bin/python`（Windows 为 `Scripts\python.exe`）。构建产物需匹配目标系统和架构。不要把构建机器上的虚拟环境路径写进客户端。
+
+### 由产品管理会话环境
+
+宿主能构造 `session/new` 时，也可在会话级提供环境。声明 Python 运行环境或运行环境回调后，由宿主负责准备。即使返回未就绪，Agent 也不会改用自动探测。小浣熊桌面端和云端会话保留原有流程。
+
+- **启动会话时已就绪**。在 `_meta.envContext.runtimes.python` 传入 `{"ready":true,"path":"/opt/product/python/bin/python","sandboxPath":"/opt/product/python/bin/python"}`。用产品实际路径替换示例，其中 `sandboxPath` 指定执行代码的解释器。
+- **支持按需准备环境**。实现运行环境回调后，在 `_meta.hostCapabilities` 声明 `{"runtimeEnvironment":1}`，检查响应 `_meta.capabilities.runtimeEnvironmentVersions` 包含 `1`。执行前，Agent 通过 `_session/runtime_environment` 查询 `capability=python`、`action=status`。就绪时返回 `{"status":"ready","env":{"BOX_AGENT_SANDBOX_PYTHON":"/opt/product/python/bin/python"}}`。尚未准备好就返回实际状态，安装由宿主按其授权流程处理。
+
+**接入验收**。新建连接，要求调用一次 `execute_code` 执行 `print(6 * 7)`，核对同一工具调用的 `status=completed` 和输出 `42`。若出现 `RUNTIME_NOT_READY`，检查启动进程的环境、专用解释器和宿主返回的状态。`pwd` 成功或对话正常结束都无法证明这次 Python 调用成功。
+
 ## Skill 自进化开关
 
 支持此扩展的 Box-Agent 在 `initialize` 响应的 `_meta.selfEvolve` 中返回协议版本与当前配置的默认值。宿主可据此初始化两个独立开关。旧运行时或插件配置无效时可能缺少该字段，宿主可隐藏开关并继续正常对话。
@@ -72,6 +127,8 @@ Lab 的普通发送、历史编辑重发和 `_inject` 使用同一组 `_meta` �
 
 幂等指纹纳入规范化后的语义上下文，忽略 trace ID、时间戳等传输元数据。相同 ID/相同输入保留既有去重行为；同一轮次或补充 ID 携带不同语义输入分别返回 `TURN_IDEMPOTENCY_CONFLICT` 或 `INJECTION_IDEMPOTENCY_CONFLICT`。没有新上下文的旧请求沿用原指纹。
 
+本地代码会话可在 `session/prompt._meta.codeAssistant` 指定本次[代码助手](../INTEGRATION.md#委托本机-codex)。版本 2 的显式执行请求为 `{"id":"codex","mode":"execute"}`，需同时在同一条消息的 `_meta.inputContext.userRequest` 提供独立的非空用户原文。由助手自行执行并决定何时询问，宿主按其原始选项回复。主模型本轮只转述结果，不重复执行。版本 1 的字符串保持只读。规范化后的助手选择和方式参与轮次指纹。委托前先写入 `input/code_assistant` 记录并落盘，完成通知前再次写入结果。若 `user/message` 尚未提交，同一轮重试只复用结果，只有初始记录时报告状态未知，不再请求授权或启动助手。旧版可跳过这类记录，已提交的消息仍通过 `input_facts` 回放。
+
 直接回归见 `tests/test_input_context.py`、`tests/test_message_injections.py` 和历史编辑测试。配套 Lab 的 `boxAgentSdk.spec.ts` 使用真实 SDK 子进程及受控模型，记录普通发送与运行中补充实际交给模型的消息；它证明合同贯通，不代替真实模型和原生界面验收。
 
 ## 2B：已准备文件的 resource_link
@@ -82,7 +139,11 @@ Lab 的普通发送和编辑重发保留用户 text 原文，另发标准 ACP `r
 不再拼接宿主文件指导，也不把数据源清单裁成前 6 个文件。
 
 共享 `input_resources.py` 只接受当前会话有权读取且已存在的普通文件。
-仅支持本机 `file:` URI，拒绝远程 authority、query/fragment、非法百分号/UTF-8 编码、
+支持本机 `file:` URI。Windows 还支持 `file://server/share/path`（UNC），需要宿主保留服务器名。
+受限会话在访问工作区外的 UNC 文件前先匹配宿主登记的单文件授权，只有读取时可忽略服务器名大小写。
+Windows 优先匹配宿主登记的原始服务器名，再尝试等价的中文域名。共享名和文件路径保持精确匹配。
+显式使用 `full_access` 或 `unrestricted_filesystem` 时，未登记的工作区外 UNC 附件也可能触发 SMB 连接，仍受操作系统访问权限限制。宿主应仅传入用户选定的文件。
+拒绝 query/fragment、非法百分号/UTF-8 编码、
 父路径、符号链接逃逸及非普通文件。工作区外的文件沿用会话权限检查。硬链接还要求宿主明确授权所选路径，其他名称不会随之获得授权。模型收到的 `hardLinkCount` 记录选择时的链接数，并提示原地编辑会影响其他名称。
 资源 URI 不触发下载，不授予新权限。文件工具实际读取时继续执行原访问检查。
 同一路径只投影一次；完整名称、规范路径、类型和大小进入有来源的 JSON 事实，
@@ -139,7 +200,11 @@ SDK 自动去掉一个前导下划线；回调名不要再加 `_`。这两个扩
 
 恢复中的 prompt 保留其轮次 ID；带 `cancelReason: user` 和 `turnId` 的取消只作用于匹配轮次，迟到的旧轮取消不会丢弃新输入。恢复或编辑历史后，Skill 的用户原文来源从有效 Session Log 重建，保留原始用户事实，不混入助手输出、自动续跑提示、压缩摘要或已丢弃历史，并保持既有长度上限。显式关闭还会停止该会话拥有的 Python 内核；停止失败时保留失败内核与会话所有权供重试，其他会话的内核和对话继续可用。
 
-对于仍绑定会话的 `session/prompt` 结构化错误，Agent 只在确认该会话没有在途执行或清理后附加 `error.data.sessionWritesStopped: true`；宿主可将准确匹配的请求视为远端结束，但仍需等本地清理后才解除写入保护。未确认时不附加该字段，保留 busy 等既有错误结构；宿主收到显式 `false` 时也继续保护。普通 JSON-RPC error 只代表对应请求已返回，不能据此推断旧任务也已停止；例如历史修订冲突可发生在取消旧轮之前。旧 runtime 缺少此字段时，宿主保留原有窄范围兼容规则。
+恢复中的轮次被取消后，后台可能仍在打开原会话。此时重发被拒，或新的 `session/prompt` 在绑定阶段因等待旧实例退场、工具清理或会话重绑而被拒，返回 `-32010`，`error.data` 包含 `code: "SESSION_BUSY"`、`sessionId` 和 `promptAccepted: false`。即使前一次绑定已超时，该标记仍表示本次请求未受理。
+
+宿主核对 ACP 进程及代次、请求 ID 和会话 ID 后，只结束本次未受理的请求，提示稍后重试，不为它强制关闭会话。迟到回执也只确认对应请求，仍须等待本地清理。该字段不证明其他轮次已停止。缺少此字段的忙碌错误沿用原有保护。
+
+对于仍绑定会话的 `session/prompt` 结构化错误，Agent 只在确认该会话没有在途执行或清理后附加 `error.data.sessionWritesStopped: true`；宿主可将准确匹配的请求视为远端结束，但仍需等本地清理后才解除写入保护。未确认时不附加该字段，宿主收到显式 `false` 时也继续保护。普通 JSON-RPC error 只代表对应请求已返回，不能据此推断旧任务也已停止；例如历史修订冲突可发生在取消旧轮之前。旧 runtime 缺少此字段时，宿主保留原有窄范围兼容规则。
 
 两个恢复入口对未知、错目录、损坏、活跃会话均失败，失败不得降级创建。旧 `sess-*` 或仅产品 ID 的原生绑定先派生稳定 ID，再通过所选恢复入口核验日志存在、身份及工作区。load/resume 请求的 `_meta` 不携带 `session_id`，避免 SDK 将其覆盖到顶层会话参数。
 
@@ -259,14 +324,18 @@ Windows 上，如果 ACP 的 stdin 不是控制台（即由宿主通过管道托
 
 内置浏览器、桌面控制、视频生成和本地扩展共用 `plugins/installed.json`。每个安装项由 Agent 写入来源 `source`（`builtin` 或 `extension`），插件声明不能授予内置身份。每个程序包位于 `plugins/packages/<id>/root`，持久数据在同级的 `data`。程序包根目录遵循 [Agent Plugins 1.0.0 清单](https://agent-plugins.org/schemas/1.0.0/plugin.schema.json)，含 `plugin.json`，按需提供 `skills/<name>/SKILL.md` 和 [`mcp.json`](https://agent-plugins.org/schemas/1.0.0/mcp.schema.json)。兼容包在安装副本中转换，保留原文件。内置插件通过 `extensions.com.raccoon` 声明平台能力，驱动、权限及浏览器启动参数由宿主提供。启动时设置 `BOX_AGENT_PLUGIN_SKILLS_DIR=$BOX_AGENT_HOME/plugins/packages`，仅从登记中读取已启用的内置技能。扩展另受上述运行时开关控制。
 
-桌面主进程调用 `box-agent-acp --manage-plugins`，从标准输入传一个 JSON 请求，读取一行 JSON 响应。两种来源共用 `list`、`status`、`install`、`setEnabled` 和 `uninstall`。主进程提供文件选择、用户确认、原生权限、运行中的任务检查和下载进度。安装扩展时，先用 `preview` 预览 `folder`，安装时带回确认凭据，启用前可用 `check` 检查依赖。旧调用默认安装后停用。需要安装即启用时，宿主在 `preview` 和 `install` 中均传 `activate: true`，确认选择并检查任务占用后，安装请求还须带 `confirmed: true`。预览返回的 `replacing` 描述当前启用的旧包，供宿主核对资源归属和刷新新旧服务。若旧包的激活身份发生变化，需重新预览。缺少依赖或占用保留名称时仅可确认 `available` 子集。内置插件的原生适配器另支持 `sync` 和相关资源的 `update`、`rollback`。Agent 统一发布程序包和登记开关，卸载时保留数据及已更改的文件，并记住已卸载的内置插件，避免启动时自动恢复。对话进程提供只读 `_plugins/catalog`，写入操作不注册为模型工具。
+桌面主进程调用 `box-agent-acp --manage-plugins`，从标准输入传一个 JSON 请求，读取一行 JSON 响应。两种来源共用 `list`、`status`、`install`、`setEnabled` 和 `uninstall`。主进程提供文件选择、用户确认、原生权限和下载进度。本机扩展可在任务运行中安装、替换、启停或卸载，即使任务正在使用该扩展。安装扩展时，先用 `preview` 预览 `folder`，安装时带回确认凭据，启用前可用 `check` 检查依赖。旧调用默认安装后停用。需要安装即启用时，宿主在 `preview` 和 `install` 中均传 `activate: true`，用户确认选择后，安装请求还须带 `confirmed: true`。预览返回的 `replacing` 描述当前启用的旧包，供宿主核对资源归属和刷新新旧服务。若旧包的激活身份发生变化，需重新预览。缺少依赖或占用保留名称时仅可确认 `available` 子集。内置插件的原生适配器另支持 `sync` 和相关资源的 `update`、`rollback`。Agent 统一发布程序包和登记开关，卸载时保留数据及已更改的文件，并记住已卸载的内置插件，避免启动时自动恢复。对话进程提供只读 `_plugins/catalog`，写入操作不注册为模型工具。
 
 首次导入内置插件时，Agent 从旧版 `plugins/skills` 和原生配置读取已安装的技能与开关。导入后只读统一登记，原有 `mcp.system.json` 用于连接浏览器服务。首次请求管理列表时，Agent 从旧版客户端的 `standard-plugins` 目录识别本机安装，校验完整的包并默认停用。原账号的授权和私有数据不自动共享，旧文件留在原处。缺失项可卸载或重装，同名冲突由用户重新选择安装包。只有旧宿主指定原路径时才读取原投影。新客户端需要配套的 Agent，不向旧目录回写。降级前请先停用新插件，并检查旧目录内独立保留的授权。
 
-Agent 提交启停变更后，桌面主进程可调用 `_mcp/reconcile`，指定 `source: "standard-plugin"` 和
-`serverNames`（该包声明的 1–64 个服务名，区分大小写）。只协调这些名称，新定义仍由当前
+安装登记变更后，桌面主进程可在当前 ACP 进程调用 `_mcp/reconcile`，指定 `source: "standard-plugin"` 和
+`serverNames`（每次 1–64 个服务名，区分大小写）。替换时分批包含新旧两版的服务名。只协调这些名称，新定义仍由当前
 Agent 目录中的安装记录和原有来源优先级决定，不接收客户端传入的服务配置。省略列表仍协调整个来源，
 旧运行时可能忽略列表。回包不代替 `_list_skills`、`_mcp/status` 的归属及就绪检查。
+使用本机 `plugins/installed.json` 时，按名、按来源或全量刷新均直接更新工具目录和服务状态，
+不向进行中的对话插入插件变更消息。全量刷新按服务单独判断来源，同批普通 MCP 变更仍会通知。
+即使该轮已查找或使用工具，用户安装、停用或卸载插件也不会因此多触发一次模型请求。
+需要再次查找工具时，Agent 使用更新后的目录。首次发现完成通知保持原有行为。
 
 指定 `serverNames` 时，其他服务的坏配置不阻止目标服务启停。若目标定义损坏、整份文件不可读、
 JSON 无法解析或 `mcpServers` 不是对象，更新返回 `success: false` 并保留原连接。缺失文件或有效空映射仍可撤回。
@@ -287,9 +356,17 @@ JSON 无法解析或 `mcpServers` 不是对象，更新返回 `success: false` �
 宿主不能根据工具搜索为空就认定插件已撤回。文件恢复后可再次调用 `_mcp/reconcile`，并通过
 `_mcp/status` 确认目标服务的状态。Skill 会在下次刷新时重新扫描，名称占用检查超时后应稍后重试。
 
+本机扩展每次启动 stdio 服务时，Agent 为该连接复制并校验程序包。运行时 `PLUGIN_ROOT` 指向私有副本，
+命令、参数、环境变量和工作目录按同一份声明绑定。需要持久保存的文件应写入 `PLUGIN_DATA`，
+该变量始终指向安装目录下的 `data`，请勿从程序目录推算数据路径。卸载或替换时，旧调用仍能读取原版本文件，
+连接关闭后清理程序副本。复制期间撤销授权会使本次启动失败，不会阻塞管理操作。
+
 若目标服务有已接收的调用或资源读取，回包包含 `success: false, busy: true`，未切换的服务不列入
-`results`。同批其他服务可能已生效。宿主核对 `source` 和 `configPaths` 后提示稍后重试，不因此重启
-共享进程或自动补发。超时、断线和来源不符不属于明确的忙碌回包。
+`results`。同批其他服务可能已生效。对于使用 `plugins/installed.json` 的本机扩展，确认旧授权已撤回或被替换后，
+Agent 立即从工具目录移除旧工具并拒绝新调用。此时服务状态为 `disabled`，旧连接仍可返回已接收的结果。
+历史卡片和标题栏已发出的资源读取在回包时仍校验原会话、连接和权限。历史记录已撤销时不再返回卡片内容。
+宿主核对 `source` 和 `configPaths` 后，在调用结束时根据最新登记再次刷新相关服务。已提交的操作无需用户重试，
+不得重放安装、授权或工具调用，也无需重启共享进程。超时、断线和来源不符不属于明确的忙碌回包。
 
 同名更新按请求进入顺序判定新旧。后到的请求读到有效投影后，先到请求仍未提交的同名变更不能再覆盖它；
 即使新请求撤回时服务尚不存在，也要阻止旧启用迟到。服务锁内按当前定义确认是否无需更新；读取期间发生冲突时返回 `busy`，不影响其他名称。直接断开后，仍在校验工作目录的旧连接不得启动进程。
@@ -361,7 +438,7 @@ Windows 模拟与 Windows 原生进程检查分别报告；正式平台验证需
 ## Context compaction display notice (2026-11-27)
 
 After `SummarizationEvent` confirms that the compacted surface was committed,
-ACP sends a display-only `tool_call_update` with a stable per-event `toolCallId`
+ACP sends hosts with display updates enabled a `tool_call_update` with a stable per-event `toolCallId`
 (`context-compaction-<run event ID>`), `status: "completed"`, and this `rawOutput`:
 
 ```json

@@ -112,6 +112,44 @@ def _is_link(info) -> bool:
             or bool(getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT))
 
 
+def _ui_entries(product: dict) -> list | None:
+    """A recognized local UI replaces the old declarations as a unit, never a union of grants."""
+    ui = product.get("ui")
+    if not isinstance(ui, dict) or type(ui.get("version")) is not int or ui["version"] != 1:
+        return None
+    rows = ui.get("entries")
+    return rows if isinstance(rows, list) and len(rows) <= 32 else None
+
+
+def header_declaration(product: dict) -> dict:
+    """Fold localized copies into the existing header contract. The host validates the result."""
+    rows = _ui_entries(product)
+    if rows is None:
+        legacy = product.get("conversationHeader")
+        return legacy if isinstance(legacy, dict) else {}
+    headers = [row for row in rows if isinstance(row, dict) and row.get("placement") == "header"]
+    if len(headers) != 1:
+        return {}
+    header = {k: v for k, v in headers[0].items() if k != "placement"}
+    if isinstance(header.get("title"), dict) or isinstance(header.get("content"), dict):
+        if "locales" in header:
+            return {}
+        copies = {}
+        for field in ("title", "content"):
+            value = header.get(field)
+            texts = value if isinstance(value, dict) else {"zh": value}
+            if ("zh" not in texts or texts.keys() - {"zh", "zh-TW", "en", "ja"}
+                    or not all(isinstance(text, str) for text in texts.values())):
+                return {}
+            copies[field] = texts
+            header[field] = texts["zh"]
+        header["locales"] = {
+            locale: {key: text.get(locale, text["zh"]) for key, text in copies.items()}
+            for locale in ("zh-TW", "en", "ja") if any(locale in text for text in copies.values())
+        }
+    return header
+
+
 def conversation_header(root: Path, plugin_id: str) -> dict:
     """Read only the installed native manifest. Optional UI never gates package discovery."""
     path = root / "plugin.json"
@@ -123,11 +161,11 @@ def conversation_header(root: Path, plugin_id: str) -> dict:
     # or use a non-portable version that the installer maps to a different ID.
     if not matches_identity(manifest, plugin_id):
         raise ValueError("Plugin identity changed")
-    header = manifest
-    for key in ("extensions", "com.raccoon", "conversationHeader"):
-        header = header.get(key)
-        if not isinstance(header, dict):
-            raise ValueError("Missing conversation header")
+    extensions = manifest.get("extensions")
+    product = extensions.get("com.raccoon") if isinstance(extensions, dict) else None
+    header = header_declaration(product) if isinstance(product, dict) else None
+    if not header:
+        raise ValueError("Missing conversation header")
     return header
 
 
@@ -380,6 +418,43 @@ def _servers(entries: dict[str, Path], manifest: dict, reader: _MetadataReader,
     return result
 
 
+def _ui_slots(rows: list, warnings: set[str]) -> list[dict]:
+    """Project only the existing skill/tool bindings. Two controls share one permission."""
+    slots = []
+    headers = 0
+    for row in rows:
+        placement = row.get("placement") if isinstance(row, dict) else None
+        if placement == "header":
+            headers += 1
+            if headers > 1:
+                warnings.add("UNSUPPORTED_COMPONENTS")
+            continue
+        if placement == "panel":
+            kind, field = "aux_pane", "tool"
+        elif (placement in ("menu", "toolbar") or
+              isinstance(placement, list) and 1 <= len(placement) <= 2
+              and all(p in ("menu", "toolbar") for p in placement) and len(set(placement)) == len(placement)):
+            kind, field = "composer_toggle", "skill"
+        else:
+            warnings.add("UNSUPPORTED_COMPONENTS")
+            continue
+        title = row.get("title")
+        if isinstance(title, dict):
+            title = title.get("zh")
+        try:
+            slots.extend(_slots([{"type": kind, field: row.get(field), "title": title}]))
+        except ValueError:
+            warnings.add("UNSUPPORTED_COMPONENTS")
+
+    def binding(slot: dict) -> tuple:
+        return slot["type"], slot.get("skill", slot.get("tool"))
+
+    counts = Counter(map(binding, slots))
+    if len(counts) != len(slots):
+        warnings.add("UNSUPPORTED_COMPONENTS")
+    return [slot for slot in slots if counts[binding(slot)] == 1]
+
+
 def _apply_product_extension(plan: dict, entries: dict[str, Path], manifest: dict, dialect: PackageFormat,
                              warnings: set[str], *, for_cloud: bool) -> None:
     """Resolve product declarations against surviving resources, never discover more."""
@@ -401,9 +476,18 @@ def _apply_product_extension(plan: dict, entries: dict[str, Path], manifest: dic
             raise ValueError("Expected a list of required capability names")
         plan.setdefault("requiredCapabilities", []).extend(required)
 
-    if "slots" not in raccoon:
-        return
-    slots = _slots(raccoon["slots"], entries=entries)
+    local_ui = dialect is NATIVE and not for_cloud
+    rows = _ui_entries(raccoon) if local_ui else None
+    if rows is not None:
+        slots = _ui_slots(rows, warnings)
+        declared = len(slots)
+    else:
+        if local_ui and "ui" in raccoon:
+            warnings.add("UNSUPPORTED_COMPONENTS")
+        if "slots" not in raccoon:
+            return
+        slots = _slots(raccoon["slots"], entries=entries)
+        declared = len(raccoon["slots"])
     owned = {s["name"] for s in plan["skills"]}
     if dialect is LEGACY:
         if any(s["type"] == "composer_toggle" and s["skill"] not in owned for s in slots):
@@ -411,7 +495,7 @@ def _apply_product_extension(plan: dict, entries: dict[str, Path], manifest: dic
     else:
         slots = [s for s in slots if (s["type"] == "composer_toggle" and s["skill"] in owned)
                  or (s["type"] == "aux_pane" and plan["mcpServers"])]
-        if len(slots) != len(raccoon["slots"]):
+        if len(slots) != declared:
             warnings.add("UNSUPPORTED_COMPONENTS")
     if slots:
         if max(len(plan["id"]), len(plan["version"])) > 128:

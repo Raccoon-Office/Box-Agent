@@ -195,7 +195,7 @@ def build_sandbox_info_prompt(tools: Collection[str] | None = None) -> str:
 - 使用 execute_code 执行确定性计算、批量数据处理、可视化、文件生成与内容验证。
 - 默认复用当前会话的 Python 环境，无需指定解释器或会话 ID。
 - 大量数据在 Python 内完成处理，只向上下文返回必要的计算结果、关键证据、校验结论和有限样例。
-- 重要中间结果和最终产物保存到工作目录，生成后按需验证。
+- 需保留的结果和交付物保存到工作目录，生成后按需验证。
 - 执行失败或中断时，先检查已有结果和可能产生的副作用，避免重复执行。
 """
     if tools is None or "bash" in tools:
@@ -688,6 +688,11 @@ def sync_mcp_tool_list(
     base_tools[:] = list(tool_map.values())
 
 
+def code_assistant_configured(config: Config) -> bool:
+    """The host or the user must supply an ACP adapter."""
+    return bool(config.tools.codex_acp_path or os.environ.get("BOX_AGENT_CODEX_ACP_JS"))
+
+
 def resolve_workspace_tool_availability(
     config: Config,
     *,
@@ -696,11 +701,13 @@ def resolve_workspace_tool_availability(
     llm: Any | None = None,
     runtime_env: Mapping[str, str] | None = None,
     process_owner_id: str | None = None,
+    bypass_dangerous_command_approval: bool = False,
 ) -> frozenset[str]:
     """List the selected registrations without constructing their tools."""
     return frozenset(name for name, _ in _workspace_tool_registrations(
         config, sandbox_mode=sandbox_mode, session_mode=session_mode, llm=llm,
         runtime_env=runtime_env, process_owner_id=process_owner_id,
+        bypass_dangerous_command_approval=bypass_dangerous_command_approval,
     ))
 
 
@@ -880,6 +887,19 @@ def _workspace_tool_registrations(
                 _out(f"{Colors.GREEN}✅ Loaded code search tools (grep, glob){Colors.RESET}")
             else:
                 _out(f"{Colors.DIM}⏭️  ripgrep unavailable; using search_files fallback{Colors.RESET}")
+
+    # This tool lets a model propose a delegation. An explicit foreground
+    # selection is handled independently by the host, before the model runs.
+    if (
+        session_mode == "code_agent" and bypass_dangerous_command_approval
+        and allow_full_access and permission_engine is None
+        and config.tools.enable_bash and config.tools.enable_file_tools
+        and config.tools.enable_sub_agent
+        and code_assistant_configured(config)
+    ):
+        from .code_assistant_tool import CodeAssistantTool
+
+        yield CodeAssistantTool.name, lambda: CodeAssistantTool(workspace_dir, config.tools.codex_acp_path)
 
     if config.tools.enable_todo:
         todo_store = None

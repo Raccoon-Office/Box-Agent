@@ -241,8 +241,10 @@ kernel and interpreter. Existing Python callers can still pass both options.
 To inspect an interpreter, use the Python `load` action of `local_environment`.
 
 When installation is permitted, use `install_python_packages(packages=["python-slugify"])`
-for missing dependencies. It accepts distribution names without a package
-allowlist and rejects pip flags, paths and URLs. Retry the import and resume
+for missing dependencies. It accepts distribution names and rejects pip flags,
+paths and URLs. In an automatically prepared standalone ACP environment,
+packages go into that virtual environment. Packaged builds enforce the
+runtime package allowlist there. Retry the import and resume
 at the failed step. The tool never replays code or modifies a custom interpreter.
 
 With host Python, packages go into the profile's `runtime-packages` directory.
@@ -386,7 +388,7 @@ The current manifest lists only 12 core built-in skills:
 - **Office core**: `docx`, `pdf`, `xlsx`, `pptx`
 - **Core artifacts**: `data-dashboard`
 - **Workflow contracts**: `roadmap`, `research-synthesis`
-- **Internal dependency**: `html-templates`
+- **Web design and poster style reference**: [`html-templates`](../box_agent/skills/html-templates/SKILL.md) provides desktop and touch-enabled phone previews for self-contained web pages. An English request containing `poster` or `posters` can surface it in the first-turn Skill recommendations.
 
 `BUILTIN_SKILL_NAMES` in `scripts/generate_skills_manifest.py` is the explicit
 allowlist. Other repository skills may remain physically present in the

@@ -11,7 +11,7 @@ from pathlib import Path
 import inspect
 import logging
 from time import perf_counter
-from typing import Any, Callable
+from typing import Any, Awaitable, Callable
 
 from .kernel.context_engine import (
     ContextTokenCalibration,
@@ -24,6 +24,7 @@ from .session_log import run_on_session_loop, run_session_write
 from .llm.capabilities import bound_context_token_limit
 from .connector_context import restore_connector_status
 from .input_context import project_user_message, requires_input_contract, without_unavailable_images
+from .input_preparation import file_changes, recheck_files
 from .skill_context import (
     SkillReferenceContext, effective_system_prompt, project_legacy_system, verified_system_suffixes,
 )
@@ -118,6 +119,7 @@ class PreparedContext:
     history_updates: tuple[Message, ...] = ()
     on_dispatch: Callable[[], Callable[[], None] | None] | None = None
     history_edits: tuple[tuple[int, Message], ...] = ()
+    recheck_inputs: Callable[[], Awaitable[None]] | None = None
 
 
 class ModelInputGuard(ABC):
@@ -224,23 +226,21 @@ class DefaultContextEngine:
         if self.image_context is not None:
             self.image_context.mark_response(message)
 
-    def _file_changes(
-        self, pending: list[dict[str, Any]], *, images_only: bool = False,
-    ) -> tuple[list[str], list[str]]:
-        from .input_resources import verify_input_versions
-
-        changed, unavailable = [], []
+    def _file_changes(self, pending, *, images_only=False, check=file_changes):
+        batches = []
         for record in pending:
             files = record["context"].get("files", [])
             if images_only:
                 files = [f for f in files if f.get("mimeType", "").startswith("image/")]
             if files:
-                changed.extend(verify_input_versions(
-                    files, record["workspace"], self._input_permission_engine,
-                    allow_full_access=self._input_allow_full_access,
-                    attachment_grants=self._input_attachment_grants, unavailable=unavailable,
-                ))
-        return changed, unavailable
+                batches.append((files, record["workspace"]))
+        return check(batches, self._input_permission_engine, allow_full_access=self._input_allow_full_access,
+                     attachment_grants=self._input_attachment_grants)
+
+    def _pending_files(self, messages):
+        return [record for message in messages if (record := message.input_facts)
+                and record.get("context", {}).get("files") and record["id"] not in self._input_settled
+                and "local_reply" not in record.get("policy", {})]
 
     def _visible_input(self, message: Message, unavailable: set[str]) -> Message:
         record = message.input_facts
@@ -274,11 +274,16 @@ class DefaultContextEngine:
     def preview_summary(self, messages: list[Message], llm: Any) -> list[Message]:
         return self._prepare_summary(messages, llm, preview=True)
 
-    def _prepare_summary(self, messages: list[Message], llm: Any, *, preview: bool) -> list[Message]:
-        pending = [m.input_facts for m in messages if m.input_facts
-                   and m.input_facts["id"] not in self._input_settled
-                   and "local_reply" not in m.input_facts.get("policy", {})]
-        _, unavailable = self._file_changes(pending, images_only=True)
+    async def aprepare_summary(self, messages: list[Message], llm: Any, *, preview: bool) -> list[Message]:
+        _, unavailable = await self._file_changes(self._pending_files(messages), images_only=True, check=recheck_files)
+        return await run_session_write(
+            self._session_store, self._prepare_summary, messages, llm, preview=preview, unavailable=unavailable,
+        )
+
+    def _prepare_summary(self, messages: list[Message], llm: Any, *, preview: bool,
+                         unavailable: list[str] | None = None) -> list[Message]:
+        if unavailable is None:
+            _, unavailable = self._file_changes(self._pending_files(messages), images_only=True)
         hidden = set(unavailable)
         projected = [project_user_message(self._visible_input(message, hidden)) for message in messages]
         messages = restore_connector_status(messages if all(a is b for a, b in zip(projected, messages)) else projected)
@@ -505,6 +510,8 @@ class DefaultContextEngine:
         wait_for_memory = getattr(self._memory_lookup, "wait_for_prompt_memory", None)
         if callable(wait_for_memory):
             await wait_for_memory()
+        if pending := self._pending_files(messages):
+            arguments["file_checks"] = await self._file_changes(pending, check=recheck_files)
         runtime = self.references.runtime if self.references is not None else None
         validate = getattr(runtime, "avalidate_references", None)
         if not callable(validate):
@@ -529,6 +536,7 @@ class DefaultContextEngine:
         extra_messages: tuple[Message, ...] = (),
         transient_message: Message | None = None, transient_tokens: int = 0,
         defer_image_changes: bool = False,
+        file_checks: tuple[list[str], list[str]] | None = None,
     ) -> PreparedContext:
         if self._local_memory_refresh is not None:
             self._refresh_local_memory()
@@ -540,7 +548,8 @@ class DefaultContextEngine:
             history.select_for_request()
         arguments = dict(prepared_tools=prepared_tools, token_limit=token_limit, output_tokens=output_tokens,
                          extra_messages=extra_messages, transient_message=transient_message,
-                         transient_tokens=transient_tokens, defer_image_changes=defer_image_changes)
+                         transient_tokens=transient_tokens, defer_image_changes=defer_image_changes,
+                         file_checks=file_checks)
         runtime = self.references.runtime if self.references is not None else None
         validate = getattr(runtime, "validate_references", None)
         validation = getattr(runtime, "_reference_validation", None)
@@ -588,6 +597,7 @@ class DefaultContextEngine:
         extra_messages: tuple[Message, ...] = (),
         transient_message: Message | None = None, transient_tokens: int = 0,
         defer_image_changes: bool = False,
+        file_checks: tuple[list[str], list[str]] | None = None,
     ) -> PreparedContext:
         """Project ordinary reference material using the offered tools unchanged."""
         token_limit = bound_context_token_limit(self.llm, token_limit)
@@ -607,7 +617,8 @@ class DefaultContextEngine:
                          and "local_reply" not in m.input_facts.get("policy", {})]
         pending = [record for record in input_records if record["id"] not in self._input_settled]
 
-        changes = self._file_changes(pending)
+        changes = file_checks if file_checks is not None else self._file_changes(pending)
+        recheck_inputs = None
         unavailable = set(changes[1])
         if unavailable or self._withheld_images:
             history = [self._visible_input(m, unavailable) for m in history]
@@ -814,8 +825,18 @@ class DefaultContextEngine:
 
                 total_input_tokens += add_notice(provider_messages, changes)
 
+                # Keep both disk checks outside the log executor. Synchronous callers
+                # still recheck at commit, even when they bypass the async kernel.
+                checked = None
+                if file_checks is not None:
+                    async def recheck_inputs():
+                        nonlocal checked
+                        checked = await self._file_changes(pending, check=recheck_files)
+
                 def commit_inputs() -> None:
-                    latest = self._file_changes(pending)
+                    nonlocal checked
+                    latest = checked if checked is not None else self._file_changes(pending)
+                    checked = None
                     hidden = unavailable.union(latest[1])
                     if commit_previous is not None:
                         commit_previous()
@@ -863,6 +884,7 @@ class DefaultContextEngine:
             total_input_tokens=total_input_tokens,
             history_updates=history_updates,
             history_edits=history_edits,
+            recheck_inputs=recheck_inputs,
         )
         if self._input_guard is not None:
             projection = run_on_session_loop(self._input_guard.prepare_context, projection)

@@ -549,7 +549,9 @@ class PermissionEngine:
         if tool_name == "bash" and self._is_bash_product_path(path):
             return PermissionDecision(allowed=True)
 
-        if self._grant_store and self._grant_store.has_attachment_file_grant(resolved):
+        if self._grant_store and self._grant_store.has_attachment_file_grant(
+            resolved, for_write=operation == "write",
+        ):
             return PermissionDecision(allowed=True)
 
         # Directory-level grants take precedence over scope checks. These are
@@ -761,6 +763,7 @@ class GrantStore:
         self._session_dirs: set[Path] = set()
         self._prompt_dirs: set[Path] = set()
         self._prompt_denials: set[Path] = set()
+        self.code_assistant_blocked = False
         self._attachment_files: frozenset[str] = frozenset()
         self.attachment_versions = AttachmentVersions()
 
@@ -813,10 +816,24 @@ class GrantStore:
         self._attachment_files = frozenset(checked)
         self.attachment_versions.replace(checked)
 
-    def has_attachment_file_grant(self, target: Path) -> bool:
-        # PermissionEngine resolves user spelling before this check; compare the
-        # resulting canonical spelling without WindowsPath's case folding.
-        if str(target) not in self._attachment_files:
+    def match_unc_attachment(self, target: Path) -> Path | None:
+        """Recover the registered spelling before any network I/O. URLs fold only the host."""
+        if str(target) in self._attachment_files:
+            return target
+        host, _, rest = str(target)[2:].partition("\\")
+        for registered in self._attachment_files:
+            if registered.startswith("\\\\"):
+                server, _, suffix = registered[2:].partition("\\")
+                if server.lower() == host.lower() and suffix == rest:
+                    return Path(registered)
+        return None
+
+    def has_attachment_file_grant(self, target: Path, *, for_write: bool = False) -> bool:
+        # Only reads may vary the UNC server's case. Keep the share and path exact.
+        if not for_write and target.drive.startswith("\\\\"):
+            if self.match_unc_attachment(target) is None:
+                return False
+        elif str(target) not in self._attachment_files:
             return False
         try:
             info = target.stat()
@@ -887,6 +904,7 @@ class GrantStore:
         self._prompt_grants.clear()
         self._prompt_dirs.clear()
         self._prompt_denials.clear()
+        self.code_assistant_blocked = False
 
     def apply_permission_grant(
         self, request: Mapping[str, object], grant_scope: str,

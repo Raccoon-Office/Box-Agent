@@ -6,6 +6,38 @@ must compare with the current target branch: compatibility, migration,
 security, release, rollback, and follow-up constraints. It is not a changelog
 of every commit.
 
+## 2026-12-31 — Local plugin UI entries
+
+- [Native entries](../integration/mcp-apps.md#本机标准插件的统一入口) extend the local header and standard package contracts. Matching Lab and Agent builds accept one `com.raccoon.ui` v1 manifest for four positions. Menu and toolbar controls bind a skill once. A header and a live tool result remain independently accessible.
+- [Projection](../../box_agent/plugins/standard_package.py) uses existing grants. Unknown UI versions fall back to legacy declarations. Native local UI does not extend cloud or imported permissions. Verify projection, installation and template behavior with `test_portable_plugins.py`, `test_plugin_tutorial.py` and the Lab paired tests.
+- Roll out the paired builds before distributing UI-only packages. When rolling back use the previous manifest and plugin version. This work has no release or merge revision yet.
+
+## 2026-12-30 — ACP display update negotiation
+
+Standard clients can interpret a display-only tool update as a failed tool.
+[Display events](../integration/host-progress-events.md#display-update-negotiation)
+now require a versioned capability or a [legacy Raccoon desktop handshake](../integration/acp-sdk-0.12.md#展示事件协商).
+Hosts consuming usage snapshots should opt in, as the evaluation runner does.
+The capability does not change tool permissions, actual results or stored history.
+Check `tests/test_acp_wire_fields.py` and the desktop progress timeout tests.
+Reverting the ACP change restores unconditional display events and the risk of
+spurious tool errors on standard clients.
+
+## 2026-12-30 — Expert Skills on demand
+
+On the `bec1d687` baseline, expert session creation could reject an enabled
+desktop plugin or a missing tool. [Expert sessions](../integration/expert-packages.md)
+now use ordinary Skill lookup at read time. Hosts supporting older runtimes can
+keep their dependency sync error handling. New runtimes no longer emit that
+startup error or omit optional Skills on market ID conflicts. Same-name
+Skills may resolve to a different installed version. Package integrity,
+trusted resource bindings and tool permissions are unchanged.
+
+No session migration is needed. Verify local and cloud behavior with
+`tests/test_expert_preparation_freshness.py` and `tests/test_expert_packages_acp.py`.
+Desktop rollout requires a runtime update. Revert the entire PR to restore
+the previous behavior, including the removed dependency resolver.
+
 ## 2026-12-29 — Native execution reports
 
 The [tool interface](../stable-tool-context.md) now offers a registered,
@@ -55,6 +87,16 @@ formulas on a copy. CSV/TSV row checks also require the original source,
 the sheet, a unique key and numeric rules. Optional grouped sums and chart
 references use those same source records. The Agent chooses the rules and
 remains responsible for requirements outside the declared comparisons.
+
+The 2026-12-30 update extends the checks in `7bd7a505` with optional
+[`header_map` and `summary.header_map`](../../box_agent/skills/data-analysis-workflow/references/verification.md).
+Each sheet can map a source or rule name to a renamed header. The original
+CSV/TSV and all row, formula and chart checks still apply. Checks track the
+saved headers so reusing a rule name for another column cannot clear an
+earlier failure. Recheck the affected column after a correction. Ambiguous labels
+leave the comparison incomplete. Existing calls need no migration. For an
+older tool without these fields, omit the maps and keep matching headers
+where the user allows them.
 
 The report lists the checked rules. Optional `text_sheet` returns up to
 120 static text cells and 3,000 characters for the Agent to review. It
@@ -362,6 +404,13 @@ or host schema migration is required.
 - [Live updates](../integration/acp-sdk-0.12.md#标准插件运行时更新) protect admitted
   calls and reject stale writes. `busy` can accompany partial success; observe the
   actual resources before retrying. A failed read is not an empty source.
+- [PR #610](https://github.com/Raccoon-Office/Box-Agent/pull/610) extends this
+  protection to on-demand removal and replacement from the desktop host.
+  With local `installed.json`, each extension stdio connection owns a verified
+  program copy until it closes. Use `PLUGIN_DATA` for persistence. Withdrawal
+  hides tools immediately and preserves authorized replies without adding a
+  model turn. Ship the Agent before enabling in-task replacement or removal
+  in the desktop host. Roll the host back first to preserve in-flight reads.
 - See `tests/test_standard_plugin_import.py`, `tests/test_standard_plugin_projection.py`,
   `tests/test_standard_plugin_mcp_reconcile.py` and `tests/test_acp_standard_plugin.py`.
   Source tests do not establish packaged Windows or cloud deployment compatibility.
@@ -585,6 +634,40 @@ Linux are unchanged. Rollback is a runtime revert. See the
   verification. See [host progress events](../integration/host-progress-events.md)
   and `tests/test_mcp_session_header.py`, `tests/test_web_extract_server.py`,
   and `tests/test_sub_agent_tool.py` for the contract and regression anchors.
+
+## 2026-12-30 — Code assistants in local code sessions
+
+[Code assistants](../INTEGRATION.md#委托本机-codex) add optional
+`codeAssistantVersions` and a one-message `codeAssistant` selection.
+Older hosts can omit both. Reject a malformed selection before binding the
+turn ID so the parent cannot take over a task intended for the assistant.
+Explicit selections store `code_assistant_tool`
+with the original input so history can replay results without resending tasks.
+Bind the selected assistant to the turn ID. Flush an `input/code_assistant`
+receipt before a possible dispatch and its outcome before notifying the host.
+A retry with an unfinished receipt reports an unknown outcome without resending.
+If automatic recovery finds no dispatch receipt for a v2 turn, record a local
+reply and end the turn. Neither the parent nor the assistant starts work.
+Utility and device expert sessions do not advertise local code assistants.
+Only the active user profile or an explicit host setting can choose the
+adapter. Ignore executable paths in working-directory configuration before
+registering tools, advertising capabilities or starting an assistant.
+An explicit v2 choice in a local code prompt delegates the original task
+directly to the configured ACP assistant at any Box permission level. Require
+non-empty `inputContext.userRequest` instead of forwarding mixed host text.
+The parent reports the result without local tools or goal continuation, even
+if execution failed or its outcome is unknown. The assistant owns edits,
+commands, permissions and credentials. Do not add a second approval, force
+a sandbox profile, or reapply the resulting edits.
+Forward the assistant's own questions with the exact option IDs. Box file
+guards and deletion backups do not apply to commands executed by Codex.
+The v1 string remains a separately confirmed read-only review. A model
+proposal requires a user choice and cannot assert that a choice was made.
+To disable, remove the host adapter setting and explicit path, then restart.
+[PR #602](https://github.com/Raccoon-Office/Box-Agent/pull/602) needs a paired
+host for v2. Display negotiation covers optional activity only. Actual tool
+results and provider questions always pass through. Check
+`tests/test_codex_tool.py` and `tests/test_cli_config.py`.
 
 ## Structured input and selection ownership (PR #246)
 
@@ -825,10 +908,12 @@ decision, read those entries together.
 | Execution receipts | `report_execution_result`, `ExecutionReview` | Offer the report directly and keep outcome-specific evidence and correction limits. | Extends [execution receipts](#2026-12-22--execution-receipts). | [Native execution reports](#2026-12-29--native-execution-reports) |
 | Cloud standard plugins v1 | `standard_plugin_cloud.py`, `standardPluginCloud`, `standardCloudFailure` | Launch from a verified copy; match the activation before reporting readiness or failure. | Extends user resources; paired rollout and withdrawal required. | [Cloud projection v1](../integration/acp-sdk-0.12.md#云端标准插件-v1), [rollout](#standard-plugin-import-and-live-updates) |
 | Local plugin progress | `plugin_progress.py`, `required_tools`, `com.raccoon/viewResources` | Explicit one-way child updates and optional per-result resource lists. | Extends saved App panels without changing existing tools. | [Progress and per-card reads](#2026-12-20--local-plugin-progress-and-per-card-reads) |
+| Local plugin UI | `com.raccoon.ui`, `header_declaration` | One skill grant for multiple controls, distinct guide and result. | Preserve legacy manifests and cloud behavior. | [Local UI](#2026-12-31--local-plugin-ui-entries) |
 | Standard plugin Apps | `aux_pane`, `preferredDisplayMode`, `mcp_apps.py` | Preserve the optional panel hint per saved call; never infer access. | Extends composer projection; requires paired host support. | [App panels](#standard-plugin-app-panels) |
 | Windows ACP console interrupts | `run_acp_server`, `bash_tool.py`, `jupyter_tool.py` | Pipe-hosted Windows ACP ignores console Ctrl+C/Break via Win32 `SetConsoleCtrlHandler` + `SIG_IGN`; shell and kernel children get their own hidden console (`CREATE_NO_WINDOW`). | Runtime-only; no host contract change. | [Console interrupts](#windows-acp-console-interrupts) |
 | Session reasoning and hosted thinking | `llm/reasoning.py`, `model_profiles.py`, `reasoning_effort`, `raccoon_thinking_level`, `raccoonThinkingModels` | PR #257 adds isolated native effort and capability-gated hosted preferences; utilities retain disabled policy and unmanaged entries retain native routing. | Companion record precedes implementation; coordinates host/backend/runtime adoption and rollback, without changing existing data. | [PR #257 contract and rollout](#five-level-session-reasoning-and-unified-hosted-thinking-pr-257) |
 | Product directory access | `PermissionEngine`, `shell_inspection.py`, `BOX_AGENT_CLIENT_ROOT`, `BOX_AGENT_CLIENT_DATA_ROOT`, restricted ACP | Actual product roots default to read/write; Bash product symlink traversal is accepted while canonical file checks and recognized builtin Skill write guards remain. | Supersedes physical containment for Bash product access; paired desktop path propagation and runtime rollout remain separate. | [PR #264](#product-directory-defaults-and-bash-traversal-pr-264) |
+| Local code assistants | `codeAssistant`, `code_assistant_tool.py`, `acp_assistant.py` | Explicit v2 tasks use the assistant’s own tools and permissions. The parent reports the outcome. | Requires original input and a compatible host. Preserves v1 review. | [PR #602](#2026-12-30--code-assistants-in-local-code-sessions) |
 | ACP structured input | `input_context.py`, `selection_context`, `database_context`, history edit, `_inject` | Agent validates and projects host facts; semantic context participates in idempotency without granting tool access. | Paired host contract; prompts without new context retain their fingerprint. | [PR #246](#structured-input-and-selection-ownership-pr-246) |
 | Session/output directories | `params.cwd`, `artifact_mode`, `artifact_root_dir`, `BOX_AGENT_OUTPUT_DIR`, artifact scan, PPT, research | Session cwd is stable; legacy path selectors warn and are ignored; General-mode task folders are model-created file organization only. | Supersedes fixed per-session output-root behavior. | [2026-09-09 cwd-owned task organization](#2026-09-09--cwd-owned-task-organization-and-legacy-output-root-deprecation) |
 | Artifact transaction inputs and truncated replies | `artifact_publication.py`, `tools/engine/artifact_results.py`, `publish_artifact_tool.py`, `.box-agent-staging`, `loop_guards.py`, `truncation_continuation_text` | Root staging inputs never become deliverables; final committed paths use normal ownership rules. Runtime user-role continuation follows the received tail; complete last-line ASCII markers/paths suppress normal-stop truncation retries. | Hardens existing publication and truncation recovery; explicit length recovery remains unchanged. | [PR #212 boundaries and proof](#2026-10-14--transaction-staging-and-truncation-continuation-pr-212) |

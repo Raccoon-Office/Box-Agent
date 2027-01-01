@@ -243,7 +243,7 @@ class MyTool(Tool):
 
 业务代码不自动重放。正常的 Python 异常允许继续使用内核。超时、结果不明或保护措施清理失败时，工具弃用该内核。新内核可以读取原工作区的文件，不能恢复原进程的变量。文件识别是辅助反馈，写入目标可能不完整，关键文件仍需读回验证。跨调用的动态读取会按当次授权检查常规 Python 文件打开操作。该检查不提供操作系统级隔离，无法撤回已读入内存的数据或覆盖所有原生库和子进程。
 
-缺包时，模型可以在获得安装许可后调用 `install_python_packages(packages=["python-slugify"])`。该工具接受 Python 发行包名，不使用包名白名单，拒绝 pip 参数、路径和 URL。安装后应重试导入，从失败处继续，避免重复已经完成的写入。工具不会自动重放代码，也不会改动显式指定的自定义解释器。
+缺包时，模型可以在获得安装许可后调用 `install_python_packages(packages=["python-slugify"])`。该工具接受 Python 发行包名，拒绝 pip 参数、路径和 URL。普通 ACP 连接自动准备的独立环境将依赖安装到自己的虚拟环境中，打包版在此环境中检查包名允许名单。安装后应重试导入，从失败处继续，避免重复已经完成的写入。工具不会自动重放代码，也不会改动显式指定的自定义解释器。
 
 使用宿主 Python 时，依赖安装到 Box-Agent 用户目录的 `runtime-packages`。当 Bash 与内核配置的解释器路径一致时，Bash 也能从该目录导入包。内核优先使用宿主自带的包，Bash 遵循 `PYTHONPATH` 顺序，存在同名包时应核对实际加载的文件。
 
@@ -453,7 +453,7 @@ agent = Agent(
 - **Office 核心**：`docx`、`pdf`、`xlsx`、`pptx`
 - **核心产物**：`data-dashboard`
 - **工作流契约**：`roadmap`、`research-synthesis`
-- **内部依赖**：`html-templates`
+- **网页设计与海报风格参考**：[`html-templates`](../box_agent/skills/html-templates/SKILL.md) 为自包含网页提供桌面和模拟触屏的手机预览。包含 `poster` 或 `posters` 的英文请求可在首轮推荐中看到此 Skill。
 
 `scripts/generate_skills_manifest.py` 中的 `BUILTIN_SKILL_NAMES` 是显式白名单。
 仓库中其他 skills 在市场迁移期仍可随 wheel/runtime 存在，但不会进入

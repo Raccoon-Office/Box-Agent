@@ -45,6 +45,7 @@ from .convergence import (
 )
 
 _REPEATED_FAILURE_LIMIT = 3
+_SCRIPT_DOCUMENT_SUFFIXES = {".csv", ".xlsx", ".md", ".docx", ".pdf"}
 _REPAIR_EDIT = b"edit"
 _RECEIPT_ATTEMPTS = 2  # Initial submission and one correction.
 _MAX_TRACKED_FAILURES = 64
@@ -124,6 +125,7 @@ class ToolBudgetState:
     _recent_checks: deque[bytes | None] = field(default_factory=lambda: deque(maxlen=16))
     _failure_cooldown: int = 0
     _failure_delay: int = 16
+    _script_document_seen: bool = False
     _inspections: dict[tuple[str, tuple[bytes, ...]], bool] = field(default_factory=dict)
     deliverable_convergence_notified: set[str] = field(default_factory=set)
     pending_deliverable_guidance: list[str] = field(default_factory=list)
@@ -181,6 +183,15 @@ class ToolBudgetState:
                 self._record_deliverable_write(target, workspace_dir, signature)
             else:
                 self.record_generated_path(target)
+            # Previews and web assets often appear before the document itself.
+            if not self._script_document_seen and path.suffix.casefold() in _SCRIPT_DOCUMENT_SUFFIXES:
+                self._script_document_seen = True
+                self.pending_deliverable_guidance.append(
+                    "脚本已写出文件。对最终版本，复用已有证据，优先用专用工具集中核验尚未覆盖的要求。"
+                    "直接核对交付文件，额外的校验文件放在会话临时目录，不为收尾删除文件。"
+                    "自写检查时让报错指出首个差异。若只是检查方法有误且已有充分证据，就舍弃这项检查。"
+                    "保留必要的全量校验和独立审计，要求已满足就交付，不另写脚本重复核验。"
+                )
 
     def observe_deliverable_revisions(
         self, before: Mapping[Path, tuple[int, int]], after: Mapping[Path, tuple[int, int]] | None,
@@ -273,6 +284,7 @@ class ToolBudgetState:
             self._reset_receipts()
             self._inspections.clear()
             self._recent_checks.clear()
+            self._script_document_seen = False
             self._failure_cooldown = 0
             self._failure_delay = 16
             self.last_previews = frozenset()
@@ -500,19 +512,26 @@ class ToolBudgetState:
             return
         if key is None:
             return
-        repeated = self._recent_checks.count(key) >= _REPEATED_FAILURE_LIMIT
-        if not repeated:
-            # Repairs can change the traceback on every run of the same failing script.
-            if _REPAIR_EDIT not in self._recent_checks or sum(
-                1 for old in self._recent_checks if old and old.startswith(probe)
-            ) < 4:
-                return
+        recent = list(self._recent_checks)[-_REPEATED_FAILURE_LIMIT:]
+        if self._recent_checks.count(key) >= _REPEATED_FAILURE_LIMIT:
+            reason = "同一命令近期三次失败，错误相同。"
+        elif _REPAIR_EDIT in self._recent_checks and sum(
+            1 for old in self._recent_checks if old and old.startswith(probe)
+        ) >= 4:
+            reason = "同一命令近期已四次失败，报错内容有变化。"
+        elif (
+            self._script_document_seen and len(recent) == _REPEATED_FAILURE_LIMIT
+            and None not in recent and _REPAIR_EDIT not in recent
+        ):
+            # Rewritten checks can fail differently. Do not infer a duplicate or a defect.
+            reason = "写出文件后连续三次脚本报错。"
+        else:
+            return
         # The old observations expire within the first 16-call cooldown.
         self._failure_cooldown = self._failure_delay
         self._failure_delay = min(self._failure_delay * 2, 128)
-        reason = "同一命令近期三次失败，错误相同。" if repeated else "同一命令近期已四次失败，报错内容有变化。"
         self.pending_deliverable_guidance.append(
-            reason + "先区分产物缺陷和检查本身出错，再针对首个差异调整。"
+            reason + "先区分产物缺陷和检查本身出错。核对数据时先看首个差异的预期值和实际值，避免盲目整段重跑。"
         )
 
     def observe_completed_call(

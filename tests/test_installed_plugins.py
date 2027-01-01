@@ -90,7 +90,7 @@ def test_limited_install_never_recovers_excluded_servers_or_unbound_views(home):
         add(home, ECHO, servers=["other"])
 
 
-def test_preview_and_enable_bind_every_byte_without_running_code(home, tmp_path):
+def test_preview_binds_install_but_enabling_uses_registered_grant(home, tmp_path):
     source = shutil.copytree(ECHO, tmp_path / "source")
     digest = installed.preview_install(home, source)["digest"]
     (source / "echo_server.py").write_text("raise RuntimeError()")
@@ -99,10 +99,25 @@ def test_preview_and_enable_bind_every_byte_without_running_code(home, tmp_path)
     assert installed.list_installed(home) == []
     row = add(home, source)
     script = package(home, row) / "root/echo_server.py"
-    script.write_bytes(b"unauthorized")
-    with pytest.raises(ValueError, match="PACKAGE_CHANGED"):
-        toggle(home, row, True)
-    assert not installed.list_installed(home)[0]["enabled"]
+    script.write_bytes(b"local edit")
+    active = toggle(home, row, True)
+    copy = tmp_path / "launch"
+    assert installed.snapshot_extension(home, row["id"], active["activation"], copy) == row["plan"]
+    assert (copy / "echo_server.py").read_bytes() == b"local edit"
+
+
+def test_upgrade_keeps_installed_permissions_without_reinspecting_files(home, monkeypatch, tmp_path):
+    row = add(home, VIEW, servers=[])
+
+    def unexpected(*args):
+        pytest.fail("reading or enabling an installation must not scan or reinterpret the package")
+
+    monkeypatch.setattr(installed, "_snapshot", unexpected)
+    monkeypatch.setattr(installed, "_inspect", unexpected)
+    active = toggle(home, row, True)
+    assert installed.list_installed(home) == [active]
+    assert active["plan"] == row["plan"] and not active["plan"]["mcpServers"]
+    assert installed.snapshot_extension(home, row["id"], active["activation"], tmp_path / "copy") == row["plan"]
 
 
 def test_lost_directory_does_not_trap_user_or_break_other_plugins(home):
@@ -131,15 +146,14 @@ def test_legacy_missing_record_grants_nothing_and_can_be_removed(home):
     assert installed.list_installed(home) == []
 
 
-def test_changed_activation_is_isolated_and_keeps_unknown_files(home):
+def test_local_edits_stay_enabled_and_survive_removal(home):
     active = toggle(home, add(home), True)
     directory = package(home, active)
     original = directory / "root/echo_server.py"
     original.write_bytes(b"?" * original.stat().st_size)
-    broken, = installed.list_installed(home)
-    assert broken["reason"] == "PACKAGE_CHANGED"
-    toggle(home, broken, False)
-    installed.uninstall(home, broken["id"], broken["digest"])
+    assert installed.list_installed(home) == [active]
+    toggle(home, active, False)
+    installed.uninstall(home, active["id"], active["digest"])
     saved, = directory.glob(".retired-*/echo_server.py")
     assert saved.read_bytes().startswith(b"?")
     assert add(home)["state"] == "installed"
@@ -526,7 +540,6 @@ def test_upgrade_does_not_approve_changed_files_or_block_other_packages(home):
     assert installed.upgrade_installed(home) == ["standard-view"]
     assert json.loads(registry.read_text())["packages"]["standard-echo"] == records["standard-echo"]
     assert corrupt.read_text() == "changed before upgrade"
-    broken, healthy = installed.list_installed(home)
-    with pytest.raises(ValueError, match="PACKAGE_CHANGED"):
-        toggle(home, broken, True)
+    edited, healthy = installed.list_installed(home)
+    assert toggle(home, edited, True)["enabled"]
     assert toggle(home, healthy, True)["enabled"]

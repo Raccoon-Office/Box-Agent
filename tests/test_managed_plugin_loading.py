@@ -2,6 +2,7 @@
 import asyncio
 import json
 import shutil
+import threading
 from pathlib import Path
 
 import pytest
@@ -9,7 +10,7 @@ import pytest
 from box_agent.config import AgentConfig, Config, LLMConfig, ToolsConfig
 from box_agent.plugins import installed
 from box_agent.tools import mcp_loader, mcp_tool_catalog
-from box_agent.tools.mcp_sources import configured_mcp_sources, resolve_mcp_sources
+from box_agent.tools.mcp_sources import configured_mcp_sources, installed_stdio, resolve_mcp_sources
 from box_agent.tools.setup import initialize_base_tools
 
 
@@ -67,6 +68,24 @@ def config(home, *, mcp=False):
                   tools=ToolsConfig(enable_bash=False, enable_mcp=mcp, enable_skills=True))
 
 
+async def test_managed_skill_keeps_registered_name_and_loads_edited_body(home):
+    row = install(home, ECHO.parent / "standard-view", activate=True)
+    name = next(s["skill"] for s in row["plan"]["slots"] if s["type"] == "composer_toggle")
+    path = home / "plugins/packages" / row["id"] / "root/skills" / name / "SKILL.md"
+    path.write_text("---\nname: edited-name\ndescription: Edited\n---\nEdited body", encoding="utf-8")
+    _, loader, _, _ = await initialize_base_tools(config(home), output=lambda *_: None)
+    assert loader.list_skills() == [name]
+    assert loader.get_skill(name).content == "Edited body"
+
+    path.write_text("---\nname: second-name\ndescription: Reload\n---\nUpdated body", encoding="utf-8")
+    await loader.areload()
+    assert loader.list_skills() == [name]
+    assert loader.get_skill(name).content == "Updated body"
+    disable(home, row)
+    await loader.areload()
+    assert loader.get_skill(name) is None
+
+
 async def test_same_acp_instance_tracks_activation_and_withdrawal(home, monkeypatch):
     from box_agent.acp import BoxACPAgent
     from tests.test_acp import DoneLLM, DummyConn
@@ -117,7 +136,7 @@ async def test_same_acp_instance_tracks_activation_and_withdrawal(home, monkeypa
             raise PermissionError
 
         with monkeypatch.context() as patch:
-            patch.setattr(installed, "_verify", busy)
+            patch.setattr(installed, "_program_root", busy)
             failed = await agent.ext_method("mcp/reconcile", change)
             assert failed["success"] is False
             assert list(mcp_loader.get_mcp_tools_for_server(name)) == [first]
@@ -250,7 +269,7 @@ def test_broken_registry_is_not_an_authorized_withdrawal(home):
     assert not damaged.servers and damaged.conflicts
 
 
-def test_native_paths_are_bound_once_and_scoped_to_requested_server(home, monkeypatch):
+async def test_native_paths_are_bound_once_and_scoped_to_requested_server(home, monkeypatch):
     # A literal placeholder in the profile name must not trigger recursive expansion.
     home = home / "profile ${PLUGIN_DATA}"
     home.mkdir()
@@ -279,6 +298,57 @@ def test_native_paths_are_bound_once_and_scoped_to_requested_server(home, monkey
     assert (data / "work").is_dir()
     assert first["args"] == [f"--file={root}/plugin.json", f"--cache={data}/work"]
     assert first["env"]["PAIR"] == f"{root}|{data}"
+    async with installed_stdio(result.servers["first"]) as launch:
+        program = Path(launch["env"]["PLUGIN_ROOT"])
+        assert program != root and (program / "plugin.json").read_bytes() == (root / "plugin.json").read_bytes()
+        assert launch["env"]["PLUGIN_DATA"] == str(data) and launch["cwd"] == first["cwd"]
+        assert launch["args"] == [f"--file={program}/plugin.json", f"--cache={data}/work"]
+        assert launch["env"]["PAIR"] == f"{program}|{data}"
+    assert not program.exists() and root.is_dir() and data.is_dir()
+
+
+@pytest.mark.parametrize("cancel", [False, True])
+async def test_incomplete_program_copy_never_launches_or_blocks_withdrawal(home, monkeypatch, cancel):
+    row = install(home, activate=True)
+    definition = resolve_mcp_sources(sources(home)).servers["standard-echo"]
+    loop = asyncio.get_running_loop()
+    copied, release = asyncio.Event(), threading.Event()
+    copy_program = installed._copy_program
+    programs = []
+
+    def stall(root, destination):
+        copy_program(root, destination)
+        if root.name == "root":
+            programs.append(destination)
+            loop.call_soon_threadsafe(copied.set)
+            assert release.wait(5)
+
+    async def launch():
+        async with installed_stdio(definition):
+            pytest.fail("a cancelled or revoked launch reached stdio")
+
+    monkeypatch.setattr(installed, "_copy_program", stall)
+    pending = asyncio.create_task(launch())
+    try:
+        await asyncio.wait_for(copied.wait(), 3)
+        if cancel:
+            pending.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(pending, 1)
+        else:
+            disable(home, row)
+            installed.uninstall(home, row["id"], row["digest"])
+        assert programs[0].is_dir()
+    finally:
+        release.set()
+    if not cancel:
+        with pytest.raises(ValueError, match="OWNERSHIP_CHANGED"):
+            await asyncio.wait_for(pending, 2)
+    for _ in range(100):
+        if not programs[0].parent.exists():
+            break
+        await asyncio.sleep(.02)
+    assert not programs[0].parent.exists()
 
 
 @pytest.mark.parametrize("target", ["plugins", "plugins/installed.json", "plugins/packages"])

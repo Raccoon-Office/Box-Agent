@@ -11,7 +11,9 @@ import sys
 
 from .installed import _read, _regular, _stamp
 from .standard_formats import CLAUDE, CODEX, NATIVE, matches_identity
-from .standard_package import _identifier, _invalid_constant, _is_link, _portable_component, _unique_mapping
+from .standard_package import (
+    _identifier, _invalid_constant, _is_link, _portable_component, _unique_mapping, header_declaration,
+)
 
 
 _MARKETS = (".agents/plugins/marketplace.json", ".claude-plugin/marketplace.json")
@@ -237,7 +239,7 @@ def presentation(root: Path, plan: dict) -> dict:
         return {}
     extension = _object(_object(manifest.get("extensions")).get("com.raccoon"))
     interface = _object(manifest.get("interface"))
-    header = _object(extension.get("conversationHeader")) if dialect is NATIVE else {}
+    header = header_declaration(extension) if dialect is NATIVE else {}
     composer = next((s["title"] for s in plan.get("slots", []) if s["type"] == "composer_toggle"), None)
     title = _copy_text(128, extension.get("displayName"), interface.get("displayName"),
                        manifest.get("displayName"), header.get("title"), composer)

@@ -5,7 +5,7 @@ description: 用户选择“画条形图”或要用随手画图比较一组非�
 
 先看当前可用的工具，尤其是刚恢复的会话。如果还没有绘图工具的参数定义且有 `tool_search`，先用 `server_name="sample-bar-chart"`、`tool_names=["show_bar_chart"]` 查找，再按返回的名称和参数调用。不要照抄历史调用或猜测工具名。
 
-新图只调用一次 `sample-bar-chart` 服务的 `show_bar_chart`，传入标题 title 和原顺序的 items，例如
+新图只调用一次 `sample-bar-chart` 服务的 `show_bar_chart`，传入标题 title 和 items。本条消息的 plugin_settings 中，若本技能的 sort 是 descending，按数值从大到小稳定排列，其他情况保持输入顺序，例如
 `{"title":"每周订单","items":[{"label":"周一","value":12},{"label":"周二","value":8}]}`。
 仅传绘图需要的内容，不传完整对话。需要 1 至 12 项，数值范围为 0 到一万亿。数据缺失或超出范围时说明限制，请用户补充或选择，别自行删项或取绝对值。
 成功后简短说明合计，提示在图中点“占比”。总数为零时占比显示“—”。重看旧图时引导用户打开原消息里的图，不重复调用。

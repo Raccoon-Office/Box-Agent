@@ -1029,9 +1029,10 @@ async def _run_agent_loop_impl(
             DoneEvent(stop_reason=reason, final_content=text),
         )
 
-    async def commit_model_response(message: Message) -> None:
+    async def commit_model_response(message: Message, *, incomplete: bool = False) -> None:
         if not (message.content or message.thinking or message.tool_calls):
             return
+        message.response_incomplete = incomplete
         receipts = model_receipts if message is receipt_response else {}
         committed = False
 
@@ -1226,7 +1227,10 @@ async def _run_agent_loop_impl(
                 raise _CompactionThrashing(estimated)
 
         summary_projector = getattr(context_engine, "prepare_summary", None)
-        if initial_context_transition is not None:
+        if callable(prepare_summary := getattr(context_engine, "aprepare_summary", None)):
+            async def summary_projector(history, model):
+                return await prepare_summary(history, model, preview=initial_context_transition is not None)
+        elif initial_context_transition is not None:
             summary_projector = getattr(context_engine, "preview_summary", summary_projector)
 
         async def project_compacted_history(history, *, max_skill_bodies=None, skill_budget=None):
@@ -2186,6 +2190,12 @@ async def _run_agent_loop_impl(
                 yield await cancellation_done_event()
                 return
             if callable(on_request_committed):
+                recheck = getattr(projection, "recheck_inputs", None)
+                if recheck is not None:
+                    await recheck()
+                    if cancelled():
+                        yield await cancellation_done_event()
+                        return
                 await run_session_write(session_log, on_request_committed)
             if initial_context_transition is not None:
                 initial_context_transition.commit()
@@ -2613,7 +2623,7 @@ async def _run_agent_loop_impl(
                     if partial_text or partial_thinking:
                         await commit_model_response(Message(
                             role="assistant", content=partial_text, thinking=partial_thinking or None,
-                        ))
+                        ), incomplete=True)
                     error_details["reactiveCompactionAttempts"] = reactive_compaction_attempts
                 elif isinstance(exc, StreamInterrupted):
                     partial_text = exc.partial_text or ""
@@ -2636,7 +2646,8 @@ async def _run_agent_loop_impl(
                                 content=partial_text,
                                 thinking=partial_thinking or None,
                                 tool_calls=None,
-                            )
+                            ),
+                            incomplete=True,
                         )
                     if cancelled():
                         if hook_mgr.hooks:
@@ -2689,7 +2700,7 @@ async def _run_agent_loop_impl(
                     yield DoneEvent(stop_reason=StopReason.INTERRUPTED, final_content=partial_text)
                     return
                 msg = str(error_details["message"])
-                if error_details["category"] == "content_filter":
+                if error_details["category"] == "content_filter" and not error_details.get("displayOriginal"):
                     # Model refusal (e.g. content moderation): present as a normal
                     # assistant reply — the turn ended cleanly, it's not a crash.
                     # No "Error:" prefix, no red banner; persisted to history.
@@ -2883,7 +2894,7 @@ async def _run_agent_loop_impl(
             pending_transient_followup_tokens = 0
 
         if incomplete_handoff:
-            await commit_model_response(assistant_msg)
+            await commit_model_response(assistant_msg, incomplete=True)
             capped = response.finish_reason in {"length", "max_tokens"}
             reason = StopReason.MAX_TOKENS if capped else StopReason.INTERRUPTED
             if capped:
@@ -3202,7 +3213,7 @@ async def _run_agent_loop_impl(
 
             # Retries / continuations exhausted — persist plain text and
             # surface the error.
-            await commit_model_response(assistant_msg)
+            await commit_model_response(assistant_msg, incomplete=True)
             usage = response.usage
             diag_parts: list[str] = []
             if usage is not None:

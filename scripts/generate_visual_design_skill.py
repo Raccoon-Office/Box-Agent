@@ -9,13 +9,13 @@ DESTINATION = ROOT / "box_agent/skills/visual-design"
 
 HEADER = """---
 name: visual-design
-description: 设计之初可参考的选色、信息层级和跨页用色建议。
+description: 跨媒介的视觉设计参考，涵盖信息层级、排版、布局、配色和装饰取舍。
 metadata:
   user_visible: false
   allow_override: false
 ---
 
-# 共享色彩设计规范
+# 共享视觉设计原则
 
 """
 

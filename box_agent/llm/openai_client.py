@@ -36,7 +36,9 @@ from .image_payload import (
     prepare_image_request,
     validate_image_request,
 )
-from ..client_info import apply_cloud_billing_header, is_gateway_chat_url, should_attach_client_headers
+from ..client_info import (
+    apply_cloud_billing_header, is_gateway_chat_url, should_attach_client_headers, strip_external_llm_headers,
+)
 from ..session_trace import emit_session_trace
 from .error_messages import gateway_rate_limit, is_retryable_llm_error
 from .debug_logging import (
@@ -759,6 +761,8 @@ class OpenAIClient(LLMClientBase):
                 if private_service or desktop_network_enabled() else None
             ),
         )
+        if should_attach_client_headers(api_base):
+            self.client._client.event_hooks["request"].append(strip_external_llm_headers)
         if is_gateway_chat_url(f"{api_base.rstrip('/')}/chat/completions"):
             # Keep the SDK-owned pool, timeout, redirect and cleanup behavior.
             self.client._client.event_hooks["request"].append(apply_cloud_billing_header)
@@ -1024,6 +1028,8 @@ class OpenAIClient(LLMClientBase):
         api_messages = []
 
         for msg in messages:
+            if msg.is_incomplete_thinking:
+                continue
             if msg.role == "system":
                 # OpenAI includes system message in messages array
                 api_messages.append({"role": "system", "content": msg.content})
@@ -1071,18 +1077,8 @@ class OpenAIClient(LLMClientBase):
 
                 # Fill only the request copy; preserve tool/reasoning-only turns
                 # and the original transcript, including historical empty replies.
-                if not msg.tool_calls and not (msg.thinking or "").strip():
-                    if isinstance(msg.content, str):
-                        is_empty_content = not msg.content.strip()
-                    else:
-                        is_empty_content = all(
-                            block.get("type") == "text"
-                            and isinstance(block.get("text"), str)
-                            and not block["text"].strip()
-                            for block in msg.content
-                        )
-                    if is_empty_content:
-                        assistant_msg["content"] = _EMPTY_ASSISTANT_CONTENT_PLACEHOLDER
+                if not msg.tool_calls and not (msg.thinking or "").strip() and msg.has_blank_content:
+                    assistant_msg["content"] = _EMPTY_ASSISTANT_CONTENT_PLACEHOLDER
 
                 api_messages.append(assistant_msg)
 

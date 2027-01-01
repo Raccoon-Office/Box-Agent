@@ -21,6 +21,13 @@ from .read_tool import ReadTool
 from .table_validation import _open_regular, fingerprint
 from .validate_table_tool import TableCompletionGate
 
+_INCOMPLETE_COMPARISON = (
+    "业务比对未完成。先按 issues 核对参数。key 和公式引用用原始列名，rules 只定义新增公式列。"
+    "表头改名时，分别用 header_map 和 summary.header_map 指明原始列或计算列到实际表头的对应关系。"
+    "summary.by 取原始列，summary.sum 只选 rules 中的列，chart 取自 sum。"
+    "请核对原件和最终工作簿，不为通过校验增设辅助表或制作改名副本。"
+)
+
 
 @dataclass(frozen=True)
 class _Evidence:
@@ -60,6 +67,24 @@ def _describe(issue: dict) -> str:
     return summary
 
 
+def _stale_hint(scopes: set[str]) -> str:
+    """Describe only the checks whose inputs changed. Older records may lack a kind."""
+    checks = []
+    if scopes & {"rows", "comparison"}:
+        checks.append("逐行比对（source、sheet、key、rules）")
+    if scopes & {"summary", "sum"}:
+        checks.append("分组汇总（summary）")
+    if "chart" in scopes:
+        checks.append("图表引用（summary.chart）")
+    if "preserve" in scopes:
+        checks.append("原件保留（preserve）")
+    if "text" in scopes:
+        checks.append("说明页（text_sheet）")
+    if not checks:
+        return "请复核受影响的项目或说明限制。"
+    return "待复核：" + "、".join(checks) + "。只传 path 无法更新这些结果。无法核实时请说明限制。"
+
+
 class WorkbookChecks:
     """Per-turn evidence. Never infer delivery from a script or the presence of a file."""
 
@@ -80,6 +105,7 @@ class WorkbookChecks:
         def record(scope, issue=None, source=None):
             key = json.dumps([scope, str(files[source]) if source else ""], ensure_ascii=False)
             records[key] = {
+                "kind": scope if isinstance(scope, str) else scope[0],
                 "version": digests["path"], "issue": _describe(issue) if issue else "",
                 "inputs": {str(files[source]): digests[source]} if source else {},
             }
@@ -87,10 +113,19 @@ class WorkbookChecks:
         # Scope follows the columns being checked, so a corrected rule can
         # replace a mistaken rule without losing checks on other columns.
         def rows(field=""):
-            return ("rows", options.get("sheet"), options.get("key"), field)
+            labels = options.get("header_map", {})
+            key = options.get("key")
+            # Rows are matched by source ID even when the ID header is renamed.
+            # Input checks cover all source values, independent of requested formulas.
+            column = labels.get(field, field) if field else sorted(
+                (name, label) for name, label in labels.items()
+                if name != key and name != label and name not in options["rules"]
+            ) or ""
+            return ("rows", options.get("sheet"), key, column)
 
         def group(kind, field):
-            return (kind, summary.get("sheet"), summary.get("by"), field)
+            column = summary.get("header_map", {}).get(field, field)
+            return (kind, summary.get("sheet"), summary.get("by"), column)
 
         if report["status"] == "valid":
             record("workbook")
@@ -113,7 +148,7 @@ class WorkbookChecks:
             return
         if report.get("business") == "incomplete":
             records["summary" if summary else "comparison"] = {
-                "version": digests["path"], "unverified": "业务比对未完成，请核对字段和规则。",
+                "version": digests["path"], "unverified": _INCOMPLETE_COMPARISON,
                 "inputs": {str(files["source"]): digests["source"]} if "source" in files else {},
             }
         if report["status"] in {"error", "unverified"} or report.get("formula_check", {}).get("status") == "unverified":
@@ -195,6 +230,8 @@ class WorkbookChecks:
             if not records:
                 continue
             version = current(name)
+            stale_scopes = set()
+            first_changed = None
             for scope, record in records.items():
                 # Older snapshots stored incomplete checks without a version.
                 if version != record.get("version", version):
@@ -202,11 +239,8 @@ class WorkbookChecks:
                 files = {name: record.get("version", version), **record.get("inputs", {})}
                 changed = next((path for path, digest in files.items() if current(path) != digest), None)
                 if changed:
-                    stale = stale or CompletionIssue(
-                        "WORKBOOK_CHECK_STALE",
-                        f"{ref}: {Path(changed).name} 已变更或无法确认版本，请复核受影响的项目或说明限制。",
-                        advisory=True,
-                    )
+                    first_changed = first_changed or changed
+                    stale_scopes.add(record.get("kind", scope))
                 elif reason := record.get("unverified"):
                     incomplete = incomplete or CompletionIssue("WORKBOOK_UNVERIFIED", f"{ref}: {reason}", advisory=True)
                 elif problem := record["issue"]:
@@ -214,6 +248,12 @@ class WorkbookChecks:
                         "WORKBOOK_CHECK_FAILED",
                         f"{ref}: {problem}。请核对文件或规则后复验，仍有缺口请报告 partial。", advisory=True,
                     )
+            if first_changed and not stale:
+                stale = CompletionIssue(
+                    "WORKBOOK_CHECK_STALE",
+                    f"{ref}: {Path(first_changed).name} 已变更或无法确认版本。{_stale_hint(stale_scopes)}",
+                    advisory=True,
+                )
         return incomplete or stale
 
 
@@ -226,7 +266,8 @@ def _acceptance(report: dict, context: ToolInvocationContext | None, source: Pat
         if report.get("formula_check", {}).get("status") == "calculated":
             verified.append("formulas_recalculated")
         result["scope"] = (
-            "verified 列出了本版已完成的回读。对照用户要求判断 review，缺哪项只补哪项，否则直接交付。"
+            "本版已通过 XLSX 专用结构校验（validate_xlsx.py 的 validate_workbook）。"
+            "verified 列出已核实的内容。对照用户要求判断 review，缺哪项只补哪项，否则直接交付。"
             "除非用户要求，空公式缓存、额外预览和另写验证脚本都无需补做。"
         )
         if "added_formulas" in report:
@@ -242,7 +283,7 @@ def _acceptance(report: dict, context: ToolInvocationContext | None, source: Pat
         if report.get("formula_check", {}).get("status") == "unverified":
             review.append("公式未能重算。")
         if report.get("business") == "incomplete":
-            review.append("业务比对未完成，检查字段和规则。")
+            review.append(_INCOMPLETE_COMPARISON)
     business = report.get("business")
     # With a chart-only discrepancy the source comparison is still useful.
     only_chart = (report.get("issues") and not report.get("issue_count")
@@ -254,6 +295,13 @@ def _acceptance(report: dict, context: ToolInvocationContext | None, source: Pat
             verified.append("groups")
         if business.get("chart"):
             verified.append("chart_links")
+            if report["status"] == "valid" and (series := business.get("chart_series")):
+                result["chart_series"] = {**series, "groups": business["groups"]}
+                result["scope"] += (
+                    " chart_series 已从保存的原生图表读回，同一系列的标签和数值均覆盖全部分组。"
+                    "这不验证外观。确需看排版时用工作流的 scripts/preview_excel.py 整表预览。"
+                    "普通 PDF 会按纸张裁切，只有要求打印或 PDF 时才据此调整分页。"
+                )
     elif report["status"] == "valid" and "added_formulas" not in report:
         review.append("未逐行核对业务数据。仅在需要比对原始 CSV/TSV 时提供 source、sheet、key、rules。")
     if source and context:
@@ -276,7 +324,11 @@ def _acceptance(report: dict, context: ToolInvocationContext | None, source: Pat
                 first = differences[0]
                 review.insert(0, f"{first['cell']} 提到 {fact['key']}，{first['field']} 写为 {first['stated']}，"
                               f"原始行按规则算得 {first['source_result']}。若指实际数据，请按原行更正或移除非必需示例，勿据此改动正确的公式。")
-        review.append("说明文字需对照规则判断。" + ("按 text_key_facts 核对实际编号。" if facts else ""))
+        if not report["text_review"].get("cells"):
+            review.append("未读到说明页的文字或常量。请核对要求的说明是否齐全。")
+        else:
+            review.append("直接对照 text_review 的说明文字与规则。"
+                          + ("按 text_key_facts 核对实际编号。" if facts else ""))
         if report["text_review"].get("truncated"):
             review.append("文字截断，只补读遗漏的说明。")
         if "text_formulas" in report:
@@ -325,13 +377,19 @@ class VerifyExcelTool(ReadTool):
         return (
             "Verify a saved .xlsx on a copy. Scans formulas, errors, chart links and filters. "
             "For editable CSV/TSV models supply source, sheet, key and rules together to check ALL "
-            "inputs and formula cells by ID. Derive rules from the request, not the saved formulas. "
+            "inputs and formula cells by ID. For renamed columns use header_map on the relevant sheet. "
+            "Derive rules from the request, not the saved formulas. "
             "This is the independent readback for the checked rules. Reuse it instead of writing a checker."
         )
 
     @property
     def parameters(self) -> dict:
         text = {"type": "string", "minLength": 1}
+        header_map = {
+            "type": "object", "minProperties": 1, "maxProperties": 128,
+            "additionalProperties": text,
+            "description": "Source or rule name -> actual header on this sheet, only for renamed columns.",
+        }
         return {
             "type": "object",
             "properties": {
@@ -339,6 +397,7 @@ class VerifyExcelTool(ReadTool):
                 "source": {**text, "description": "Original UTF-8 CSV/TSV path."},
                 "sheet": {**text, "description": "Detail sheet with headers in row 1."},
                 "key": {**text, "description": "Unique source ID column."},
+                "header_map": header_map,
                 "rules": {
                     "type": "object", "minProperties": 1, "maxProperties": 64,
                     "additionalProperties": {**text, "maxLength": 512},
@@ -346,8 +405,10 @@ class VerifyExcelTool(ReadTool):
                 },
                 "summary": {
                     "type": "object",
+                    "description": "Use a source column for by. Only include columns defined in rules in sum.",
                     "properties": {
                         "sheet": text, "by": text,
+                        "header_map": header_map,
                         "sum": {"type": "array", "minItems": 1, "uniqueItems": True, "items": text},
                         "chart": {**text, "description": "Summed field that a native chart must plot by group."},
                     },
@@ -419,7 +480,7 @@ class VerifyExcelTool(ReadTool):
     async def execute(self, path: str, refresh: bool = False, *, context: ToolInvocationContext | None = None,
                       **checks) -> ToolResult:
         required = {"source", "sheet", "key", "rules"}
-        if (required | {"summary"}) & checks.keys() and not required <= checks.keys():
+        if (required | {"summary", "header_map"}) & checks.keys() and not required <= checks.keys():
             return ToolResult(success=False, error="Provide source, sheet, key and rules together for a row check.")
         arguments = {"path": path, **checks}
         try:

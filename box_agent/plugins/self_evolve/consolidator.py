@@ -7,7 +7,7 @@ from box_agent.session_log import run_session_io
 
 from .attribution import fact_owner
 from .models import (
-    EXTRACTOR_VERSION, ConsolidationInput, EvidenceRejected, digest,
+    EXTRACTOR_VERSION, ConsolidationInput, EvidenceRejected, LearningSource, digest,
     fact_evidence_steps, valid_text,
 )
 from .prompts import OPERATION_CONSOLIDATION_PROMPT
@@ -120,7 +120,7 @@ class ObservationConsolidator:
                                'expected_revision': old['revision'], 'record': record})
         return operations
 
-    async def _prepare(self, name, facts):
+    async def _prepare(self, name, facts, source: LearningSource):
         doc = await run_session_io(self.records.load, name)
         compact_observations(doc)
         groups = {}
@@ -146,14 +146,17 @@ class ObservationConsolidator:
                     "new_facts": usable, "related_observations": related,
                 })
                 batch_id = digest(owner, [f["fact_id"] for f in batch])
-                proposal = await self.model.ask(OPERATION_CONSOLIDATION_PROMPT, payload,
-                                                call_kind="experience_consolidate")
+                proposal = await self.model.ask(
+                    OPERATION_CONSOLIDATION_PROMPT, payload, call_kind="experience_consolidate",
+                    source=source, operation_id=batch_id,
+                )
                 operations = self.operations(batch_id, proposal, previous, facts_by_ref)
                 apply_operations(doc, operations)
                 changes.extend(operations)
         return changes
 
-    async def process(self, job, facts, *, windows=(), extract=None, publish=None, on_learned=None) -> list[dict]:
+    async def process(self, job, facts, *, source: LearningSource, windows=(), extract=None,
+                      publish=None, on_learned=None) -> list[dict]:
         """A Skill publishes its own result once, even if another Skill fails."""
         groups, rows = {}, {}
         for window in windows:
@@ -176,7 +179,7 @@ class ObservationConsolidator:
                     group.extend(await extract(job, pending))
                 if not group:
                     return
-                changes = await self._prepare(name, group)
+                changes = await self._prepare(name, group, source)
                 applied = await run_session_io(self.records.commit, name, group, changes, self.store)
                 results = {op["record"]["observation_id"]: op for op in applied}
                 refs.extend({"observation_id": oid, "revision": op["expected_revision"] + 1}

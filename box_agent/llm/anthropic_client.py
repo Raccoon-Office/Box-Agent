@@ -12,6 +12,7 @@ import anthropic
 from anthropic._constants import DEFAULT_CONNECTION_LIMITS
 
 from ..auth import is_private_service_url
+from ..client_info import should_attach_client_headers, strip_external_llm_headers
 from ..network_tls import async_http_client, desktop_network_enabled
 from ..retry import RetryConfig, StreamInterrupted, async_retry, is_retryable_stream_error
 from ..schema import FunctionCall, LLMResponse, Message, StreamEvent, TokenUsage, ToolCall
@@ -175,6 +176,8 @@ class AnthropicClient(LLMClientBase):
                 if private_service or desktop_network_enabled() else None
             ),
         )
+        if should_attach_client_headers(api_base):
+            self.client._client.event_hooks["request"].append(strip_external_llm_headers)
 
     def _request_body_params(
         self, system_message: str | None, api_messages: list[dict[str, Any]],
@@ -344,6 +347,8 @@ class AnthropicClient(LLMClientBase):
         api_messages = []
 
         for msg in messages:
+            if msg.is_incomplete_thinking:
+                continue
             if msg.role == "system":
                 system_message = msg.content
                 continue

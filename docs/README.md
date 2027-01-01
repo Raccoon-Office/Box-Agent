@@ -38,6 +38,7 @@ contracts.
 | Controlled HTML PPTX compiler | [PPTX Architecture](PPTX_CONTROLLED_HTML_ARCHITECTURE.md) | [PPTX 架构](PPTX_CONTROLLED_HTML_ARCHITECTURE_CN.md) |
 | Controlled HTML PPTX development and extension | [PPTX Development Guide](PPTX_CONTROLLED_HTML_DEVELOPMENT.md) | [PPTX 开发与扩展手册](PPTX_CONTROLLED_HTML_DEVELOPMENT_CN.md) |
 | PPT Skill browser preflight and CLI export fallback (`pptx/scripts`, `BOX_AGENT_SKILL_ENTRY`) | [PPT Skill](../box_agent/skills/document-skills/pptx/SKILL.md), [editable export](../box_agent/skills/document-skills/pptx/references/html-editable.md), [HTML authoring](../box_agent/skills/document-skills/pptx/references/html-first.md), [host runtime](../box_agent/skills/document-skills/pptx/references/runtime-office-raccoon.md) | Same documents |
+| Web design Skill: poster recommendation keywords and mobile preview output (`layoutWidth`, `overflow`) | [HTML design Skill](../box_agent/skills/html-templates/SKILL.md), [preview script](../box_agent/skills/html-templates/scripts/preview.cjs) | Same documents |
 
 ## ACP host integration
 

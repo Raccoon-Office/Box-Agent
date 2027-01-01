@@ -29,7 +29,7 @@ from ..session_log import SessionLog, run_session_write
 from ..tools.base import Tool, ToolResult
 from ..tools.engine.contracts import ToolDefinitionView
 from .context_types import (
-    CompactedHistoryProjector, CompactionInput, CompactionOutcome, CompactionPlan, RequestInputMeasurement,
+    CompactedHistoryProjector, CompactionInput, CompactionOutcome, CompactionPlan, RequestInputMeasurement, SummaryProjector,
 )
 from .tool_messages import InvalidToolHistory, tool_message_groups
 
@@ -237,6 +237,8 @@ def _summary_tool_preview(message: Message) -> Message:
 def _summary_message_text(msg: Message) -> str:
     """Serialize the model-visible message for token counting and usage fingerprints."""
 
+    if msg.is_incomplete_thinking:
+        return ""
     model_content = msg.model_content()
     content = model_content if isinstance(model_content, str) else _budget_content_json(model_content)
 
@@ -377,7 +379,7 @@ async def _create_summary(
     session_id: str = "",
     turn_id: str = "",
     title: str = "",
-    summary_projector: Callable[[list[Message], Any], list[Message]] | None = None,
+    summary_projector: SummaryProjector | None = None,
     input_token_limit: int | None = None,
     session_log=None,
     strict_format: bool = False,
@@ -434,9 +436,12 @@ async def _create_summary(
         if instruction_index is None:
             summary_messages = [*messages, instruction]
             if summary_projector is not None:
-                summary_messages = list(await run_session_write(
-                    session_log, summary_projector, summary_messages, summary_llm,
-                ))
+                if inspect.iscoroutinefunction(summary_projector):
+                    summary_messages = list(await summary_projector(summary_messages, summary_llm))
+                else:
+                    summary_messages = list(await run_session_write(
+                        session_log, summary_projector, summary_messages, summary_llm,
+                    ))
             limited = limit_projected_image_count(summary_messages, max_image_count)
             images_trimmed = limited is not summary_messages
             if images_trimmed:
@@ -548,6 +553,8 @@ def _truncate_summary_source(
 def _message_chars(message: Message) -> int:
     """Return deterministic serialized size for char/4 pressure estimates."""
 
+    if message.is_incomplete_thinking:
+        return 0
     content = message.model_content()
     if isinstance(content, str):
         total = len(content)
@@ -737,7 +744,8 @@ def context_text_counter(llm: Any | None) -> Callable[[str], int]:
 
 
 def _local_message_tokens(message: Message, count_text: Callable[[str], int]) -> int:
-    return count_text(_summary_message_text(message)) + _budget_image_tokens(message.content)
+    text = _summary_message_text(message)
+    return count_text(text) + _budget_image_tokens(message.content) if text else 0
 
 
 def _fallback_context_estimate(
@@ -972,7 +980,8 @@ def _latest_usage_and_local_delta(
             usage_floor = head_index + 1 + tail_length
     for index in range(len(messages) - 1, usage_floor - 1, -1):
         usage = messages[index].usage
-        if messages[index].role != "assistant" or usage is None or usage.context_tokens <= 0:
+        if (messages[index].role != "assistant" or usage is None or usage.context_tokens <= 0
+                or messages[index].is_incomplete_thinking):
             continue
         snapshot = usage._request_snapshot
         input_only = not (usage.output_tokens or usage.completion_tokens) and usage.total_tokens <= usage.prompt_tokens
@@ -1611,7 +1620,7 @@ async def _maybe_summarize(
     estimate_tools: dict[str, Any] | None = None,
     summary_input_token_limit: int | None = None,
     before_summary: Callable[[int], None] | None = None,
-    summary_projector: Callable[[list[Message], Any], list[Message]] | None = None,
+    summary_projector: SummaryProjector | None = None,
     request_headroom_tokens: int | None = None,
     compacted_history_projector: CompactedHistoryProjector | None = None,
     compaction_source_projector: Callable[[list[Message]], list[Message]] | None = None,
