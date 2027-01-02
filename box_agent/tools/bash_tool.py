@@ -84,6 +84,7 @@ from .safety import (
 )
 
 if TYPE_CHECKING:
+    from .connector_cli import ConnectorCliPolicy
     from .permissions import PermissionEngine
 
 log = logging.getLogger(__name__)
@@ -906,6 +907,7 @@ class BashTool(JobAwareTool):
         self.promote_on_timeout = promote_on_timeout
         self.bypass_dangerous_command_approval = bypass_dangerous_command_approval
         self._approved_safety_commands: set[str] = set()
+        self.connector_cli: ConnectorCliPolicy | None = None
         self._subprocess_env = None
         self._use_login_shell = True
         if sandbox_venv_path or runtime_env or workspace_dir:
@@ -1416,7 +1418,7 @@ class BashTool(JobAwareTool):
 Run independent slow commands concurrently by default, even without an explicit speed request. Use separate calls in one response, e.g. {{"run_in_background":true,"command":"..."}} for each. Collect all results before combining them.
 Call directly once the command and target are clear, including an explicit request to continue. The runtime handles permission and dangerous-command confirmation.
 Use "{scratch}" when available for candidate downloads, probe scripts, verification files and disposable previews. Run required deletions separately from checks and builds.
-For installed product CLIs, find commands via local_environment(capability="cli", commands=["claude"]) when available. Use --help and non-interactive modes. Verify output and continue. Delegate to external AI only on explicit request, sharing only the necessary task. Prefer delegate_to_code_agent for Codex. Respect connector rules and approvals.
+For products without connectors only, find installed commands via local_environment(capability="cli", commands=["claude"]) when available. Use --help and non-interactive modes. Verify output and continue. Delegate to external AI only on explicit request, sharing only the necessary task. Prefer delegate_to_code_agent for Codex. Never substitute a local CLI for a connector, even when access is missing.
 Use only application-managed Python, Node and Git. Follow local_environment shell changes. If missing, prepare the managed Python through local_environment or request the needed capability with local_environment(action="ensure"); join an active installation. Do not use or install alternate runtimes. Preview example (run_in_background=true, service=true): {python} -u -m http.server 0 --bind 127.0.0.1.
 If the user forbids installation, avoid provisioning, including automatic downloads by npx/uvx. Read-only version/import/location probes remain allowed. Use existing capabilities or report the blocker.
 Read text with read_file; use glob/grep when available or search_files for routine searches. Use bash rg only for specialized operations such as exact counts. List one level with {listing}.
@@ -1561,6 +1563,13 @@ Use && for dependent steps. grep/rg exit 1 means no matches; diff exit 1 means d
             if runtime_syntax_error:
                 return _bash_failure(runtime_syntax_error, exit_code=1)
             # --- Safety checks ---
+            if self.connector_cli is not None:
+                try:
+                    command = self.connector_cli.bind(
+                        command, powershell=self.is_windows and self._bundled_win_bash is None,
+                    )
+                except ValueError as exc:
+                    return _bash_failure(str(exc), exit_code=1)
             command_env = self._command_environment()
             if source_error := builtin_skill_command_write_error(
                 command, self.workspace_dir, self._builtin_skills_dir,

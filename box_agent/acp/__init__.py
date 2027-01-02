@@ -97,6 +97,7 @@ from box_agent.agent_service import AgentService
 from box_agent.run_control import RunControl
 from box_agent.tool_interface import discovery_guidance
 from box_agent.tools.base import bind_tool_cancellation
+from box_agent.tools.connector_cli import ConnectorCliPolicy
 from box_agent.tools.plugin_variants import VariantTurn, variant_scope
 from box_agent.agent_runtime import (
     build_agent,
@@ -1274,6 +1275,7 @@ class SessionState(AgentSession):
     selected_connector_ids: set[str] = field(default_factory=set)
     connector_statuses: tuple[tuple[str, str, str], ...] | None = None
     connector_status_unavailable: bool = False
+    connector_cli: ConnectorCliPolicy = field(default_factory=ConnectorCliPolicy)
     utility_session: bool = False
     expert_context: ExpertSessionContext | None = None
     upstream_session_id: str = ""
@@ -1285,6 +1287,17 @@ class SessionState(AgentSession):
     follow_up_suggestions_enabled: bool = False
     follow_up_suggestions_task: asyncio.Task[None] | None = None
     mcp_runtime_updates_requested: bool = False
+
+    def refresh_connector_cli(self) -> None:
+        discovery = getattr(self.agent, "connector_discovery", None)
+        self.connector_cli.refresh(
+            self.env_context, discovery, self.connector_statuses, self.connector_status_unavailable,
+        )
+        if (discovery or self.connector_statuses is not None or self.connector_status_unavailable
+                or (self.env_context and self.env_context.cli) or "local_environment" in self.agent.tools):
+            shell = self.agent.tools.get("bash")
+            if isinstance(shell, BashTool):
+                shell.connector_cli = self.connector_cli
 
     @property
     def is_local_code_session(self) -> bool:
@@ -3518,7 +3531,11 @@ class BoxACPAgent:
             from box_agent.tools.jupyter_tool import JupyterSandboxTool
 
             tools = list(agent.tools.values())
+            if connector_discovery is not None:
+                state.connector_cli = connector_discovery.cli_policy
+            state.refresh_connector_cli()
             if runtime_environment_tool is not None:
+                runtime_environment_tool.connector_cli = state.connector_cli
 
                 def _apply_runtime_environment(values: dict[str, str]) -> dict[str, str] | None:
                     shell = None
@@ -5089,6 +5106,7 @@ class BoxACPAgent:
                     state.connector_status_unavailable = connector_status_unavailable
                     if connector_status_unavailable:
                         state.connector_statuses = None
+            state.refresh_connector_cli()
         user_decision_response = _user_decision_response_from_meta(prompt_meta)
         if user_decision_response is not None:
             user_text = (

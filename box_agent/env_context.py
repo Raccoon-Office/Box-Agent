@@ -406,7 +406,7 @@ def _format_cli_section(cli: dict[str, str | None]) -> list[str]:
             missing.append(f"`{name}`")
     lines: list[str] = []
     if available:
-        lines.append("- 可用 CLI（机器上已安装，可以通过 bash 工具直接调用）：")
+        lines.append("- 可用 CLI（仅供对应的专用工具或 Skill 使用，路径不代表已授权）：")
         lines.extend(available)
         if cli.get("lark-cli"):
             lines.append(
@@ -424,7 +424,7 @@ def _format_cli_section(cli: dict[str, str | None]) -> list[str]:
                 "不要执行 `drive upload-info` / `drive commit`、删除、移动、共享/权限、`auth login/reset`、profile/config、skills/plugins、升级或 raw API 命令。"
             )
     if missing:
-        lines.append("- 未安装 CLI（不要假装能调用）：" + ", ".join(missing))
+        lines.append("- 未安装 CLI 或未启用（请通过对应服务连接，不要另找本地副本）：" + ", ".join(missing))
     return lines
 
 

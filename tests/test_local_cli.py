@@ -161,3 +161,149 @@ async def test_local_agent_discovers_calls_and_uses_cli_reply_without_picker(tmp
         assert any(getattr(getattr(u.update, "content", None), "text", "") == "reviewed" for u in conn.updates)
     finally:
         await host.aclose()
+
+
+@pytest.mark.asyncio
+async def test_reserved_cli_names_never_return_local_copies(local_cli):
+    tool, _, home = local_cli
+    names = ["lark-cli", "wecom-cli", "dws", "tmeet", "kdocs-cli", "obsidian", "LARK-CLI.CMD", "gh"]
+    for name in names:
+        install(home / ".local/bin", name)
+    ordinary = install(home / ".local/bin", "demo-product")
+    reply = await tool.invoke({"capability": "cli", "commands": [*names, "demo-product"]})
+    assert json.loads(reply.content)["commands"] == [
+        *({"name": name, "status": "connector_required"} for name in names),
+        {"name": "demo-product", "status": "found", "path": str(ordinary)},
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(os.name == "nt", reason="POSIX shell fixture")
+async def test_connector_cli_uses_current_session_grants_and_only_host_binary(local_cli, tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    from box_agent.acp import BoxACPAgent
+    from tests.acp_helpers import acp_params
+    from tests.test_acp import DummyConn
+    from tests.test_acp_connector_discovery import CaptureLLM, config, prompt
+    from tests.test_connector_discovery import entry, snapshot
+
+    _, project, home = local_cli
+    managed = install(tmp_path / "host bin", "lark-cli")
+    other = install(home / ".local/bin", "lark-cli")
+    install(other.parent, "npx")
+    install(other.parent, "gh")
+    other.write_text("#!/bin/sh\ntouch wrong-copy\n")
+    monkeypatch.setenv("PATH", str(other.parent) + os.pathsep + os.environ["PATH"])
+    ready = entry("lark", name="飞书", configured=True, enabled=True, status="connected", execution_ready=True)
+    github = entry("github", name="GitHub", kind="mcp", configured=True, enabled=True,
+                   status="connected", execution_ready=True)
+    meta = {
+        "host_capabilities": {"runtime_environment": 1, "connector_discovery": 1},
+        "env_context": {"cli": {"lark-cli": str(managed), "custom-command": None}},
+        "connector_discovery": snapshot([ready, github, entry("acme")]),
+        "selected_connector_ids": ["lark", "github"],
+        "permission_mode": "full_access",
+    }
+    host = BoxACPAgent(DummyConn(), config(project), CaptureLLM(), [], "system")
+    try:
+        session = await host.new_session(**acp_params(SimpleNamespace(cwd=str(project), field_meta=meta)))
+        tools = host._sessions[session.sessionId].agent.tools
+        shell = tools["bash"]
+        lookup = await tools["local_environment"].execute(
+            "cli", commands=["lark-cli", "gh", "custom-command", "acme-cli"])
+        assert all(item["status"] == "connector_required" and "path" not in item
+                   for item in json.loads(lookup.content)["commands"])
+        assert (await shell.invoke({"command": "lark-cli docs --as user"})).success
+        assert (project / "calls").read_text() == "docs\n"
+        assert not (await shell.invoke({"command": "lark-cli docs --as bot"})).success
+        for command in [f"{shlex.quote(str(other))} docs --as user", "gh --version", "custom-command --help"]:
+            result = await shell.invoke({"command": command})
+            assert not result.success and "connector" in result.error.lower()
+        for revision, (item, selected) in enumerate([
+            ({**ready, "enabled": False, "status": "disabled"}, ["lark"]),
+            (entry("lark"), ["lark"]), (ready, []), (ready, ["lark"]),
+        ], 2):
+            await prompt(host, session.sessionId, metadata={
+                "connector_discovery": snapshot([item], revision=revision, available=revision != 5),
+                "selected_connector_ids": selected,
+            })
+            for command in ["lark-cli docs --as user", f"env '{managed}' docs --as user",
+                            'sh -c "lark-cli docs --as user"', '"$BOX_AGENT_LARK_CLI" --version',
+                            "npx @larksuite/cli --version", "gh --version"]:
+                result = await shell.invoke({"command": command})
+                assert not result.success and "connector" in result.error.lower(), command
+        assert not (project / "wrong-copy").exists()
+        assert (project / "calls").read_text() == "docs\n"
+        assert (await shell.invoke({"command": "echo tmeet"})).success
+        await prompt(host, session.sessionId, metadata={
+            "connector_discovery": snapshot([ready], revision=6), "selected_connector_ids": ["lark"],
+        })
+        assert (await shell.invoke({"command": f"'{managed}' sheets --as user"})).success
+        assert (project / "calls").read_text() == "docs\nsheets\n"
+    finally:
+        await host.aclose()
+
+
+def test_cli_legacy_and_separate_data_sources():
+    from box_agent.env_context import EnvContext
+    from box_agent.tools.connector_cli import ConnectorCliPolicy
+
+    policy = ConnectorCliPolicy()
+    context = EnvContext(cli={"lark-cli": "/host/lark-cli", "dws": None, "tmeet": "/host/tmeet"})
+    policy.refresh(context, None, (("tmeet", "腾讯会议", "connected"),), False)
+    assert policy.bind('"$BOX_AGENT_LARK_CLI" --help', powershell=False) == "/host/lark-cli --help"
+    assert policy.bind("tmeet list", powershell=False) == "/host/tmeet list"
+    policy.refresh(context, None, (("tmeet", "腾讯会议", "disconnected"),), False)
+    for command in ["tmeet list", "dws doc list", "env PATH=/local tmeet", "x=tmeet; $x list",
+                    "echo $(tmeet list)", "npx -y @larksuite/cli@latest --help",
+                    "command -v tmeet", "$(which tmeet) list", "where.exe tmeet.cmd", "Get-Command gh"]:
+        with pytest.raises(ValueError, match="connector"):
+            policy.bind(command, powershell=False)
+    for command in [r'& "C:\local\tmeet.exe" list', "& $env:BOX_AGENT_DINGTALK_CLI doc list"]:
+        with pytest.raises(ValueError, match="connector"):
+            policy.bind(command, powershell=True)
+    for command in ["echo tmeet", "git log --grep=github", "npm run github", "npx demo tmeet", "claude --print 'tmeet'"]:
+        assert policy.bind(command, powershell=False) == command
+    policy.refresh(context, None, None, True)
+    with pytest.raises(ValueError, match="connector"):
+        policy.bind("lark-cli --help", powershell=False)
+
+
+def test_cloud_command_uses_host_mapping_and_revocation(monkeypatch):
+    from box_agent.env_context import EnvContext
+    from box_agent.tools.connector_cli import ConnectorCliPolicy
+    from box_agent.tools.connector_discovery import ConnectorDiscovery
+    from tests.test_connector_discovery import entry, snapshot
+
+    policy = ConnectorCliPolicy()
+    context = EnvContext(cli={"vendor-tool": "/host/vendor-tool"})
+    monkeypatch.setenv("BOX_AGENT_CONNECTOR_CLI_EXAMPLE_APP", "/host/vendor-tool")
+    discovery = ConnectorDiscovery(lambda: {"example-app"})
+    ready = entry("example-app", configured=True, enabled=True, status="connected", execution_ready=True)
+    discovery.update(snapshot([ready]))
+    policy.refresh(context, discovery, None, False)
+    assert policy.bind("vendor-tool list", powershell=False) == "/host/vendor-tool list"
+    discovery.update(snapshot([], revision=2))
+    policy.refresh(context, discovery, None, False)
+    assert {"vendor-tool", "example-app", "example-app-cli"} <= policy.owners.keys()
+    with pytest.raises(ValueError, match="connector"):
+        policy.bind("/host/vendor-tool list", powershell=False)
+
+
+@pytest.mark.asyncio
+async def test_market_only_connector_reserves_its_command_without_granting_access(local_cli):
+    from box_agent.tools.connector_discovery import ConnectorDiscovery
+    from tests.test_connector_discovery import entry, snapshot
+
+    tool, _, home = local_cli
+    install(home / ".local/bin", "market-app-cli")
+    market = AsyncMock(return_value={"snapshot": snapshot([entry("market-app")])})
+    discovery = ConnectorDiscovery(set, market_search=market)
+    discovery.update(snapshot([]))
+    tool.connector_cli = discovery.cli_policy
+    await discovery.recommendation_matches(["market-app"], frozenset)
+    reply = await tool.execute("cli", commands=["market-app-cli"])
+    assert json.loads(reply.content)["commands"] == [{"name": "market-app-cli", "status": "connector_required"}]
+    with pytest.raises(ValueError, match="connector"):
+        discovery.cli_policy.bind("market-app-cli list", powershell=False)

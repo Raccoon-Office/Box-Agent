@@ -13,6 +13,7 @@ from typing import Any
 
 from box_agent.tools.base import Tool, ToolResult
 from box_agent.tools.cli_environment import COMMAND_NAME, cli_candidates
+from box_agent.tools.connector_cli import CONNECTOR_GUIDANCE, ConnectorCliPolicy
 from box_agent.tools.python_environment import probe_python, python_candidates
 
 RUNTIME_ENVIRONMENT_METHOD = "session/runtime_environment"
@@ -100,6 +101,7 @@ class RuntimeEnvironmentTool(Tool):
 
     def __init__(self, requester: Callable[[dict[str, Any]], Awaitable[dict[str, Any]]]):
         self._requester = requester
+        self.connector_cli = ConnectorCliPolicy()
         self.apply_environment: Callable[[dict[str, str]], dict[str, str] | None] | None = None
         self.runtime_env: dict[str, str] = {}
         self.workspace_dir: str | None = None
@@ -111,7 +113,7 @@ class RuntimeEnvironmentTool(Tool):
     @property
     def description(self) -> str:
         return (
-            "For installed product CLIs use capability=cli, commands=['claude','codex','gh'] with just "
+            "Only for products without a connector, use capability=cli, commands=['claude','codex'] with just "
             "the requested command names. This only finds paths. Use bash for --help and execution. "
             "For managed runtimes, "
             "inspect local Python/Node/Git/browser/Chromium preparation status and recent installation logs, "
@@ -227,10 +229,14 @@ class RuntimeEnvironmentTool(Tool):
                     or not isinstance(commands, list) or not 1 <= len(commands) <= 10
                     or not all(isinstance(c, str) and re.fullmatch(COMMAND_NAME, c) for c in commands)):
                 return ToolResult(success=False, error="CLI status requires 1–10 bare command names. No installation.")
-            matches = await asyncio.to_thread(cli_candidates, commands, self.runtime_env, self.workspace_dir)
+            matches = await asyncio.to_thread(
+                cli_candidates, commands, self.runtime_env, self.workspace_dir, frozenset(self.connector_cli.owners),
+            )
             return ToolResult(success=True, content=json.dumps({
                 "commands": matches,
-                "usage": "Login status is unknown. Quote the path when using bash. Check --help "
+                **({"connector_required": CONNECTOR_GUIDANCE}
+                   if any(item["status"] == "connector_required" for item in matches) else {}),
+                "usage": "For found commands only: login status is unknown. Quote the path when using bash. Check --help "
                          "if needed. Use non-interactive mode and verify exit status and output. "
                          "Respect connector and permission rules. Do not install, sign in, share private data "
                          "or incur charges without user authorization.",

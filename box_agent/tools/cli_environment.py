@@ -7,6 +7,8 @@ import re
 from collections.abc import Iterator
 from pathlib import Path
 
+from .connector_cli import command_name
+
 
 COMMAND_NAME = r"^[A-Za-z0-9_][A-Za-z0-9_.+-]{0,79}$"
 
@@ -38,7 +40,12 @@ def _locations(env: dict[str, str]) -> Iterator[Path]:
         yield version / "bin"
 
 
-def cli_candidates(commands: list[str], runtime_env: dict[str, str], workspace: str | None) -> list[dict]:
+def cli_candidates(commands: list[str], runtime_env: dict[str, str], workspace: str | None,
+                   reserved: frozenset[str]) -> list[dict]:
+    names = dict.fromkeys(commands)
+    protected = {name for name in names if command_name(name) in reserved}
+    if len(protected) == len(names):
+        return [{"name": name, "status": "connector_required"} for name in names]
     root = Path(workspace).resolve() if workspace else Path.cwd().resolve()
     directories = []
     for directory in dict.fromkeys(_locations({**os.environ, **runtime_env})):
@@ -56,10 +63,16 @@ def cli_candidates(commands: list[str], runtime_env: dict[str, str], workspace: 
             for suffix in extensions:
                 path = directory / (name + suffix)
                 try:
-                    if path.is_file() and os.access(path, os.X_OK) and not path.resolve().is_relative_to(root):
+                    if path.is_file() and os.access(path, os.X_OK):
+                        target = path.resolve()
+                        if target.is_relative_to(root):
+                            continue
+                        if command_name(target.name) in reserved:
+                            return {"name": name, "status": "connector_required"}
                         return {"name": name, "status": "found", "path": str(path)}
                 except (OSError, RuntimeError):
                     continue
         return {"name": name, "status": "missing"}
 
-    return [lookup(name) for name in dict.fromkeys(commands)]
+    return [{"name": name, "status": "connector_required"} if name in protected else lookup(name)
+            for name in names]
