@@ -34,7 +34,7 @@ _FIELDS = {
         "raccoon_thinking_level deep_think execution_profile host_client_info host_capabilities "
         "permission_mode filesystem_policy officev3_permissions_override artifact_mode workspace_layout "
         "env_context session_continuation history_edit input_context selection_context database_context "
-        "change_checkpoint code_assistant selected_skill_names plugin_variants selected_connector_ids connector_discovery connector_cli self_evolve "
+        "change_checkpoint code_assistant selected_skill_names plugin_variants selected_connector_ids connector_discovery self_evolve "
         "connector_statuses connector_status_unavailable connector_continuation component_continuation "
         "user_decision billing_resume memory_preload_receipt browser_host_binding goal_objective "
         "ui_language session_title image_attachment_paths plan_approval plan_approval_decision "
@@ -53,7 +53,7 @@ _FIELDS = {
         "selected_root_dir selected_root_kind project_root_dir session_workspace_dir artifact_root_dir "
         "artifact_mode upgrade_reason fallback_applied"
     ),
-    "request.envContext": "skills_dir cli_owners browser_tools browser_connector image_service memory_configured",
+    "request.envContext": "skills_dir browser_tools browser_connector image_service memory_configured",
     "request.envContext.obsidian": (
         "vault_name vault_path vault_root cli_path app_path cli_available app_running"
     ),

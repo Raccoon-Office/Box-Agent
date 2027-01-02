@@ -10,6 +10,9 @@ from pathlib import Path
 from .connector_cli import command_name
 
 
+COMMAND_NAME = r"^[A-Za-z0-9_][A-Za-z0-9_.+-]{0,79}$"
+
+
 def _locations(env: dict[str, str]) -> Iterator[Path]:
     for entry in env.get("PATH", "").split(os.pathsep):
         if entry and Path(entry).is_absolute():

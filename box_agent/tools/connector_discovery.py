@@ -340,7 +340,6 @@ class ConnectorDiscovery:
                 request.add_done_callback(lambda t: None if t.cancelled() else t.exception())
         # Market results can reserve names beyond the bounded turn catalog,
         # but only a new host turn can grant a connector executable.
-        self.cli_policy.reserve_rules(response.get("connector_cli"))
         self.cli_policy.reserve({item["id"] for item in snapshot["entries"]} | set(excluded))
         blocked = set(self.skipped_connector_ids).union(excluded)
         if self.ready_only:

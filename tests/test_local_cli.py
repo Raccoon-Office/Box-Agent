@@ -166,12 +166,6 @@ async def test_local_agent_discovers_calls_and_uses_cli_reply_without_picker(tmp
 @pytest.mark.asyncio
 async def test_reserved_cli_names_never_return_local_copies(local_cli):
     tool, _, home = local_cli
-    from box_agent.env_context import EnvContext
-
-    tool.connector_cli.refresh(EnvContext(
-        cli={name: None for name in ("lark-cli", "wecom-cli", "dws", "tmeet", "kdocs-cli", "obsidian")},
-        cli_owners=[{"id": "github", "commands": ["gh"]}],
-    ), None, None, False)
     names = ["lark-cli", "wecom-cli", "dws", "tmeet", "kdocs-cli", "obsidian", "LARK-CLI.CMD", "gh"]
     for name in names:
         install(home / ".local/bin", name)
@@ -206,14 +200,7 @@ async def test_connector_cli_uses_current_session_grants_and_only_host_binary(lo
                    status="connected", execution_ready=True)
     meta = {
         "host_capabilities": {"runtime_environment": 1, "connector_discovery": 1},
-        "env_context": {
-            "cli": {"lark-cli": str(managed), "custom-command": None},
-            "cli_owners": [
-                {"id": "lark", "command": "lark-cli", "variable": "BOX_AGENT_LARK_CLI",
-                 "independent": True, "packages": ["@larksuite/cli"]},
-                {"id": "github", "commands": ["gh"]},
-            ],
-        },
+        "env_context": {"cli": {"lark-cli": str(managed), "custom-command": None}},
         "connector_discovery": snapshot([ready, github, entry("acme")]),
         "selected_connector_ids": ["lark", "github"],
         "permission_mode": "full_access",
@@ -263,14 +250,7 @@ def test_cli_legacy_and_separate_data_sources():
     from box_agent.tools.connector_cli import ConnectorCliPolicy
 
     policy = ConnectorCliPolicy()
-    context = EnvContext(
-        cli={"lark-cli": "/host/lark-cli", "dws": None, "tmeet": "/host/tmeet"},
-        cli_owners=[
-            {"id": "lark", "command": "lark-cli", "variable": "BOX_AGENT_LARK_CLI",
-             "independent": True, "packages": ["@larksuite/cli"]},
-            {"id": "github", "commands": ["gh"]},
-        ],
-    )
+    context = EnvContext(cli={"lark-cli": "/host/lark-cli", "dws": None, "tmeet": "/host/tmeet"})
     policy.refresh(context, None, (("tmeet", "腾讯会议", "connected"),), False)
     assert policy.bind('"$BOX_AGENT_LARK_CLI" --help', powershell=False) == "/host/lark-cli --help"
     assert policy.bind("tmeet list", powershell=False) == "/host/tmeet list"
@@ -318,10 +298,7 @@ async def test_market_only_connector_reserves_its_command_without_granting_acces
 
     tool, _, home = local_cli
     install(home / ".local/bin", "market-app-cli")
-    market = AsyncMock(return_value={
-        "snapshot": snapshot([entry("market-app")]),
-        "connector_cli": [{"id": "market-app", "commands": ["mx"], "packages": ["@market/tools"]}],
-    })
+    market = AsyncMock(return_value={"snapshot": snapshot([entry("market-app")])})
     discovery = ConnectorDiscovery(set, market_search=market)
     discovery.update(snapshot([]))
     tool.connector_cli = discovery.cli_policy
@@ -330,87 +307,3 @@ async def test_market_only_connector_reserves_its_command_without_granting_acces
     assert json.loads(reply.content)["commands"] == [{"name": "market-app-cli", "status": "connector_required"}]
     with pytest.raises(ValueError, match="connector"):
         discovery.cli_policy.bind("market-app-cli list", powershell=False)
-    for command in ("mx status", "npx @market/tools"):
-        with pytest.raises(ValueError, match="connector"):
-            discovery.cli_policy.bind(command, powershell=False)
-
-
-@pytest.mark.asyncio
-async def test_configured_names_are_reserved_before_install_and_cannot_grant_access(local_cli):
-    from types import SimpleNamespace
-
-    from box_agent.acp import BoxACPAgent
-    from tests.acp_helpers import acp_params
-    from tests.test_acp import DummyConn
-    from tests.test_acp_connector_discovery import CaptureLLM, config, prompt
-    from tests.test_connector_discovery import entry, snapshot
-
-    _, project, home = local_cli
-    program = install(home / ".local/bin", "paperctl")
-    rules = [{"id": "paper-cloud", "commands": ["paperctl", "pcx"], "packages": ["@paper/cli"],
-              "path": str(program), "independent": True}, None, {"id": [], "commands": [None]}]
-    meta = {
-        "host_capabilities": {"runtime_environment": 1, "connector_discovery": 1},
-        "connector_discovery": snapshot([entry("paper-cloud", kind="mcp")]),
-        "connector_cli": rules,
-        "permission_mode": "full_access",
-    }
-    host = BoxACPAgent(DummyConn(), config(project), CaptureLLM(), [], "system")
-    try:
-        session = await host.new_session(**acp_params(SimpleNamespace(cwd=str(project), field_meta=meta)))
-        tools = host._sessions[session.sessionId].agent.tools
-        lookup = await tools["local_environment"].execute("cli", commands=["paperctl", "pcx"])
-        assert [item["status"] for item in json.loads(lookup.content)["commands"]] == ["connector_required"] * 2
-        await prompt(host, session.sessionId, metadata={
-            "connector_discovery": snapshot([], revision=2),
-            "connector_cli": [{"id": "new-product", "commands": ["add-on"]}],
-        })
-        policy = tools["bash"].connector_cli
-        for command in ["paperctl list", "pcx --help", "npx -y @paper/cli@latest", "add-on list"]:
-            with pytest.raises(ValueError, match="connector"):
-                policy.bind(command, powershell=False)
-        assert policy.bind("claude --print pcx", powershell=False) == "claude --print pcx"
-    finally:
-        await host.aclose()
-
-
-def test_arbitrary_cli_owner_is_bound_by_configuration_without_environment_variable():
-    from box_agent.env_context import EnvContext
-    from box_agent.tools.connector_discovery import ConnectorDiscovery
-    from tests.test_connector_discovery import entry, snapshot
-
-    context = EnvContext.from_meta({
-        "cli": {"pcx": "/client/pcx"},
-        "cli_owners": [{"id": "paper-cloud", "command": "pcx", "commands": ["paperctl"],
-                        "variable": "BOX_AGENT_CONNECTOR_CLI_PAPER_CLOUD", "packages": ["@paper/cli"]}],
-    })
-    discovery = ConnectorDiscovery(lambda: {"paper-cloud"})
-    policy = discovery.cli_policy
-    ready = entry("paper-cloud", configured=True, enabled=True, status="connected", execution_ready=True)
-    discovery.update(snapshot([ready]))
-    policy.refresh(context, discovery, None, False)
-    assert policy.bind("pcx list", powershell=False) == "/client/pcx list"
-    assert policy.bind('"$BOX_AGENT_CONNECTOR_CLI_PAPER_CLOUD" list', powershell=False) == "/client/pcx list"
-    for command in ("paperctl list", "npx @paper/cli", "/usr/bin/pcx list"):
-        with pytest.raises(ValueError, match="connector"):
-            policy.bind(command, powershell=False)
-    discovery.update(snapshot([{**ready, "enabled": False}], revision=2))
-    policy.refresh(context, discovery, None, False)
-    for command in ("pcx list", "/client/pcx list", "where pcx", "$BOX_AGENT_CONNECTOR_CLI_PAPER_CLOUD list"):
-        with pytest.raises(ValueError, match="connector"):
-            policy.bind(command, powershell=False)
-
-
-def test_legacy_host_exports_and_alternate_catalog_id_do_not_bypass_disabled_state(monkeypatch):
-    from box_agent.env_context import EnvContext
-    from box_agent.tools.connector_cli import ConnectorCliPolicy
-
-    monkeypatch.setenv("BOX_AGENT_PAPER_CLI", "/host/pcx")
-    for rules in [[], [{"id": "paper-cloud", "command": "pcx", "commands": ["paper"], "independent": True}]]:
-        policy = ConnectorCliPolicy()
-        context = EnvContext(cli={"pcx": "/host/pcx"}, cli_owners=rules)
-        policy.refresh(context, None, None, False)
-        assert policy.bind("pcx list", powershell=False) == "/host/pcx list"
-        policy.refresh(context, None, (("paper", "Paper", "disconnected"),), False)
-        with pytest.raises(ValueError, match="connector"):
-            policy.bind("pcx list", powershell=False)
