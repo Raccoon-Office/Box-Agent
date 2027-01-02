@@ -187,10 +187,11 @@ class ToolBudgetState:
             if not self._script_document_seen and path.suffix.casefold() in _SCRIPT_DOCUMENT_SUFFIXES:
                 self._script_document_seen = True
                 self.pending_deliverable_guidance.append(
-                    "脚本已写出文件。对最终版本，复用已有证据，优先用专用工具集中核验尚未覆盖的要求。"
-                    "直接核对交付文件，额外的校验文件放在会话临时目录，不为收尾删除文件。"
-                    "自写检查时让报错指出首个差异。若只是检查方法有误且已有充分证据，就舍弃这项检查。"
-                    "保留必要的全量校验和独立审计，要求已满足就交付，不另写脚本重复核验。"
+                    "脚本已写出文件。直接核对交付文件，复用当前版本已有证据。"
+                    "对能完整回读的文本，集中读一次，逐项对照用户要求和生成依据。"
+                    "证据充分就交付，不另写脚本复算，不自设验收条件。"
+                    "回读不全、证据不足或有差异时，针对缺口补查。保留必要的专用工具检查、全量校验和独立审计。"
+                    "额外的校验文件放在会话临时目录，不为收尾删除文件。"
                 )
 
     def observe_deliverable_revisions(

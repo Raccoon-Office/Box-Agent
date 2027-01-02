@@ -350,6 +350,9 @@ async def test_script_output_prompts_one_review_without_approving_or_stopping_wo
     review = next(str(m.content) for m in llm.requests[2] if "脚本已写出文件" in str(m.content))
     assert "直接核对交付文件" in review and "临时目录" in review
     assert "不为收尾删除文件" in review
+    assert "完整回读" in review and "生成依据" in review
+    assert "不另写脚本复算" in review and "不自设验收条件" in review
+    assert "回读不全" in review and "全量校验" in review and "独立审计" in review
     assert invoked == [0, 1, 2, 3]
     assert not engine._budget.execution_review.verified
     assert (tmp_path / "summary.csv").read_text() == "total\n3\n"
