@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 from copy import deepcopy
 from dataclasses import replace
 import sys
@@ -411,6 +412,113 @@ def test_changing_scripts_failing_after_output_prompt_diagnosis_without_limiting
     for i in range(10, 13):
         probe(i)
     assert not state.pending_deliverable_guidance
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("name", ["bash", "execute_code"])
+async def test_same_check_in_rewritten_scripts_reaches_model_and_allows_repair(tmp_path, name):
+    async def check(version):
+        if version == 2:
+            return ToolResult(success=True, content="source read")
+        report = {"file": "report.json", "revision": version, "ok": version == 4,
+                  "issues": [] if version == 4 else [{"code": "total", "expected": 7, "actual": 8}]}
+        return ToolResult(success=True, content=json.dumps(report))
+
+    field = "command" if name == "bash" else "code"
+    llm = ScriptedLLM([
+        call(name, 1, version=1, **{field: "check()"}),
+        call("inspect_source", 2, version=2),
+        call(name, 3, version=3, **{field: "check(verbose=True)"}),
+        call(name, 4, version=4, **{field: "repair_and_check()"}),
+        "Done.",
+    ])
+    _, events = await run_with_engine(llm, {
+        name: ScriptTool(name, tmp_path, handler=check),
+        "inspect_source": ScriptTool("inspect_source", tmp_path, handler=check),
+    }, tmp_path)
+    assert [sum("相同的检查差异" in str(m.content) for m in req) for req in llm.requests] == [0, 0, 0, 1, 1]
+    assert any('"actual": 8' in str(m.content) for m in llm.requests[3] if m.role == "tool")
+    assert len([e for e in events if isinstance(e, ToolCallResult) and e.success]) == 4
+    assert events[-1].stop_reason == "end_turn"
+
+
+def test_check_recurrence_is_scoped_to_target_and_evidence():
+    state = budget()
+
+    def check(path, actual, revision):
+        report = {"status": "valid" if actual == 7 else "invalid", "revision": revision,
+                  "issues": [] if actual == 7 else [{"code": "incorrect", "expected": 7, "actual": actual}]}
+        result = ToolResult(success=actual == 7, content=json.dumps(report), raw_output=report)
+        state.observe_completed_call("check_document", {"path": path}, result)
+
+    check("a", 8, 1)
+    check("b", 8, 1)
+    check("a", 9, 2)
+    check("a", 7, 3)
+    check("a", 9, 4)
+    assert not state.pending_deliverable_guidance
+    check("a", 9, 5)
+    check("a", 9, 6)
+    assert len(state.pending_deliverable_guidance) == 1
+    assert not state.execution_review.verified
+    state.pending_deliverable_guidance.clear()
+    state.sync_user_messages([Message(role="user", content="New task")])
+    check("b", 8, 2)
+    assert not state.pending_deliverable_guidance
+
+
+def test_successful_scan_with_invalid_data_preserves_original_report(tmp_path):
+    state = budget()
+    args = {"path": str(tmp_path / "input.csv")}
+    report = {"valid": False, "errors": [{"record": 3, "field": "amount", "code": "number"}]}
+    result = ToolResult(success=True, raw_output=report, content=json.dumps(report))
+    for _ in range(2):
+        state.observe_completed_call("read_file", args, result.model_copy(update={"raw_output": {"size": 90}}))
+    assert not state.pending_deliverable_guidance
+    for _ in range(2):
+        state.observe_completed_call("validate_table", args, result)
+    assert "相同的检查差异" in state.pending_deliverable_guidance.pop()
+    assert result.success and result.raw_output == report
+
+
+@pytest.mark.parametrize("name", ["bash", "execute_code"])
+def test_same_exception_in_different_probes_only_prompts_with_matching_detail(name):
+    state = budget()
+    for index, cause in enumerate(["bad unit", "bad key", "bad key"]):
+        message = f"Traceback (most recent call last)\nline {index}\nValueError: {cause}"
+        result = (ToolResult(success=False, error="exit 1", content=f"[stderr]:\n{message}\n[exit_code]:\n1")
+                  if name == "bash" else ToolResult(success=False, error=message))
+        state.observe_completed_call(name, {"command": f"probe {index}"}, result)
+        assert len(state.pending_deliverable_guidance) == int(index == 2)
+    assert "bad key" not in state.pending_deliverable_guidance[0]
+
+
+def test_bare_assertion_needs_the_same_failing_expression():
+    state = budget()
+    for index, expression in enumerate(["assert actual == 1", "assert actual == 2", "assert actual == 2"]):
+        trace = (
+            f"Traceback (most recent call last)\nCell In[{index}], line {index + 2}\n"
+            f"----> {index + 2}    {expression}\n      {index + 3} assert other\nAssertionError: "
+        )
+        state.observe_completed_call("execute_code", {"code": f"read({index})\n{expression}"},
+                                     ToolResult(success=False, error=trace))
+        assert len(state.pending_deliverable_guidance) == int(index == 2)
+    assert "assert actual" not in state.pending_deliverable_guidance[0]
+
+
+def test_terminal_shell_report_is_recognized_without_counting_unrelated_json():
+    state = budget()
+    result = ToolResult(success=False, content='[stderr]:\n{"ok":false,"error":"missing source"}\n[exit_code]:\n1')
+    for i in range(2):
+        state.observe_completed_call("bash", {"command": f"build {i}"}, ToolResult(
+            success=True, content='{"ok":true,"issues":["warning"]}',
+        ))
+    assert not state.pending_deliverable_guidance
+    state.observe_completed_call("bash", {"command": "check all"}, result.model_copy(update={
+        "content": 'other output\n{"ok":false,"error":"missing source"}\n[exit_code]:\n1',
+    }))
+    state.observe_completed_call("bash", {"command": "check one"}, result)
+    assert "相同的检查差异" in state.pending_deliverable_guidance.pop()
 
 
 @pytest.mark.asyncio

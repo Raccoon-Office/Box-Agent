@@ -64,6 +64,61 @@ def _failure_identity(name: str, message: str) -> str:
     return message
 
 
+def _check_observation(
+    name: str, args: Mapping[str, Any], result: ToolResult,
+) -> tuple[bytes, bytes | None] | None:
+    """Compare explicit diagnostics, never the surrounding command, revision or timing."""
+    script = name in {"bash", "execute_code"}
+    target = args.get("path")
+    if not script:
+        # A file read can itself contain JSON that looks like a failed check.
+        raw = getattr(result, "raw_output", None)
+        if not target or not isinstance(raw, dict) or not raw.keys() & {"valid", "ok", "status"}:
+            return None
+    text = (getattr(result, "content", "") or "")[-65536:].strip()
+    if name == "bash":
+        text = text.rsplit("\n[exit_code]:", 1)[0].rsplit("[stderr]:", 1)[-1].strip()
+    if script and not result.success:
+        # A rewritten probe can fail at a different source line for the same reason.
+        for output in ((getattr(result, "error", "") or "")[-65536:], text):
+            if "Traceback (most recent call last)" in output:
+                last = output.rstrip().rsplit("\n", 1)[-1]
+                if name == "execute_code" and last in {"AssertionError", "AssertionError:"}:
+                    # IPython marks the failing source line even when the assertion has no message.
+                    lines = re.findall(r"(?m)^-+>[ \t]+[0-9]+[ \t]+(\S.*)$", output)
+                    if lines and lines[-1].startswith("assert "):
+                        last = f"AssertionError: {lines[-1].strip()}"
+                if re.fullmatch(r"[\w.]+Error: \S.{0,1023}", last):
+                    return name.encode(), sha256(last.encode("utf-8", "replace")).digest()
+    # Shell tools may print one independent JSON record per line.
+    if name == "bash" and (last_line := text.rsplit("\n", 1)[-1]).startswith("{"):
+        text = last_line
+    if not text.startswith("{"):
+        return None
+    try:
+        report = json.loads(text)
+    except (ValueError, RecursionError):
+        return None
+    target = report.get("file") or report.get("path") or target
+    if target is not None and not isinstance(target, str):
+        return None
+    scope = sha256(f"{name}\0{target}".encode("utf-8", "replace")).digest() if target else name.encode()
+    failed = report.get("ok") is False or report.get("valid") is False or report.get("status") == "invalid"
+    if not failed:
+        passed = report.get("ok") is True or report.get("valid") is True or report.get("status") == "valid"
+        if result.success and passed:
+            return scope, None
+        return None
+    problem = report.get("issues") or report.get("errors") or report.get("error")
+    if not isinstance(problem, (list, str, dict)) or not problem:
+        return None
+    try:
+        detail = json.dumps(problem, sort_keys=True, separators=(",", ":"))
+    except (ValueError, RecursionError):
+        return None
+    return scope, sha256(detail.encode()).digest()
+
+
 _RENDER_CHECK_SNIPPETS: tuple[str, ...] = (
     "playwright",
     "chromium",
@@ -123,6 +178,7 @@ class ToolBudgetState:
     last_previews: frozenset[str | bytes] = frozenset()
     preview_rounds: int = 0
     _recent_checks: deque[bytes | None] = field(default_factory=lambda: deque(maxlen=16))
+    _recent_findings: deque[tuple[bytes, bytes | None] | None] = field(default_factory=lambda: deque(maxlen=16))
     _failure_cooldown: int = 0
     _failure_delay: int = 16
     _script_document_seen: bool = False
@@ -284,6 +340,7 @@ class ToolBudgetState:
             self._reset_receipts()
             self._inspections.clear()
             self._recent_checks.clear()
+            self._recent_findings.clear()
             self._script_document_seen = False
             self._failure_cooldown = 0
             self._failure_delay = 16
@@ -492,7 +549,7 @@ class ToolBudgetState:
     def _observe_script_failures(
         self, name: str, args: Mapping[str, Any], result: ToolResult,
     ) -> None:
-        """Observe terminal script results, including background completions from the engine."""
+        """Track explicit check findings and terminal script failures, including background results."""
         key = None
         if name in {"bash", "execute_code"} and (command := args.get("command") or args.get("code")):
             probe = sha256(f"{name}\0{command}".encode("utf-8", errors="replace")).digest()
@@ -507,13 +564,23 @@ class ToolBudgetState:
                 key = probe + sha256((detail + "\0" + text).encode("utf-8", errors="replace")).digest()
         edited = result.success and name in {"write_file", "edit_file", "apply_patch"}
         self._recent_checks.append(_REPAIR_EDIT if edited else key)
+        observation = _check_observation(name, args, result)
+        repeated = False
+        if observation and observation[1] is not None:
+            # Only the latest result for this target counts. A pass or changed issue resets it.
+            previous = next((item for item in reversed(self._recent_findings)
+                             if item and item[0] == observation[0]), None)
+            repeated = previous == observation
+        self._recent_findings.append(observation)
         if self._failure_cooldown:
             self._failure_cooldown -= 1
             return
-        if key is None:
+        if key is None and not repeated:
             return
         recent = list(self._recent_checks)[-_REPEATED_FAILURE_LIMIT:]
-        if self._recent_checks.count(key) >= _REPEATED_FAILURE_LIMIT:
+        if repeated:
+            reason = "再次出现相同的检查差异或异常。先输出失败样本的实际值，追溯预期的来源。不要猜值或放宽检查。"
+        elif self._recent_checks.count(key) >= _REPEATED_FAILURE_LIMIT:
             reason = "同一命令近期三次失败，错误相同。"
         elif _REPAIR_EDIT in self._recent_checks and sum(
             1 for old in self._recent_checks if old and old.startswith(probe)
