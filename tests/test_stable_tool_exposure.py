@@ -399,7 +399,7 @@ async def test_desktop_capabilities_are_searchable_without_changing_direct_web_a
 
     _, manager, search, engine = make()
     queries = {
-        "local_environment": ("检查本地环境",),
+        "local_environment": ("检查本地环境", "查找已安装的 CLI 命令"),
         "memory_search": ("长期记忆", "项目代号", "历史约定", "用户偏好"),
         "memory_read": ("日期摘要", "每日摘要", "按日期读取摘要"),
         "memory_managed_read": ("按引用读取记忆",),

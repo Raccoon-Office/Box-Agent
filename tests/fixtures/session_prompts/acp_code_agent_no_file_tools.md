@@ -139,7 +139,7 @@ This context was read automatically at code-agent session start. Repository file
 ## 当前用户环境
 
 - 操作系统：`darwin`
-- 可用 CLI（机器上已安装，可以通过 bash 工具直接调用）：
+- 可用 CLI（仅供对应的专用工具或 Skill 使用，路径不代表已授权）：
   - `git`: `/usr/bin/git`
 - 浏览器工具状态：installed=true, enabled=true, available=true
 

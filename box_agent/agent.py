@@ -733,6 +733,8 @@ class Agent:
                 "prefer its connector over general-purpose tools. For connected MCP services, use the matching "
                 "business tool even if the user did not name the service. Find it with tool_search(connector=<id>) "
                 "when needed. For CLI connectors use their Skill. "
+                "Never use generic CLI lookup or execution for connector products. "
+                "If access is missing, follow the connector setup flow and respect skipped choices. "
                 "An `mcp_config` write only updates configuration: do not "
                 "claim a server is connected until a runtime update confirms it. "
                 f"{connector_instructions}"

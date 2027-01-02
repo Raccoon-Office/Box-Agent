@@ -12,6 +12,8 @@ from pathlib import Path
 from typing import Any
 
 from box_agent.tools.base import Tool, ToolResult
+from box_agent.tools.cli_environment import COMMAND_NAME, cli_candidates
+from box_agent.tools.connector_cli import CONNECTOR_GUIDANCE, ConnectorCliPolicy
 from box_agent.tools.python_environment import probe_python, python_candidates
 
 RUNTIME_ENVIRONMENT_METHOD = "session/runtime_environment"
@@ -99,6 +101,7 @@ class RuntimeEnvironmentTool(Tool):
 
     def __init__(self, requester: Callable[[dict[str, Any]], Awaitable[dict[str, Any]]]):
         self._requester = requester
+        self.connector_cli = ConnectorCliPolicy()
         self.apply_environment: Callable[[dict[str, str]], dict[str, str] | None] | None = None
         self.runtime_env: dict[str, str] = {}
         self.workspace_dir: str | None = None
@@ -110,7 +113,10 @@ class RuntimeEnvironmentTool(Tool):
     @property
     def description(self) -> str:
         return (
-            "Inspect local Python/Node/Git/browser/Chromium preparation status and recent installation logs, "
+            "Only for products without a connector, use capability=cli, commands=['claude','codex'] with just "
+            "the requested command names. This only finds paths. Use bash for --help and execution. "
+            "For managed runtimes, "
+            "inspect local Python/Node/Git/browser/Chromium preparation status and recent installation logs, "
             "or ensure the environment through the host's existing background installer. "
             "logTail is only a bounded recent excerpt. If it is insufficient to diagnose a failure, "
             "use read_file on the returned logPath with offset/limit to read small relevant chunks "
@@ -150,7 +156,10 @@ class RuntimeEnvironmentTool(Tool):
         return {
             "type": "object",
             "properties": {
-                "capability": {"type": "string", "enum": list(_CAPABILITIES)},
+                "capability": {"type": "string", "enum": [*_CAPABILITIES, "cli"]},
+                "commands": {"type": "array", "minItems": 1, "maxItems": 10,
+                             "items": {"type": "string", "pattern": COMMAND_NAME},
+                             "description": "Bare product command names for cli status. No paths or arguments."},
                 "action": {"type": "string", "enum": ["status", "load", "ensure"], "default": "status"},
                 "python_path": {"type": "string", "description": "Absolute application-managed Python path to inspect with capability=python, action=load. Do not select an alternate environment."},
                 "modules": {"type": "array", "maxItems": 20, "items": {"type": "string", "pattern": r"^[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*$"}, "description": "Optional Python import names to verify on load (e.g. matplotlib, PIL). ipykernel is always checked."},
@@ -213,7 +222,27 @@ class RuntimeEnvironmentTool(Tool):
             raise PythonRuntimeNotReady(result)
 
     async def execute(self, capability: str, action: str = "status",
-                      python_path: str | None = None, modules: list[str] | None = None) -> ToolResult:
+                      python_path: str | None = None, modules: list[str] | None = None,
+                      commands: list[str] | None = None) -> ToolResult:
+        if capability == "cli":
+            if (action != "status" or python_path is not None or modules is not None
+                    or not isinstance(commands, list) or not 1 <= len(commands) <= 10
+                    or not all(isinstance(c, str) and re.fullmatch(COMMAND_NAME, c) for c in commands)):
+                return ToolResult(success=False, error="CLI status requires 1–10 bare command names. No installation.")
+            matches = await asyncio.to_thread(
+                cli_candidates, commands, self.runtime_env, self.workspace_dir, frozenset(self.connector_cli.owners),
+            )
+            return ToolResult(success=True, content=json.dumps({
+                "commands": matches,
+                **({"connector_required": CONNECTOR_GUIDANCE}
+                   if any(item["status"] == "connector_required" for item in matches) else {}),
+                "usage": "For found commands only: login status is unknown. Quote the path when using bash. Check --help "
+                         "if needed. Use non-interactive mode and verify exit status and output. "
+                         "Respect connector and permission rules. Do not install, sign in, share private data "
+                         "or incur charges without user authorization.",
+            }, ensure_ascii=False))
+        if commands is not None:
+            return ToolResult(success=False, error="commands requires capability=cli.")
         if capability not in _CAPABILITIES or action not in {"status", "load", "ensure"}:
             return ToolResult(success=False, error="Invalid runtime capability or action.")
         if python_path is not None and not python_path.strip():

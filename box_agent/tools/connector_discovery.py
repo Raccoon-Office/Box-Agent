@@ -12,6 +12,7 @@ from typing import Any
 from uuid import uuid4
 
 from .base import Tool, ToolResult
+from .connector_cli import ConnectorCliPolicy
 from .skill_loader import SkillLoader, connector_skill_selector
 
 
@@ -165,6 +166,7 @@ class ConnectorDiscovery:
                  recommendation_supported: bool = False,
                  market_search: Callable[[list[str]], Awaitable[dict[str, Any]]] | None = None):
         self._selected = selected
+        self.cli_policy = ConnectorCliPolicy()
         self.host_supported = host_supported
         self.recommendation_supported = recommendation_supported
         self.market_search = market_search
@@ -336,6 +338,9 @@ class ConnectorDiscovery:
                 # The reverse RPC may need to notify the desktop after our deadline.
                 request.cancel()
                 request.add_done_callback(lambda t: None if t.cancelled() else t.exception())
+        # Market results can reserve names beyond the bounded turn catalog,
+        # but only a new host turn can grant a connector executable.
+        self.cli_policy.reserve({item["id"] for item in snapshot["entries"]} | set(excluded))
         blocked = set(self.skipped_connector_ids).union(excluded)
         if self.ready_only:
             blocked.update(e["id"] for e in snapshot["entries"] if self.action(e, live_ids, fresh=True) is not None)
