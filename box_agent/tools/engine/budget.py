@@ -83,6 +83,11 @@ def _check_observation(
         for output in ((getattr(result, "error", "") or "")[-65536:], text):
             if "Traceback (most recent call last)" in output:
                 last = output.rstrip().rsplit("\n", 1)[-1]
+                if name == "execute_code" and last in {"AssertionError", "AssertionError:"}:
+                    # IPython marks the failing source line even when the assertion has no message.
+                    lines = re.findall(r"(?m)^-+>[ \t]+[0-9]+[ \t]+(\S.*)$", output)
+                    if lines and lines[-1].startswith("assert "):
+                        last = f"AssertionError: {lines[-1].strip()}"
                 if re.fullmatch(r"[\w.]+Error: \S.{0,1023}", last):
                     return name.encode(), sha256(last.encode("utf-8", "replace")).digest()
     # Shell tools may print one independent JSON record per line.
@@ -574,7 +579,7 @@ class ToolBudgetState:
             return
         recent = list(self._recent_checks)[-_REPEATED_FAILURE_LIMIT:]
         if repeated:
-            reason = "再次出现相同的检查差异或异常。沿一个失败样本的输入和依赖找出最早出错的一步。"
+            reason = "再次出现相同的检查差异或异常。先输出失败样本的实际值，追溯预期的来源。不要猜值或放宽检查。"
         elif self._recent_checks.count(key) >= _REPEATED_FAILURE_LIMIT:
             reason = "同一命令近期三次失败，错误相同。"
         elif _REPAIR_EDIT in self._recent_checks and sum(

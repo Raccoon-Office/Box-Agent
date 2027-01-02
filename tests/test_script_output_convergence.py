@@ -493,6 +493,19 @@ def test_same_exception_in_different_probes_only_prompts_with_matching_detail(na
     assert "bad key" not in state.pending_deliverable_guidance[0]
 
 
+def test_bare_assertion_needs_the_same_failing_expression():
+    state = budget()
+    for index, expression in enumerate(["assert actual == 1", "assert actual == 2", "assert actual == 2"]):
+        trace = (
+            f"Traceback (most recent call last)\nCell In[{index}], line {index + 2}\n"
+            f"----> {index + 2}    {expression}\n      {index + 3} assert other\nAssertionError: "
+        )
+        state.observe_completed_call("execute_code", {"code": f"read({index})\n{expression}"},
+                                     ToolResult(success=False, error=trace))
+        assert len(state.pending_deliverable_guidance) == int(index == 2)
+    assert "assert actual" not in state.pending_deliverable_guidance[0]
+
+
 def test_terminal_shell_report_is_recognized_without_counting_unrelated_json():
     state = budget()
     result = ToolResult(success=False, content='[stderr]:\n{"ok":false,"error":"missing source"}\n[exit_code]:\n1')
