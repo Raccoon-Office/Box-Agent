@@ -37,6 +37,7 @@ logger = logging.getLogger(__name__)
 _KNOWN_TOP_LEVEL_KEYS: frozenset[str] = frozenset(
     {
         "cli",
+        "cli_owners",
         "platform",
         "browser_tools",
         "browser_connector",
@@ -332,6 +333,7 @@ class EnvContext(BaseModel):
     model_config = ConfigDict(extra="ignore")
 
     cli: dict[str, str | None] = Field(default_factory=dict)
+    cli_owners: list[dict[str, Any]] = Field(default_factory=list)
     platform: str | None = None
     browser_tools: BrowserToolsState | None = None
     browser_connector: BrowserConnectorState | None = None
@@ -363,6 +365,9 @@ class EnvContext(BaseModel):
         # Sanitize known fields up-front so prompt renderer can trust them.
         if "cli" in known:
             known["cli"] = _sanitize_cli(known["cli"])
+        owners = known.pop("cli_owners", None)
+        if isinstance(owners, list):
+            known["cli_owners"] = [item for item in owners[:256] if isinstance(item, dict)]
         if "platform" in known:
             known["platform"] = _sanitize_platform(known["platform"])
         if "runtimes" in known:

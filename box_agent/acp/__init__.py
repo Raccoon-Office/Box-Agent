@@ -1294,7 +1294,7 @@ class SessionState(AgentSession):
             self.env_context, discovery, self.connector_statuses, self.connector_status_unavailable,
         )
         if (discovery or self.connector_statuses is not None or self.connector_status_unavailable
-                or (self.env_context and self.env_context.cli) or "local_environment" in self.agent.tools):
+                or self.connector_cli.owners or "local_environment" in self.agent.tools):
             shell = self.agent.tools.get("bash")
             if isinstance(shell, BashTool):
                 shell.connector_cli = self.connector_cli
@@ -3533,6 +3533,7 @@ class BoxACPAgent:
             tools = list(agent.tools.values())
             if connector_discovery is not None:
                 state.connector_cli = connector_discovery.cli_policy
+            state.connector_cli.reserve_rules(meta.get("connector_cli"))
             state.refresh_connector_cli()
             if runtime_environment_tool is not None:
                 runtime_environment_tool.connector_cli = state.connector_cli
@@ -5106,6 +5107,11 @@ class BoxACPAgent:
                     state.connector_status_unavailable = connector_status_unavailable
                     if connector_status_unavailable:
                         state.connector_statuses = None
+            if "connector_cli" in prompt_meta:
+                rules = prompt_meta["connector_cli"]
+                state.connector_cli.reserve_rules(rules)
+                if state.resume_params and state.resume_params.field_meta.get("connector_cli") != rules:
+                    state.remember_binding_change(connector_cli=rules)
             state.refresh_connector_cli()
         user_decision_response = _user_decision_response_from_meta(prompt_meta)
         if user_decision_response is not None:

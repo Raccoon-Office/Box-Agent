@@ -12,8 +12,8 @@ from pathlib import Path
 from typing import Any
 
 from box_agent.tools.base import Tool, ToolResult
-from box_agent.tools.cli_environment import COMMAND_NAME, cli_candidates
-from box_agent.tools.connector_cli import CONNECTOR_GUIDANCE, ConnectorCliPolicy
+from box_agent.tools.cli_environment import cli_candidates
+from box_agent.tools.connector_cli import COMMAND_NAME, CONNECTOR_GUIDANCE, ConnectorCliPolicy
 from box_agent.tools.python_environment import probe_python, python_candidates
 
 RUNTIME_ENVIRONMENT_METHOD = "session/runtime_environment"

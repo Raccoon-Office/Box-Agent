@@ -62,6 +62,26 @@ SDK 0.12.1 与配套 Lab 的接口、生命周期约束和回归矩阵见
 
 已有连接器的产品只走对应工具或专用 Skill。查询受管命令会返回 `connector_required`，不返回路径。桌面端通过 `env_context.cli` 提供专用命令及路径，通过 `connector_discovery` 或旧版 `connector_statuses` 更新状态。对于目录内的 CLI，只有当前会话已选择并就绪时才可使用宿主入口。未连接、禁用或状态不可用时，请引导用户在客户端连接或启用，不得改用本地副本。GitHub 连接器使用对应的 MCP 工具，不能改用 `gh`。飞书、企微和钉钉等独立数据源沿用宿主提供的入口和原有授权检查。该限制覆盖通用查找与 Bash 可识别的命令调用，不提供操作系统级进程隔离。
 
+**配置命令归属**
+
+新版宿主通过以下可选字段声明归属，原有 `connectorDiscovery` v1 快照格式不变。下面展示会话创建请求中 `_meta` 的例子。
+
+```json
+{
+  "connectorCli": [
+    {"id": "paper-cloud", "commands": ["pcx", "paperctl"], "packages": ["@paper/cli"]}
+  ],
+  "envContext": {
+    "cli": {"pcx": "/client/bin/pcx"},
+    "cliOwners": [{"id": "paper-cloud", "command": "pcx", "variable": "BOX_AGENT_CONNECTOR_CLI_PAPER_CLOUD"}]
+  }
+}
+```
+
+- `connectorCli` 可随每轮请求更新。连接器搜索结果在快照外通过 `connector_cli` 补充同形列表。目录中的 ID 及其 `-cli` 名称自动保留。特殊别名和包名需要宿主在安装前就提供。声明仅限名称，不能授权执行。会话保留已经发现的名称，防止撤销后回退。
+- `envContext.cliOwners` 由客户端根据自身注册的 CLI 生成。只有 `command` 对应的宿主路径能用于执行，`variable` 可选。客户端独立管理且不在连接器目录中的数据源可由宿主标注 `independent: true`。空路径不允许执行。市场资料不能指定此标记或执行路径。
+- 旧宿主只能根据已有目录、命令和环境变量判断归属，无法推断未声明的特殊别名。旧 Agent 可忽略新增字段。完整保护需配套升级两端，后续新增产品无需改动 Agent。
+
 实际调用沿用 `bash` 的权限检查、后台任务和输出处理。比如用户要求查看本机 jq 版本，模型可查找 `jq` 后运行其 `--version`，根据输出作答。对于 Claude Code 等助手，先确认用户授权的任务和信息范围，按本机帮助选择非交互模式。不要将整段对话、凭据或无关附件放入命令。命令存在不代表已登录或已获授权。外部服务是否计费、能否修改文件取决于该产品的账号和配置。执行失败后核实已产生的影响，避免重复提交。
 
 ### 委托本机 Codex

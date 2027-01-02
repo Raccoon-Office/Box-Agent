@@ -14,14 +14,9 @@ if TYPE_CHECKING:
     from .connector_discovery import ConnectorDiscovery
 
 
-# The desktop also manages data sources outside its connector catalog.
-_DESKTOP = {
-    "lark-cli": "lark", "wecom-cli": "wecom", "dws": "dingtalk",
-    "tmeet": "tmeet", "kdocs-cli": "kdocs", "obsidian": "obsidian",
-}
-_DATA_SOURCES = {"lark-cli", "wecom-cli", "dws", "obsidian"}
-_ALIASES = {"feishu": "lark", "gh": "github"}
-_PACKAGES = {"@larksuite/cli", "@wecom/cli", "dingtalk-workspace-cli", "@tencentcloud/tmeet"}
+_ID = re.compile(r"[a-z0-9][a-z0-9_-]{0,63}")
+COMMAND_NAME = r"^[A-Za-z0-9_][A-Za-z0-9_.+-]{0,79}$"
+_PACKAGE = re.compile(r"(?:@[a-zA-Z0-9_.-]{1,80}/)?[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,99}")
 CONNECTOR_GUIDANCE = (
     "Use the product's connector tool or dedicated Skill only. If unavailable, ask the user to "
     "connect, enable or authorize it. Never fall back to a local copy or package runner."
@@ -37,19 +32,37 @@ class ConnectorCliPolicy:
     """Session-local ownership survives a missing snapshot. Grants never do."""
 
     def __init__(self) -> None:
-        self.owners = dict(_DESKTOP)
+        self.owners: dict[str, str] = {}
         self.paths: dict[str, str] = {}
+        self.packages: set[str] = set()
+        self.variables: dict[str, str] = {}
         self.catalog: set[str] = set()
-        self.reserve({*_DESKTOP.values(), "github"})
 
     def reserve(self, ids: set[str]) -> None:
         for key in ids:
             self.owners.setdefault(key, key)
             self.owners.setdefault(key + "-cli", key)
-        for alias, owner in _ALIASES.items():
-            if owner in ids:
-                self.owners[alias] = owner
-                self.owners[alias + "-cli"] = owner
+
+    def reserve_rules(self, rules: object) -> None:
+        """Catalog data can deny generic lookup, never authorize a path."""
+        if not isinstance(rules, list):
+            return
+        for rule in rules[:256]:
+            if not isinstance(rule, dict):
+                continue
+            owner = rule.get("id")
+            if not isinstance(owner, str) or not _ID.fullmatch(owner):
+                continue
+            self.reserve({owner})
+            commands = rule.get("commands")
+            if isinstance(commands, list):
+                for name in commands[:64]:
+                    if isinstance(name, str) and re.fullmatch(COMMAND_NAME, name):
+                        self.owners.setdefault(command_name(name), owner)
+            packages = rule.get("packages")
+            if isinstance(packages, list):
+                self.packages.update(name.lower() for name in packages[:64]
+                                     if isinstance(name, str) and _PACKAGE.fullmatch(name))
 
     def refresh(
         self, context: EnvContext | None, discovery: ConnectorDiscovery | None,
@@ -61,28 +74,54 @@ class ConnectorCliPolicy:
         self.catalog.update(legacy)
         self.reserve(self.catalog)
         self.paths.clear()
+        self.variables.clear()
         if context is None:
             return
-        # For a cloud command that differs from the connector ID, the desktop
-        # exports the same absolute path under the connector's environment key.
-        by_path = {}
-        for key in entries.keys() | legacy.keys():
-            var = "BOX_AGENT_CONNECTOR_CLI_" + key.upper().replace("-", "_")
-            if path := os.environ.get(var):
-                by_path[path] = key
+        self.reserve_rules(context.cli_owners)
+        # Only the desktop runtime may bind a command to a host path. In
+        # particular, an alias or a package name is never an executable grant.
+        bindings = {}
+        for rule in context.cli_owners:
+            name, owner = rule.get("command"), rule.get("id")
+            if not isinstance(name, str) or not re.fullmatch(COMMAND_NAME, name):
+                continue
+            name = command_name(name)
+            self.owners.setdefault(name, name)
+            if not isinstance(owner, str) or not _ID.fullmatch(owner):
+                continue
+            # An independently managed service may also appear under an alias
+            # in a newer catalog. Respect that connector's live status.
+            aliases = rule.get("commands")
+            if owner not in self.catalog and isinstance(aliases, list):
+                owner = next((alias for alias in aliases[:64]
+                              if isinstance(alias, str) and alias in self.catalog), owner)
+            self.owners[name] = owner
+            bindings[name] = (owner, rule.get("independent") is True)
+            variable = rule.get("variable")
+            if isinstance(variable, str) and re.fullmatch(r"BOX_AGENT_[A-Z0-9_]{1,100}", variable):
+                self.variables[variable] = name
+
+        # Older hosts have only the command-to-path map and exported variables.
+        if not context.cli_owners:
+            commands = {path: command_name(name) for name, path in context.cli.items() if path}
+            for variable, path in os.environ.items():
+                if path not in commands:
+                    continue
+                match = re.fullmatch(r"BOX_AGENT_(?:CONNECTOR_CLI_(\w+)|(\w+)_CLI)", variable)
+                if not match:
+                    continue
+                name = commands[path]
+                key = (match[1] or match[2]).lower()
+                owner = next((item for item in self.catalog if item.replace("-", "_") == key), key)
+                bindings[name] = (owner, match[2] is not None)
+                self.variables[variable] = name
         for raw_name, path in context.cli.items():
             name = command_name(raw_name)
-            owner = self.owners.setdefault(name, name.removesuffix("-cli"))
-            if name not in _DESKTOP and path in by_path:
-                self.owners[name] = owner = by_path[path]
+            owner, independent = bindings.get(name, (name.removesuffix("-cli"), False))
+            self.owners[name] = owner
             if not path or unavailable or (discovery is not None and not discovery.available):
                 continue
-            if name == "obsidian" and context.obsidian and not context.obsidian.enabled:
-                continue
-            if owner == "lark" and "feishu" in self.catalog:
-                owner = "feishu"
-            if owner not in self.catalog and name in _DATA_SOURCES:
-                # These services are managed by the desktop outside the market.
+            if owner not in self.catalog and independent:
                 self.paths[name] = path
             elif discovery is not None:
                 if discovery.permitted(owner) and entries[owner]["kind"] == "cli":
@@ -111,15 +150,16 @@ class ConnectorCliPolicy:
                     if arg.startswith("-") and not arg.startswith("--package="):
                         continue
                     package = re.sub(r"(?<=.)@.*$", "", arg.removeprefix("--package=").lower())
-                    if package in _PACKAGES or command_name(package) in self.owners:
+                    if package in self.packages or command_name(package) in self.owners:
                         raise ValueError(CONNECTOR_GUIDANCE)
                     break
-            if re.fullmatch(r"(?:\$\{?(?:env:)?|%)BOX_AGENT_CONNECTOR_CLI_\w+[}%]?", token, re.I):
-                raise ValueError(CONNECTOR_GUIDANCE)
-            variable = re.fullmatch(r"(?:\$\{?(?:env:)?|%)BOX_AGENT_(.+)_CLI[}%]?", token, re.I)
+            variable = re.fullmatch(r"(?:\$\{?(?:env:)?|%)(BOX_AGENT_\w+)[}%]?", token, re.I)
             if variable:
-                owner = variable[1].lower()
-                name = next((key for key, value in _DESKTOP.items() if value == owner), name)
+                key = variable[1].upper()
+                if key in self.variables:
+                    name = self.variables[key]
+                elif key.startswith("BOX_AGENT_CONNECTOR_CLI_") or key.endswith("_CLI"):
+                    raise ValueError(CONNECTOR_GUIDANCE)
             if name not in self.owners:
                 continue
             path = self.paths.get(name)
